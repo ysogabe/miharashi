@@ -310,6 +310,41 @@ fn a_disconnect_while_stop_is_pending_still_sends_one_cleanup_stop_after_reconne
     );
 }
 
+/// AC10: Stop の書き込みで接続が切れると、Stop は届いたか分からないので「わからない」のまま。つなぎ直したあと、
+/// 間隔を守って後始末の Stop をもう一度送る(1 回だけ。その後は送らない)。
+#[test]
+fn a_write_failure_on_stop_keeps_the_state_unknown_and_resends_stop_after_reconnecting() {
+    let mut r = Rig::new(Mode::Run);
+    r.step(0, true);
+    assert_eq!(r.step(2000, true), Some(Outgoing::CameraStart));
+    r.wait_frame();
+    r.step(3000, false);
+    r.drain(3000, false);
+    assert_eq!(r.step(12_000, false), Some(Outgoing::CameraStop));
+    // Stop の書き込みに失敗して切れる(worker は `on_command_failed` のあと `on_link_down`)
+    r.c.on_command_failed();
+    r.c.on_link_down();
+    // つなぎ直す: Stop を送ったのは 12 秒なので、間隔(10 秒)があくまで待つ
+    r.c.on_link_up();
+    assert_eq!(r.step(13_000, false), None);
+    assert_eq!(r.step(21_999, false), None);
+    assert_eq!(r.step(22_000, false), Some(Outgoing::CameraStop));
+    // 今度は書き込めた: 切れてつなぎ直しても、もう送らない
+    r.c.on_link_down();
+    r.c.on_link_up();
+    for ms in (23_000..70_000).step_by(1000) {
+        assert_eq!(r.step(ms, false), None, "{ms}");
+    }
+    assert_eq!(
+        r.sent,
+        [
+            (2000, Outgoing::CameraStart),
+            (12_000, Outgoing::CameraStop),
+            (22_000, Outgoing::CameraStop)
+        ]
+    );
+}
+
 /// 設計: つなぎ直した直後に希望が `on` なら、2 秒のためから始める(Stop は送らず、Start を送る)。
 #[test]
 fn reconnecting_with_the_want_on_starts_again_after_the_two_second_wait() {
@@ -528,12 +563,12 @@ fn no_debug_or_error_text_contains_the_printer_ip() {
 fn production_builds_nothing_unless_auto_and_video() {
     assert!(production(false).is_none());
     assert_eq!(production(true).is_some(), available());
-    assert_eq!(available(), cfg!(feature = "video"));
+    assert_eq!(available(), cfg!(all(feature = "video", target_os = "linux")));
 }
 
 // ---- 本番の映像の元(`video` 付きのビルドだけ。ローカルの HTTP サーバーから FLV を流す) ----
 
-#[cfg(feature = "video")]
+#[cfg(all(feature = "video", target_os = "linux"))]
 mod live_source {
     use super::*;
     use std::io::{Read, Write};

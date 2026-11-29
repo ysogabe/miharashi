@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// 既定の最長の待ち(`info` の無応答の判定 30 秒より長い)。早く終わる条件は、このファイルの先頭に書く。
+/// 既定の最長の待ち(`info` の無応答の切断とは別の、受信の期限)。早く終わる条件は、このファイルの先頭に書く。
 pub const DEFAULT_SECONDS: u64 = 40;
 /// 最初の有効な `info` のあと、`tempature`・`multiColorBox` の返事を待つ長さ。
 const GRACE: Duration = Duration::from_secs(3);

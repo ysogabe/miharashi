@@ -69,9 +69,11 @@ pub struct Timings {
 
 impl Timings {
     /// 設計書の数: TCP 5 秒・TLS 10 秒・CONNACK 15 秒・読み取り 1 秒・書き込み 5 秒・PINGREQ 30 秒・温度 10 秒・
-    /// 切断は `max(poll × 6, 30)` 秒・待ちは 5 秒から最大 60 秒・keepalive 60 秒。
-    pub fn production(poll_secs: u64) -> Self {
+    /// 切断は `max(poll × 6, 30, stale + 30)` 秒(STALE の表示が先に出て、30 秒以上見えてから OFFLINE になる)・
+    /// 待ちは 5 秒から最大 60 秒・keepalive 60 秒。
+    pub fn production(poll_secs: u64, stale_secs: u64) -> Self {
         let poll = Duration::from_secs(poll_secs);
+        let stale = Duration::from_secs(stale_secs);
         Self {
             tcp_connect: Duration::from_secs(5),
             tls_handshake: Duration::from_secs(10),
@@ -81,7 +83,10 @@ impl Timings {
             write_timeout: Duration::from_secs(5),
             ping_every: Duration::from_secs(30),
             poll_every: poll,
-            info_dead: poll.saturating_mul(6).max(Duration::from_secs(30)),
+            info_dead: poll
+                .saturating_mul(6)
+                .max(Duration::from_secs(30))
+                .max(stale.saturating_add(Duration::from_secs(30))),
             temp_every: Duration::from_secs(10),
             backoff_start: Duration::from_secs(5),
             backoff_max: Duration::from_secs(60),
@@ -440,7 +445,7 @@ impl Wiring {
         Ok(Self {
             connector: Box::new(TlsConnector::new()?),
             ports: Ports::STANDARD,
-            timings: Timings::production(cfg.poll_secs),
+            timings: Timings::production(cfg.poll_secs, cfg.stale_secs),
             log: Arc::new(|line| eprintln!("{line}")),
             sleep: Box::new(move |d| sleep_unless_stopped(d, &stop)),
             gate: Arc::new(Gate::default()),
@@ -531,6 +536,8 @@ impl Collector {
         self.redactor = redactor;
         self.mark_unconfirmed();
         self.fresh_feed.clear();
+        // カメラの有無は接続ごとに未確認に戻す(`peripherie` の新しい返答を受けるまで、コマンドを許さない)
+        self.camera_present = false;
     }
 
     /// 新しい接続が終わった(認証情報を捨てる)。
@@ -1201,7 +1208,11 @@ impl Worker {
             if let Some(cam) = self.wiring.camera.as_mut()
                 && let Some(out) = cam.poll(now, ip, col.camera_present)
             {
-                send_camera(&mut wire, &ids, &out)?;
+                if let Err(e) = send_camera(&mut wire, &ids, &out) {
+                    // 書き込みに失敗したコマンドは、届いたか分からない(Stop も「わからない」に戻して送り直す)
+                    cam.on_command_failed();
+                    return Err(e);
+                }
             }
             obs(Event::Tick, col);
         }

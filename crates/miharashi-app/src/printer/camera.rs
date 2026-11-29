@@ -1,6 +1,6 @@
 //! プリンタのカメラ(Issue #105 T7。設計は docs/printer/design.md「カメラ(`camera.rs` と `LiveDecoder`)」)。
 //!
-//! 既定は `camera = "off"` で、コマンドもスレッドも作らない。`auto` で `video` 付きのビルドのときだけ、この
+//! 既定は `camera = "off"` で、コマンドもスレッドも作らない。`auto` で `video` 付きの Linux のビルドのときだけ、この
 //! モジュールの状態機械(`CameraController`)を worker が持つ。
 //!
 //! ```text
@@ -17,7 +17,7 @@
 //!
 //! 秘密(プリンタの IP)は、ここのログ・エラー・`Debug` に出さない。エラーは種類(`CameraFail`)だけ。
 // `video` の無いビルドでは、本番の映像の元だけが無い。試験は状態機械をそのまま走らせる
-#![cfg_attr(not(feature = "video"), allow(dead_code))]
+#![cfg_attr(not(all(feature = "video", target_os = "linux")), allow(dead_code))]
 
 use super::mqtt::Outgoing;
 use miharashi_render::Pixmap;
@@ -226,7 +226,7 @@ enum Sent {
     Nothing,
     Start,
     Stop,
-    /// 開始を送ったあとで MQTT が切れた(止めたかどうか分からない)
+    /// 開始を送ったあとで MQTT が切れた、またはコマンドの書き込みに失敗した(止まったかどうか分からない)
     Unknown,
 }
 
@@ -296,6 +296,15 @@ impl CameraController {
         self.on_since = None;
         self.stop_video();
         if self.sent == Sent::Start {
+            self.sent = Sent::Unknown;
+        }
+    }
+
+    /// `poll` が返したコマンドの書き込みに失敗した(worker が、接続を切る前に呼ぶ)。届いたかどうか分からないので、
+    /// 開始も停止も「わからない」に戻す。つなぎ直したあと、希望が `on` でなければ後始末の Stop を、間隔を守って送り直す
+    /// (希望が `on` なら Start を送り直す)。
+    pub fn on_command_failed(&mut self) {
+        if matches!(self.sent, Sent::Start | Sent::Stop) {
             self.sent = Sent::Unknown;
         }
     }
@@ -383,7 +392,7 @@ impl CameraController {
     }
 
     /// worker の周期ごとに呼ぶ。`ip` はその周期のプリンタの IP、`present` は `camera_present`。
-    /// 送るべきコマンドがあれば返す(worker が送る。送れなければ接続が切れて `on_link_down` が呼ばれる)。
+    /// 送るべきコマンドがあれば返す(worker が送る。送れなければ `on_command_failed` のあと接続が切れて `on_link_down` が呼ばれる)。
     pub fn poll(&mut self, now: Instant, ip: Ipv4Addr, present: bool) -> Option<Outgoing> {
         self.reap(now);
         // カメラの無いプリンタ・購読できていない間は、希望が何であっても何もしない
@@ -436,10 +445,10 @@ impl CameraController {
 
 // ---- 本番の映像の元(`video` 付きのビルドだけ) ----
 
-#[cfg(feature = "video")]
+#[cfg(all(feature = "video", target_os = "linux"))]
 pub use live::LiveSource;
 
-#[cfg(feature = "video")]
+#[cfg(all(feature = "video", target_os = "linux"))]
 mod live {
     use super::*;
     use miharashi_video::{LiveDecoder, LiveError, LiveOptions, fit_within};
@@ -548,9 +557,9 @@ mod live {
 }
 
 /// 本番の組み立て: `video` 付きのビルドで `camera = "auto"` のときだけ、状態機械と共有値を返す。
-/// `video` の無いビルドは、常に「使えない」(`None`)で、コマンドも送らず、候補にも出さない。
+/// `video` の無いビルド(と Linux 以外)は、常に「使えない」(`None`)で、コマンドも送らず、候補にも出さない。
 pub fn production(auto: bool) -> Option<(CameraController, CameraShared)> {
-    #[cfg(feature = "video")]
+    #[cfg(all(feature = "video", target_os = "linux"))]
     {
         if !auto {
             return None;
@@ -561,7 +570,7 @@ pub fn production(auto: bool) -> Option<(CameraController, CameraShared)> {
         let controller = CameraController::new(shared.clone(), Arc::new(LiveSource::new()));
         Some((controller, shared))
     }
-    #[cfg(not(feature = "video"))]
+    #[cfg(not(all(feature = "video", target_os = "linux")))]
     {
         let _ = auto;
         None
@@ -571,7 +580,7 @@ pub fn production(auto: bool) -> Option<(CameraController, CameraShared)> {
 /// `video` 付きのビルドか(画面の候補 `Camera` を出せるか)。
 #[cfg(test)]
 pub const fn available() -> bool {
-    cfg!(feature = "video")
+    cfg!(all(feature = "video", target_os = "linux"))
 }
 
 #[cfg(test)]

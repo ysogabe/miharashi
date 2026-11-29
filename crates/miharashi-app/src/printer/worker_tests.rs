@@ -1839,7 +1839,7 @@ fn backoff_doubles_up_to_the_cap_and_resets() {
 
 #[test]
 fn production_timings_match_the_design() {
-    let t = Timings::production(5);
+    let t = Timings::production(5, 60);
     assert_eq!(t.tcp_connect, Duration::from_secs(5));
     assert_eq!(t.tls_handshake, Duration::from_secs(10));
     assert_eq!(t.connack_wait, Duration::from_secs(15));
@@ -1850,12 +1850,32 @@ fn production_timings_match_the_design() {
     assert_eq!(t.backoff_start, Duration::from_secs(5));
     assert_eq!(t.backoff_max, Duration::from_secs(60));
     assert_eq!(t.keepalive_secs, 60);
-    // 切断の条件は max(poll × 6, 30) 秒
-    assert_eq!(t.info_dead, Duration::from_secs(30));
-    assert_eq!(Timings::production(2).info_dead, Duration::from_secs(30));
-    assert_eq!(Timings::production(5).poll_every, Duration::from_secs(5));
-    assert_eq!(Timings::production(10).info_dead, Duration::from_secs(60));
-    assert_eq!(Timings::production(60).info_dead, Duration::from_secs(360));
+    // 切断の条件は max(poll × 6, 30, stale + 30) 秒。既定(poll 5・stale 60)では STALE(60 秒)が先、OFFLINE(90 秒)が後
+    assert_eq!(t.info_dead, Duration::from_secs(90));
+    assert!(t.info_dead > Duration::from_secs(60));
+    assert_eq!(Timings::production(2, 4).info_dead, Duration::from_secs(34));
+    assert_eq!(Timings::production(5, 10).info_dead, Duration::from_secs(40));
+    assert_eq!(Timings::production(5, 10).poll_every, Duration::from_secs(5));
+    assert_eq!(Timings::production(10, 20).info_dead, Duration::from_secs(60));
+    assert_eq!(Timings::production(60, 120).info_dead, Duration::from_secs(360));
+    assert_eq!(Timings::production(60, 3600).info_dead, Duration::from_secs(3630));
+}
+
+/// AC5: どの `poll_secs` と `stale_secs`(検証を通る組)でも、無応答の切断は STALE より後。
+#[test]
+fn info_dead_is_always_after_stale() {
+    let d = crate::config::ConfigPrinter::default();
+    assert!(
+        Timings::production(d.poll_secs, d.stale_secs).info_dead > Duration::from_secs(d.stale_secs)
+    );
+    for poll in 2..=60u64 {
+        for stale in [poll * 2, 60.max(poll * 2), 600, 3600] {
+            assert!(
+                Timings::production(poll, stale).info_dead >= Duration::from_secs(stale + 30),
+                "poll={poll} stale={stale}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2472,6 +2492,19 @@ fn every_report_is_published_even_when_it_changes_nothing_else() {
     assert!(r.changed && !r.valid_info);
     publisher.on_event(Event::Changed { valid_info: false }, &c);
     assert!(publisher.last.camera_present);
+}
+
+/// AC10: カメラの有無は接続ごとに未確認に戻る(新しい `peripherie` の返答を受けるまで、コマンドを許さない)。
+#[test]
+fn camera_presence_is_unconfirmed_again_on_every_new_session() {
+    let mut c = collector_with_secrets();
+    apply(&mut c, peripherie_report());
+    assert!(c.camera_present);
+    c.end_session();
+    c.begin_session(Redactor::without_secrets());
+    assert!(!c.camera_present);
+    apply(&mut c, peripherie_report());
+    assert!(c.camera_present);
 }
 
 #[test]
