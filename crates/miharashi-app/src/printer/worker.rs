@@ -678,6 +678,8 @@ pub struct Publisher {
     subscribed: bool,
     reached_subscribe: bool,
     temps: TempHistory,
+    /// 切断を公開した回数(`PrinterSnapshot::disconnects`)
+    disconnects: u64,
     last_temp_at: Option<Instant>,
     stale: Duration,
     temp_every: Duration,
@@ -703,6 +705,7 @@ impl Publisher {
             subscribed: false,
             reached_subscribe: false,
             temps: TempHistory::default(),
+            disconnects: 0,
             last_temp_at: None,
             stale: Duration::from_secs(stale_secs),
             temp_every,
@@ -764,6 +767,11 @@ impl Publisher {
             Link::Offline { since, .. } => since,
             _ => Instant::now(),
         };
+        // 切れたことを公開するたびではなく、`Offline` に変わるときだけ進める(再試行のたびに世代を進めない。
+        // `Offline` の間にエラーが確かめられることは無いので、これで切断をまたいだことは必ず分かる)
+        if !matches!(self.link, Link::Offline { .. }) {
+            self.disconnects = self.disconnects.wrapping_add(1);
+        }
         self.link = Link::Offline { since, reason };
         self.subscribed = false;
         // 切れたので、まだ出していない「つながった」は出さない
@@ -785,6 +793,7 @@ impl Publisher {
         let candidate = PrinterSnapshot {
             generation: self.last.generation,
             link: self.link.clone(),
+            disconnects: self.disconnects,
             subscribed: self.subscribed,
             reached_subscribe: self.reached_subscribe,
             last_info_at: col.last_info_at,

@@ -1696,6 +1696,41 @@ fn a_resubscribe_after_a_first_failure_waits_for_the_first_info() {
     ));
 }
 
+/// 切断の通し番号(`disconnects`)は、`Offline` に変わるたびに 1 つ進み、再試行の失敗では進まない(世代も進めない)。
+/// つなぎ直してまた切れたら、もう 1 つ進む。アラートの枠は、周期が止まっている間に切断をまたいだことをこれで知る。
+#[test]
+fn the_disconnect_counter_advances_once_per_drop_and_not_per_retry() {
+    let shared = Shared::new();
+    let log: LogFn = Arc::new(|_| {});
+    let mut publisher = Publisher::new(shared.clone(), log, 60, Duration::from_secs(10));
+    let c = collector_with_secrets();
+    assert_eq!(shared.load().disconnects, 0);
+    publisher.set_offline(LinkError::Unreachable, &c);
+    let first = shared.load();
+    assert_eq!(first.disconnects, 1);
+    // 再試行の失敗(理由が同じ)では、通し番号も世代も進めない
+    publisher.set_offline(LinkError::Unreachable, &c);
+    assert_eq!(shared.load().disconnects, 1);
+    assert_eq!(shared.load().generation, first.generation);
+    // 理由が変わっても、`Offline` のままなら同じ切断
+    publisher.set_offline(LinkError::Timeout, &c);
+    assert_eq!(shared.load().disconnects, 1);
+    // つながって、また切れたら進む
+    let mut c2 = collector_with_secrets();
+    let info = info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3").to_string();
+    let r = c2.apply(info.as_bytes(), Instant::now(), SystemTime::UNIX_EPOCH);
+    publisher.on_event(
+        Event::Changed {
+            valid_info: r.valid_info,
+        },
+        &c2,
+    );
+    assert!(matches!(shared.load().link, Link::Online));
+    assert_eq!(shared.load().disconnects, 1, "つながっただけでは進めない");
+    publisher.set_offline(LinkError::Timeout, &c2);
+    assert_eq!(shared.load().disconnects, 2);
+}
+
 /// 終了予定の基準(`remain_at`)は、残り時間の値と揃える。有効な `remain_time` を持つ `info` で更新し、
 /// `project` を読めて残り時間が無い `info`(`remain_time` なし・`project` が null)では捨てる。
 /// 温度などほかのレポートでは動かさず、panic のあとの復元でも戻る。

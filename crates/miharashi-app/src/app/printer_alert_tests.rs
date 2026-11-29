@@ -97,6 +97,8 @@ struct H {
     generation: u64,
     last_info: u64,
     mode: Mode,
+    /// スナップショットの切断の通し番号(`PrinterSnapshot::disconnects`)。worker が切断を公開するたびに進む
+    disconnects: u64,
     state: PrinterState,
     unconfirmed: BTreeSet<u64>,
     covered: Rc<RefCell<Vec<bool>>>,
@@ -146,6 +148,7 @@ impl H {
             generation: 0,
             last_info: 0,
             mode: Mode::Live,
+            disconnects: 0,
             state: PrinterState::default(),
             unconfirmed: BTreeSet::new(),
             covered,
@@ -178,6 +181,7 @@ impl H {
         self.shared.publish(Arc::new(PrinterSnapshot {
             generation: self.generation,
             link,
+            disconnects: self.disconnects,
             subscribed: true,
             last_info_at: Some(self.t0 + Duration::from_secs(self.last_info)),
             state: self.state.clone(),
@@ -300,6 +304,18 @@ impl H {
             TopKind::Keep => {}
         }
         (kind, self.last_top.clone())
+    }
+
+    /// CPU の画面の縁を除いた内側が、「下地 + そのアラート」と同じ(焼き付き対策の下地は数 px ずれるので縁は見ない)。
+    fn assert_cpu_inner(&mut self, want: &AlertView, msg: &str) {
+        let cpu = self.cpu();
+        let want_cpu = self.expect_cpu(Some(want));
+        let margin = 40usize;
+        let (w, hh) = (SIZE.0 as usize, SIZE.1 as usize);
+        for y in margin..hh - margin {
+            let row = |d: &[u8]| d[(y * w + margin) * 4..(y * w + w - margin) * 4].to_vec();
+            assert!(row(&cpu) == row(&want_cpu), "{msg} y={y}");
+        }
     }
 
     /// 期待する GPU の重ね絵: 透明の層に、そのアラートだけ。
@@ -1119,18 +1135,7 @@ fn a_printer_alert_ends_the_burn_in_effect_and_is_drawn_in_the_same_tick() {
     );
     let want = h.printer_view(1);
     assert_eq!(h.visible().as_ref(), Some(&want));
-    // 画面の下地は焼き付き対策で数 px ずれるので、縁を除いた内側が「下地 + アラート」と同じことを見る
-    let cpu = h.cpu();
-    let want_cpu = h.expect_cpu(Some(&want));
-    let margin = 40usize;
-    let (w, hh) = (SIZE.0 as usize, SIZE.1 as usize);
-    for y in margin..hh - margin {
-        let row = |d: &[u8]| d[(y * w + margin) * 4..(y * w + w - margin) * 4].to_vec();
-        assert!(
-            row(&cpu) == row(&want_cpu),
-            "同じ周期にアラートが描かれる(演出の絵ではない) y={y}"
-        );
-    }
+    h.assert_cpu_inner(&want, "同じ周期にアラートが描かれる(演出の絵ではない)");
     let (kind, top) = h.gpu();
     assert_eq!(kind, TopKind::Upload);
     let want_top = h.expect_top(&want);
@@ -1144,6 +1149,120 @@ fn a_printer_alert_ends_the_burn_in_effect_and_is_drawn_in_the_same_tick() {
     h.send_quake();
     h.tick_at(71);
     assert!(h.mgr.refreshing(), "地震では打ち切らない");
+}
+
+// ---- 切断の通し番号・点灯の最初のフレーム・描いた印 ----
+
+/// Provider は最新のスナップショットだけを読む。周期が止まっている間(VT が無効など)に切断・つなぎ直し・確かめ直しまで
+/// 進むと、次の周期の値は `Online` で確かめ済みに見える。切断の通し番号が変わったら、描いたものは `Dismissed`
+/// (出し直さない)、描いていないものは `Pending` に戻す(見られていないので、確かめられたら出す)。
+#[test]
+fn a_disconnect_skipped_between_two_ticks_does_not_reshow_a_drawn_alert() {
+    let mut h = H::new(30 * 60);
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(10);
+    let want = h.printer_view(1);
+    h.assert_frames(Some(&want), true);
+    assert_eq!(h.shown_len(), 1);
+    // 周期が止まっている間に切断・つなぎ直し・同じ発生の確かめ直しまで進み、中間の値は読まれない
+    h.disconnects += 1;
+    h.tick_at(h.secs + 300);
+    assert_eq!(h.visible(), None, "復帰後に同じ発生を出し直さない");
+    assert_eq!(h.showing(), None);
+    assert_eq!(h.state_of(1), Some(OccState::Dismissed));
+    assert!(!h.is_covered());
+    h.assert_frames(None, true);
+    assert_eq!(h.shown_len(), 1, "回数も 2 度数えない");
+    h.advance(3600);
+    assert_eq!(h.visible(), None);
+    // 切断がなければ通し番号は変わらず、続きの枠は何も動かない
+    let mut h = H::new(30 * 60);
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(10);
+    let want = h.printer_view(1);
+    h.assert_frames(Some(&want), true);
+    h.advance(120);
+    assert_eq!(h.visible().as_ref(), Some(&want));
+}
+
+/// 描かれていない枠は、切断を読み飛ばしても `Pending` に戻り、確かめられていれば出し直す(見られていない)。
+#[test]
+fn a_disconnect_skipped_between_two_ticks_returns_an_undrawn_alert_to_pending() {
+    let mut h = H::new(30 * 60);
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(10);
+    assert_eq!(h.showing(), Some(1));
+    assert_eq!(h.shown_len(), 1);
+    // 描かないまま、切断を読み飛ばす
+    h.disconnects += 1;
+    h.tick_at(20);
+    assert_eq!(h.shown_len(), 1, "戻した回数を数え直して、1 回だけ");
+    assert_eq!(h.state_of(1), Some(OccState::Showing { since: h.now() }));
+    let want = h.printer_view(1);
+    h.assert_frames(Some(&want), true);
+}
+
+/// 描いた枠を残して消灯 → 消灯中に焼き付き対策の演出が始まる → 点灯して、`tick` を挟まず描く。最初のフレームで
+/// アラートが描かれ(CPU・GPU とも)、キーで「まだ描かれていない枠」を閉じることにならない。
+#[test]
+fn turning_the_display_on_ends_a_burn_in_effect_that_started_while_off() {
+    let mut h = H::with_refresh(30 * 60, Duration::from_secs(60));
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(10);
+    let want = h.printer_view(1);
+    h.assert_frames(Some(&want), true);
+    let now = h.now();
+    h.mgr.set_display_on(false, now);
+    assert_eq!(h.visible(), None);
+    h.tick_at(70);
+    assert!(
+        h.mgr.refreshing(),
+        "消灯中は見えるアラートが無く、演出が始まる"
+    );
+    // 点灯して、次の tick より先に描く
+    let now = h.now();
+    h.mgr.set_display_on(true, now);
+    assert!(
+        !h.mgr.refreshing(),
+        "点灯で、見える枠があれば演出を打ち切る"
+    );
+    assert_eq!(h.visible().as_ref(), Some(&want));
+    h.assert_cpu_inner(&want, "点灯の最初のフレームでアラートが描かれる");
+    let (kind, top) = h.gpu();
+    assert_eq!(kind, TopKind::Upload, "GPU の重ね絵も作り直す");
+    let want_top = h.expect_top(&want);
+    assert!(top.as_deref() == Some(&want_top[..]));
+    assert_eq!(
+        h.state_of(1),
+        Some(OccState::Showing {
+            since: h.t0 + Duration::from_secs(10)
+        })
+    );
+}
+
+/// 描いた印は CPU の `render` だけ・GPU の `render_composite` だけでも付く(直後の切断で、どちらも出し直さない)。
+/// どちらも描かなければ付かない(`Pending` に戻る)。
+#[test]
+fn a_cpu_only_or_a_gpu_only_draw_marks_the_alert_as_seen() {
+    for (cpu, gpu, want_state) in [
+        (true, false, OccState::Dismissed),
+        (false, true, OccState::Dismissed),
+        (false, false, OccState::Pending),
+    ] {
+        let mut h = H::new(30 * 60);
+        h.open(1, TEMP, 12011, "エラー");
+        h.tick_at(10);
+        assert_eq!(h.showing(), Some(1));
+        if cpu {
+            h.cpu();
+        }
+        if gpu {
+            h.gpu();
+        }
+        h.mode = Mode::Offline;
+        h.tick_at(20);
+        assert_eq!(h.state_of(1), Some(want_state), "cpu = {cpu}, gpu = {gpu}");
+    }
 }
 
 // ---- 実機の順番(POC-009 付録 B)の通し ----

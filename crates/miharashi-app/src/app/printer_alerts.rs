@@ -72,6 +72,8 @@ pub struct PrinterAlerts {
     now: Option<Instant>,
     /// モニターが点いているか。消えている間、枠は `visible` から外す
     display_on: bool,
+    /// 直近に見たスナップショットの `disconnects`(まだ見ていなければ `None`)
+    seen_disconnects: Option<u64>,
 }
 
 impl PrinterAlerts {
@@ -84,6 +86,7 @@ impl PrinterAlerts {
             slot: None,
             now: None,
             display_on: true,
+            seen_disconnects: None,
         }
     }
 
@@ -217,6 +220,17 @@ impl PrinterAlerts {
         let Some(snap) = snap else {
             return;
         };
+
+        // 0. 切断をまたいだ。Provider は最新の値しか写さないので、周期が止まっている間(VT が無効など)に切断・
+        //    つなぎ直し・確かめ直しまで進むと、この周期の値は Online で確かめ済みに見える。鮮度や確かめ直しの判定より
+        //    前に枠を空け(描いたものは `Dismissed`、描いていないものは `Pending`)、復帰後に同じ発生を出し直さない
+        if self
+            .seen_disconnects
+            .is_some_and(|seen| seen != snap.disconnects)
+        {
+            self.release_slot();
+        }
+        self.seen_disconnects = Some(snap.disconnects);
 
         // 1. 閉じた発生(`errors` から消えた)を捨てる。閉じた根拠は `errors` の側にあるので、切断・STALE・
         //    つなぎ直しの未確認では捨てない(捨てるとつなぎ直しで「続き」にならない)

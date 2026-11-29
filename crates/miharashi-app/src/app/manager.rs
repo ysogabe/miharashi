@@ -623,6 +623,17 @@ impl ScreenManager {
             if let Some(p) = self.printer_alerts.as_mut() {
                 p.set_display_on(on);
             }
+            // 描いた枠を残して消灯すると、消灯中は見えるアラートが無いので焼き付き対策の演出が始まることがある。
+            // 実行ループは `tick` のあとに点灯してそのまま描くので、演出を残すと最初のフレームが演出になり、次の
+            // `tick` より先のキーで、まだ出ていない枠を閉じられる。点いた時点でプリンタの枠が見えるなら打ち切る
+            // (`tick` と同じ条件。地震・災害の枠が出ているときの動きは変えない)
+            if on
+                && self.refreshing.is_some()
+                && self.alert.is_none()
+                && self.visible_alert().is_some()
+            {
+                self.reset_refresh(now);
+            }
             // 消灯・復帰をはさむと、GPU 側の重ね絵が最後に転送したものか分からない(描かずに戻ったフレームがある)
             self.top_valid = false;
             self.update_presentation(now);

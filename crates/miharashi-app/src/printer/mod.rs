@@ -131,6 +131,10 @@ impl TempHistory {
 pub struct PrinterSnapshot {
     pub generation: u64,
     pub link: Link,
+    /// 切断を公開した回数(`Online` などから `Offline` に変わるたびに worker が 1 つ進める。再試行の間は進めない)。
+    /// Provider は最新のスナップショットだけを読むので、周期が止まっている間に切断・つなぎ直し・確かめ直しまで進んでも、
+    /// 切断をまたいだことをこの値で知る(アラートの枠は、変わったら一度空ける)
+    pub disconnects: u64,
     /// この接続で購読できたか(つながったが最初の `info` を待っている表示に使う)
     pub subscribed: bool,
     /// 直近の接続の試行が、購読まで届いたか(切れたあとも、次の試行が始まるまで残す。`printer-check` が出す)
@@ -158,6 +162,7 @@ impl PrinterSnapshot {
         Self {
             generation: 0,
             link: Link::Connecting,
+            disconnects: 0,
             subscribed: false,
             reached_subscribe: false,
             last_info_at: None,
