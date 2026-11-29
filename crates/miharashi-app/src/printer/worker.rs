@@ -350,12 +350,18 @@ pub struct Gate {
     /// 試験用: 受けたレポートを合成する前に待つ長さ(ミリ秒。解析・公開が遅い状況を作る)
     #[cfg(test)]
     pub(crate) apply_delay_ms: AtomicU64,
+    /// 試験用: `seal` が待っているあいだ、ロックを放して眠る長さ(ミリ秒。処理を終えた worker が、`seal` のロックの
+    /// 取り直しより先に次のパケットを読む状況を作る)。0 なら通常どおり Condvar で待つ
+    #[cfg(test)]
+    pub(crate) seal_relock_delay_ms: AtomicU64,
 }
 
 #[derive(Default)]
 struct GateState {
     busy: bool,
     sealed: bool,
+    /// 封印のあとに `enter` を断った(受けたパケットを捨てて接続を終えた)。接続の失敗ではない
+    refused: bool,
 }
 
 impl Gate {
@@ -367,10 +373,16 @@ impl Gate {
     fn enter(&self) -> bool {
         let mut st = self.lock();
         if st.sealed {
+            st.refused = true;
             return false;
         }
         st.busy = true;
         true
+    }
+
+    /// 封印のあとの受信を断って終えたか(`attempt_guarded` が、接続の失敗と区別するために見る)。
+    fn refused(&self) -> bool {
+        self.lock().refused
     }
 
     /// 受信済みの処理を終えた(公開まで済んだ)。
@@ -389,6 +401,16 @@ impl Gate {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
+            }
+            #[cfg(test)]
+            {
+                let ms = self.seal_relock_delay_ms.load(Ordering::Relaxed);
+                if ms > 0 {
+                    drop(st);
+                    std::thread::sleep(left.min(Duration::from_millis(ms)));
+                    st = self.lock();
+                    continue;
+                }
             }
             st = self
                 .cv
@@ -632,6 +654,8 @@ pub enum Event {
     Changed { valid_info: bool },
     /// 読み取りの 1 周(時間で決まる処理に使う)
     Tick,
+    /// 受けたバッチを全部公開して、受信済みの処理から出た(遅れてよいログはここで出す)
+    Released,
 }
 
 /// 状態を `Shared` に出す。つながりの状態(`Link`)・温度の履歴・ログを持つ。理由が変わったときだけログを出す。
@@ -648,6 +672,8 @@ pub struct Publisher {
     stale: Duration,
     temp_every: Duration,
     logged: Option<Logged>,
+    /// 「つながった」のログを出す番(`Event::Released` で出す)
+    online_log_due: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,6 +697,7 @@ impl Publisher {
             stale: Duration::from_secs(stale_secs),
             temp_every,
             logged: None,
+            online_log_due: false,
         }
     }
 
@@ -686,9 +713,15 @@ impl Publisher {
                 if came_online {
                     self.link = Link::Online;
                 }
-                // 公開が先(ログの出力が遅くても、受けた値の公開を待たせない)
+                // 公開が先。「つながった」のログは、そのバッチの公開と `release()` のあと(`Event::Released`)に出す
+                // (ログの出力が遅くても、受けた値の公開と `printer-check` の期限の確定を待たせない)
                 self.publish(col);
                 if came_online && self.logged != Some(Logged::Online) {
+                    self.online_log_due = true;
+                }
+            }
+            Event::Released => {
+                if std::mem::take(&mut self.online_log_due) && self.logged != Some(Logged::Online) {
                     (self.log)("printer: つながった");
                     self.logged = Some(Logged::Online);
                 }
@@ -723,6 +756,10 @@ impl Publisher {
         };
         self.link = Link::Offline { since, reason };
         self.subscribed = false;
+        // 切れたので、まだ出していない「つながった」は出さない
+        self.online_log_due = false;
+        // 公開が先、ログはあと(ログの出力が遅くても、切れた理由の公開を待たせない)
+        self.publish(col);
         if self.logged != Some(Logged::Offline(reason)) {
             if reason == LinkError::Internal {
                 (self.log)("printer: 内部のエラーでやり直す");
@@ -731,7 +768,6 @@ impl Publisher {
             }
             self.logged = Some(Logged::Offline(reason));
         }
-        self.publish(col);
     }
 
     /// 変わったときだけ、世代を 1 つ進めて公開する(再試行のたびに世代を進めない)。
@@ -1161,25 +1197,38 @@ impl Worker {
                 Incoming::ConnAck | Incoming::SubAck => return Err(LinkError::Mqtt),
             }
         }
-        // 受けたものは全部合成して公開した(書き込みはこのあと)
+        // 受けたものは全部合成して公開した(書き込みはこのあと)。遅れてよいログは、受信済みの処理から出たあとに
         wire.release();
+        obs(Event::Released, col);
         Ok(())
     }
 
     /// `attempt` を `catch_unwind` で包む。panic したら `Internal` を返し、状態を最後に公開した値へ戻す。
-    pub fn attempt_guarded(&mut self, col: &mut Collector, publisher: &mut Publisher) -> LinkError {
+    /// `printer-check` が期限を確定したあとの受信を断って終えたときは、接続の失敗ではなく `Ended::Sealed`。
+    pub fn attempt_guarded(&mut self, col: &mut Collector, publisher: &mut Publisher) -> Ended {
         publisher.reached_subscribe = false;
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.attempt(col, &mut |ev, c| publisher.on_event(ev, c))
         }));
         match result {
-            Ok(reason) => reason,
+            Ok(LinkError::Internal) if self.wiring.gate.refused() => Ended::Sealed,
+            Ok(reason) => Ended::Failed(reason),
             Err(_) => {
                 col.restore_from(&publisher.last);
-                LinkError::Internal
+                Ended::Failed(LinkError::Internal)
             }
         }
     }
+}
+
+/// 接続の 1 回の終わり方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// 接続が失敗して(切れて)終わった。理由を公開する
+    Failed(LinkError),
+    /// `printer-check` が期限を確定したあとの受信を断って終わった。接続の失敗ではないので、理由を公開せず、
+    /// 「切れた」のログも出さない(確定のあとに公開した値は、確定のときのスナップショットに入れない)
+    Sealed,
 }
 
 /// worker の本体のループ。`stop` が立つまで、つなぐ → 切れる → 待つ、を繰り返す。
@@ -1193,7 +1242,10 @@ pub fn run(host: String, stale_secs: u64, wiring: Wiring, shared: Shared, stop: 
     let mut col = Collector::new(Arc::new(AtomicU64::new(0)));
     let mut worker = Worker::new(host, wiring, stop.clone());
     while !stop.load(Ordering::Relaxed) {
-        let reason = worker.attempt_guarded(&mut col, &mut publisher);
+        let Ended::Failed(reason) = worker.attempt_guarded(&mut col, &mut publisher) else {
+            // 封印は `printer-check` だけが使う。常駐の worker には来ないが、来たら止める
+            break;
+        };
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -1220,9 +1272,11 @@ pub fn run_once(
     );
     let mut col = Collector::new(Arc::new(AtomicU64::new(0)));
     let mut worker = Worker::new(host, wiring, stop);
-    let reason = worker.attempt_guarded(&mut col, &mut publisher);
-    col.mark_unconfirmed();
-    publisher.set_offline(reason, &col);
+    // 封印による終わりは、切れた理由を公開しない(期限の確定のあとに公開すると、確定のスナップショットの理由が変わる)
+    if let Ended::Failed(reason) = worker.attempt_guarded(&mut col, &mut publisher) {
+        col.mark_unconfirmed();
+        publisher.set_offline(reason, &col);
+    }
 }
 
 /// worker のスレッドを起動する(名前は `printer`。panic の hook がこの名前を見る)。

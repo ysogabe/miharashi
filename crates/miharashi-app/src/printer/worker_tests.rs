@@ -2447,6 +2447,65 @@ fn printer_check_does_not_report_its_own_stop_as_the_reason() {
     }
 }
 
+/// 有効な `info` がまだ無く、期限の時点で worker が `info` 以外(tempature)を処理中。`printer-check` が封印して待っている
+/// あいだに、worker がバッチを終えて次のパケット(multiColorBox)を読むと、断られたことが接続の失敗(`internal`)として
+/// 公開されて、最終出力が `timeout` から `internal` に変わった。封印による終わりは切れた理由を公開しない。
+#[test]
+fn printer_check_reports_timeout_when_sealed_while_a_non_info_batch_is_processed() {
+    let reports: ReportFn = Arc::new(|kind| match kind {
+        "tempature" => vec![tempature_report(200)],
+        // 最初のバッチ(tempature)の処理中に届き、処理が終わったあとの最初の読み取りで受ける
+        "multiColorBox" => {
+            std::thread::sleep(Duration::from_millis(150));
+            vec![box_report("PLA")]
+        }
+        _ => Vec::new(),
+    });
+    let rig = Rig::new(true, vec![Sc::Serve(reports, false)]);
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.timings.info_dead = Duration::from_secs(20);
+    wiring.timings.connack_wait = Duration::from_secs(20);
+    // tempature を受けてから合成・公開するまで 1000ms。check の期限(300ms)はその途中に来る
+    wiring.gate.apply_delay_ms.store(1000, Ordering::Relaxed);
+    // 処理を終えた worker が、check のロックの取り直しより先に次のパケットを読む(250ms ごとにしか取り直さない)
+    wiring
+        .gate
+        .seal_relock_delay_ms
+        .store(250, Ordering::Relaxed);
+    let started = Instant::now();
+    let out = check::run_with(
+        LOCAL.into(),
+        60,
+        wiring,
+        h.stop.clone(),
+        Duration::from_millis(300),
+    );
+    assert_eq!(out.code, 1, "{}", out.text);
+    assert!(
+        out.text.contains("failed reason=timeout"),
+        "封印による終わりを接続の失敗にしない: {}",
+        out.text
+    );
+    assert!(!out.text.contains("internal"), "{}", out.text);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "処理の終わりまでしか待たない: {:?}",
+        started.elapsed()
+    );
+}
+
+/// 封印のあとの受信を断ると、それが残る(`attempt_guarded` はこれを見て、`Internal` を `Ended::Sealed` として返す)。
+#[test]
+fn a_connection_ended_by_the_seal_is_not_a_link_failure() {
+    let gate = Gate::default();
+    assert!(!gate.refused());
+    // 封印のあとに受けたパケットを断ると、断ったことが残る
+    gate.seal(Duration::from_millis(10), || ());
+    assert!(!gate.enter());
+    assert!(gate.refused());
+}
+
 /// 「つながった」のログは、受けた値の公開より後に出す(ログの出力が遅くても、公開を待たせない)。
 #[test]
 fn the_snapshot_is_published_before_the_connected_line_is_logged() {
@@ -2467,9 +2526,42 @@ fn the_snapshot_is_published_before_the_connected_line_is_logged() {
         info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),
     );
     publisher.on_event(Event::Changed { valid_info: true }, &c);
+    // バッチを公開して受信済みの処理から出る(`Released`)までは、出さない
+    assert!(seen.lock().unwrap().is_none(), "公開の前にログを出した");
+    publisher.on_event(Event::Released, &c);
     let snap = seen.lock().unwrap().clone().expect("ログが出た");
     assert!(matches!(snap.link, Link::Online), "{:?}", snap.link);
     assert!(snap.first_info_at.is_some());
+}
+
+/// 切れたときも、理由の公開がログより先(ログの出力が遅くても、`printer-check` が読む理由を待たせない)。
+#[test]
+fn the_offline_reason_is_published_before_the_disconnected_line_is_logged() {
+    let shared = Shared::new();
+    let seen: Arc<Mutex<Option<Arc<PrinterSnapshot>>>> = Arc::new(Mutex::new(None));
+    let log: LogFn = {
+        let (shared, seen) = (shared.clone(), seen.clone());
+        Arc::new(move |l| {
+            if l.contains("切れた") {
+                *seen.lock().unwrap() = Some(shared.load());
+            }
+        })
+    };
+    let mut publisher = Publisher::new(shared, log, 60, Duration::from_secs(10));
+    let c = collector_with_secrets();
+    publisher.set_offline(LinkError::Unreachable, &c);
+    let snap = seen.lock().unwrap().clone().expect("ログが出た");
+    assert!(
+        matches!(
+            snap.link,
+            Link::Offline {
+                reason: LinkError::Unreachable,
+                ..
+            }
+        ),
+        "{:?}",
+        snap.link
+    );
 }
 
 // ---- TLS: ハンドシェイクのあとの読み取り ----
