@@ -11,7 +11,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use std::net::TcpListener;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU16, AtomicUsize};
 
 // 偽の秘密(実機に似せない形)
 const TOKEN: &str = "TESTTOKEN0123456789ABCDEFGHIJKLM";
@@ -170,6 +170,8 @@ type StopHook = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
 struct Rig {
     http_port: u16,
     broker_port: u16,
+    /// 制御の応答の `broker` に書く口(既定は `broker_port`。TLS の中継を前に置く試験が変える)
+    advertised_broker: Arc<AtomicU16>,
     info_hits: Arc<AtomicUsize>,
     ctrl_hits: Arc<AtomicUsize>,
     broker_conns: Arc<AtomicUsize>,
@@ -397,14 +399,16 @@ impl Rig {
         let ctrl_hits = Arc::new(AtomicUsize::new(0));
         let mode = Arc::new(Mutex::new(HttpMode::Normal));
         let stop_hook: StopHook = Arc::new(Mutex::new(None));
+        let advertised_broker = Arc::new(AtomicU16::new(broker_port));
         let other_url = format!("http://{LOCAL}:{other_port}/stolen");
         {
-            let (info_hits, ctrl_hits, mode, done, stop_hook) = (
+            let (info_hits, ctrl_hits, mode, done, stop_hook, advertised) = (
                 info_hits.clone(),
                 ctrl_hits.clone(),
                 mode.clone(),
                 done.clone(),
                 stop_hook.clone(),
+                advertised_broker.clone(),
             );
             std::thread::spawn(move || {
                 while !done.load(Ordering::Relaxed) {
@@ -447,7 +451,7 @@ impl Rig {
                             continue;
                         }
                         let creds = json!({
-                            "broker": format!("mqtts://{LOCAL}:{broker_port}"),
+                            "broker": format!("mqtts://{LOCAL}:{}", advertised.load(Ordering::Relaxed)),
                             "username": USER, "password": PASS, "deviceId": DEVICE_ID,
                         })
                         .to_string();
@@ -464,6 +468,7 @@ impl Rig {
         Self {
             http_port,
             broker_port,
+            advertised_broker,
             info_hits,
             ctrl_hits,
             broker_conns,
@@ -1017,10 +1022,10 @@ fn a_tempature_error_with_the_same_code_keeps_its_number() {
     assert_eq!(c.state.errors[0].occurrence, occ);
 }
 
-/// `info` 由来のエラーは、有効な `info` で閉じる(`code` が無くても、有効なら閉じる)。有効でない `info`
-/// (読める項目が無い)では閉じない。
+/// `info` 由来のエラーは、`code` を読めた `info`(0 / 200)でだけ閉じる。有効な `info` でも、`code` が無い・型違いなら
+/// 閉じず、未確認のまま元の発生番号を残す(同じエラーが次に届いたとき、発生番号が変わらない)。
 #[test]
-fn an_info_error_is_closed_by_a_valid_info_only() {
+fn an_info_error_is_closed_only_by_an_info_whose_code_is_read() {
     let mut c = collector_with_secrets();
     apply(
         &mut c,
@@ -1035,9 +1040,43 @@ fn an_info_error_is_closed_by_a_valid_info_only() {
     apply(&mut c, json!({"type": "info", "data": {}}));
     apply(&mut c, json!({"type": "info", "data": "x"}));
     assert!(c.unconfirmed.contains(&occ));
-    apply(
+    // 有効な info でも、code が無い・型違い(文字列・小数・null・真偽値)なら閉じない
+    for bad in [
+        json!(null),
+        json!("200"),
+        json!(200.5),
+        json!(true),
+        json!([200]),
+    ] {
+        let mut v = info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3");
+        v["code"] = bad;
+        let r = apply(&mut c, v);
+        assert!(r.valid_info);
+        assert_eq!(c.state.errors.len(), 1, "{:?}", c.state.errors);
+        assert_eq!(c.state.errors[0].occurrence, occ);
+        assert!(c.unconfirmed.contains(&occ), "未確認のまま");
+    }
+    let r = apply(
         &mut c,
         no_code(info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3")),
+    );
+    assert!(r.valid_info);
+    assert_eq!(c.state.errors.len(), 1, "{:?}", c.state.errors);
+    assert!(c.unconfirmed.contains(&occ));
+    // 同じエラーが次に届いたとき、発生番号は元のまま(確かめられて未確認が外れる)
+    apply(
+        &mut c,
+        info_report(5, "e", "f.gcode.3mf", "Anycubic Kobra 3"),
+    );
+    assert_eq!(c.state.errors.len(), 1);
+    assert_eq!(c.state.errors[0].occurrence, occ);
+    assert!(c.unconfirmed.is_empty());
+    // code を読めた info(正常)で閉じる(別の接続で、同じことをもう一度)
+    c.mark_unconfirmed();
+    c.begin_session(Redactor::without_secrets());
+    apply(
+        &mut c,
+        info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),
     );
     assert!(c.state.errors.is_empty(), "{:?}", c.state.errors);
     assert!(c.unconfirmed.is_empty());
@@ -1221,14 +1260,23 @@ fn a_get_info_without_the_error_closes_it_and_old_codes_do_not_reopen_it() {
         ace_partial("autoUpdateInfo", json!([{"id": 0, "loaded_slot": 2}])),
     );
     assert!(ace_feed_error(&c).is_none(), "{occ}: {:?}", c.state.errors);
-    // 明示的な正常値(200)で届いたときも閉じる
-    let (mut c, _) = reconnected_with_ace_error(json!([{"id": 0, "feed_status": {"code": 31}}]));
+    // 明示的な正常値(200)が部分更新で届いても閉じない(閉じるのは getInfo だけ)。getInfo が正常値で届いたら閉じる
+    let (mut c, occ) = reconnected_with_ace_error(json!([{"id": 0, "feed_status": {"code": 31}}]));
     apply(
         &mut c,
         ace_partial(
             "feedFilament",
             json!([{"id": 0, "feed_status": {"code": 200}}]),
         ),
+    );
+    assert_eq!(ace_feed_error(&c), Some((occ, 31)));
+    assert!(
+        c.unconfirmed.contains(&occ),
+        "部分更新の 200 では未確認のまま"
+    );
+    apply(
+        &mut c,
+        ace_get_info(json!([{"id": 0, "feed_status": {"code": 200}}])),
     );
     assert!(ace_feed_error(&c).is_none());
     assert!(c.unconfirmed.is_empty());
@@ -1263,13 +1311,23 @@ fn a_normal_box_update_does_not_close_another_boxs_feed_error() {
         );
         assert_eq!(ace_feed_error(&c).map(|e| e.0), Some(occ), "bad={bad}");
         assert!(c.unconfirmed.contains(&occ));
-        // エラーの箱が明示的な正常値を届けたら閉じる
+        // エラーの箱が明示的な正常値を部分更新で届けても、未確認のエラーは閉じない
         apply(
             &mut c,
             ace_partial(
                 "feedFilament",
                 json!([{"id": bad, "feed_status": {"code": 200}}]),
             ),
+        );
+        assert_eq!(ace_feed_error(&c), Some((occ, 31)), "bad={bad}");
+        assert!(c.unconfirmed.contains(&occ), "bad={bad}");
+        // getInfo が箱全体を返せば閉じる
+        apply(
+            &mut c,
+            ace_get_info(json!([
+                {"id": bad, "feed_status": {"code": 200}},
+                {"id": ok, "feed_status": {"code": 200}},
+            ])),
         );
         assert!(
             ace_feed_error(&c).is_none(),
@@ -1310,6 +1368,80 @@ fn when_one_of_two_failing_boxes_recovers_the_remaining_error_is_not_confirmed_b
     );
     assert_eq!(ace_feed_error(&c), Some((new_occ, 32)));
     assert!(c.unconfirmed.is_empty());
+}
+
+/// 箱 0 に古い異常があり、`getInfo` が箱 1 の異常だけを返したとき: 同じレポートの処理の中で、箱 1 の異常が
+/// 公開される(箱 0 の古い値で元の箱が選ばれて、箱 1 の異常が次のレポートまで出ない、ということがない)。
+#[test]
+fn a_get_info_with_only_the_other_boxs_error_publishes_that_error_in_the_same_report() {
+    let (mut c, old) = reconnected_with_ace_error(json!([{"id": 0, "feed_status": {"code": 31}}]));
+    apply(
+        &mut c,
+        ace_get_info(json!([{"id": 1, "feed_status": {"code": 32}}])),
+    );
+    let (occ, code) = ace_feed_error(&c).expect("箱 1 の異常が、このレポートで公開される");
+    assert_eq!(code, 32);
+    assert_ne!(occ, old, "箱 0 の古い異常は閉じて、新しい発生になる");
+    assert!(
+        !c.unconfirmed.contains(&occ),
+        "この接続で届いた値なので確かめられている"
+    );
+    assert!(c.unconfirmed.is_empty());
+    // 箱 0 の古い値は無効になっている(次の部分更新で開き直さない)
+    assert_eq!(
+        c.state.ace.iter().find(|b| b.id == 0).unwrap().feed_code,
+        None
+    );
+    apply(
+        &mut c,
+        ace_partial("autoUpdateInfo", json!([{"id": 0, "loaded_slot": 2}])),
+    );
+    assert_eq!(ace_feed_error(&c), Some((occ, 32)));
+    // 箱 1 が正常に戻れば閉じる(この接続で届いた値なので、部分更新でも閉じる)
+    apply(
+        &mut c,
+        ace_partial(
+            "feedFilament",
+            json!([{"id": 1, "feed_status": {"code": 200}}]),
+        ),
+    );
+    assert!(ace_feed_error(&c).is_none(), "{:?}", c.state.errors);
+}
+
+/// 未確認の給紙のエラーは、別の箱の正常値の部分更新でも、そのエラーの箱の正常値の部分更新でも閉じない。
+/// 閉じるのは `getInfo` が箱を読めた返事で、そのエラーを確かめなかったときだけ。
+#[test]
+fn an_unconfirmed_feed_error_is_not_closed_by_any_partial_update_even_with_200() {
+    for partial_box in [0u8, 1] {
+        let (mut c, occ) = reconnected_with_ace_error(json!([
+            {"id": 0, "feed_status": {"code": 31}},
+            {"id": 1, "feed_status": {"code": 200}},
+        ]));
+        for action in ["feedFilament", "autoUpdateInfo", "setInfo"] {
+            let r = apply(
+                &mut c,
+                ace_partial(
+                    action,
+                    json!([{"id": partial_box, "feed_status": {"code": 200}}]),
+                ),
+            );
+            assert!(r.changed);
+            assert_eq!(
+                ace_feed_error(&c),
+                Some((occ, 31)),
+                "{action} box={partial_box}: {:?}",
+                c.state.errors
+            );
+            assert!(c.unconfirmed.contains(&occ), "{action} box={partial_box}");
+        }
+        // 箱を読めた getInfo が、そのエラーを確かめなければ閉じる
+        apply(
+            &mut c,
+            ace_get_info(json!([{"id": partial_box, "feed_status": {"code": 200}}])),
+        );
+        assert!(ace_feed_error(&c).is_none(), "box={partial_box}");
+        assert!(c.unconfirmed.is_empty());
+    }
 }
 
 #[test]
@@ -1451,6 +1583,25 @@ fn a_tls_connection_to_a_plaintext_peer_or_a_closed_port_fails_with_a_kind_only(
 /// `printer-check`)のどちらにも出ないことを確かめる。混ぜる場所は、エラーの原文(`msg`)に加えて、
 /// ファイル名・機種名・FW・材質。
 fn ac12_case(name: &str, msg: &str, file: &str, model: &str, fw: &str, material: &str) {
+    ac12_case_extra(name, msg, file, model, fw, material, &[]);
+}
+
+/// `extra`: `secrets()` のほかに、どこにも出てはいけない文字列(形だけで伏せる値の断片)。
+fn ac12_case_extra(
+    name: &str,
+    msg: &str,
+    file: &str,
+    model: &str,
+    fw: &str,
+    material: &str,
+    extra: &[&str],
+) {
+    let no_secret = |what: &str, text: &str| {
+        assert_no_secret(what, text);
+        for e in extra {
+            assert!(!text.contains(e), "{what} に {e} が出ている: {text}");
+        }
+    };
     let dirty = reports(
         info_report_fw(5, msg, file, model, fw),
         tempature_report(200),
@@ -1491,13 +1642,13 @@ fn ac12_case(name: &str, msg: &str, file: &str, model: &str, fw: &str, material:
     )
     .collect();
     for f in &fields {
-        assert_no_secret(&format!("{name}: 取り込んだ値"), f);
+        no_secret(&format!("{name}: 取り込んだ値"), f);
     }
-    assert_no_secret(
+    no_secret(
         &format!("{name}: PrinterState の Debug"),
         &format!("{:?}", snap.state),
     );
-    assert_no_secret(
+    no_secret(
         &format!("{name}: PrinterSnapshot の Debug"),
         &format!("{snap:?}"),
     );
@@ -1506,7 +1657,7 @@ fn ac12_case(name: &str, msg: &str, file: &str, model: &str, fw: &str, material:
         "{name}: エラーの原文は伏せて残す"
     );
     for l in h.log_lines() {
-        assert_no_secret("ログ", &l);
+        no_secret("ログ", &l);
     }
     for e in [
         LinkError::Unreachable,
@@ -1519,10 +1670,10 @@ fn ac12_case(name: &str, msg: &str, file: &str, model: &str, fw: &str, material:
         LinkError::Timeout,
         LinkError::Internal,
     ] {
-        assert_no_secret("LinkError", &format!("{e:?} {e}"));
+        no_secret("LinkError", &format!("{e:?} {e}"));
     }
     // 設定の Debug は host を出さない
-    assert_no_secret("ConfigPrinter の Debug", &format!("{:?}", local_config()));
+    no_secret("ConfigPrinter の Debug", &format!("{:?}", local_config()));
 
     // printer-check の出力
     let rig = Rig::new(true, vec![Sc::Serve(dirty, false)]);
@@ -1535,7 +1686,7 @@ fn ac12_case(name: &str, msg: &str, file: &str, model: &str, fw: &str, material:
         Duration::from_secs(10),
     );
     assert_eq!(out.code, 0, "{name}: {}", out.text);
-    assert_no_secret(&format!("{name}: printer-check の出力"), &out.text);
+    no_secret(&format!("{name}: printer-check の出力"), &out.text);
     assert!(
         out.text.contains("error source=info code=5 confirmed=yes"),
         "{}",
@@ -1548,7 +1699,7 @@ fn ac12_case(name: &str, msg: &str, file: &str, model: &str, fw: &str, material:
         out.text
     );
     for h in h.log_lines() {
-        assert_no_secret("ログ(printer-check)", &h);
+        no_secret("ログ(printer-check)", &h);
     }
 }
 
@@ -1584,6 +1735,93 @@ fn nothing_the_printer_sends_leaks_into_logs_debug_snapshots_or_check_output() {
         DEVICE_ID,
         USER,
     );
+}
+
+/// 各欄(`msg`・ファイル名・機種名・FW・材質)に、各種の偽の秘密を 1 つずつ入れる。欄の長さの内側に置く
+/// (長さで切られて消えたものを、伏せられたことにしない)。機種名・FW・材質は `[A-Za-z0-9 ._+-]` だけが値に
+/// なるので、`:` や `/` を含むもの(コロン区切りの MAC・URL)は、伏せる前に文字の制限で落ちる。その欄では
+/// 文字の制限を通る形(ハイフン区切りの MAC)で、形による伏せを確かめる。
+#[test]
+fn every_kind_of_fake_secret_in_every_field_is_gone_from_the_state_and_the_outputs() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Field {
+        Msg,
+        File,
+        Model,
+        Fw,
+        Material,
+    }
+    // (欄の名前, 欄, 上限の文字数, 欄の中身)
+    type FieldRow = (&'static str, Field, usize, fn(&str) -> String);
+    let fields: [FieldRow; 5] = [
+        ("msg", Field::Msg, 200, |s| format!("ok {s}")),
+        ("filename", Field::File, 255, |s| {
+            format!("part-{s}.gcode.3mf")
+        }),
+        ("model", Field::Model, 64, |s| format!("Kobra {s}")),
+        ("fw", Field::Fw, 64, |s| s.to_string()),
+        ("material", Field::Material, 16, |s| s.to_string()),
+    ];
+    let url = "https://example.invalid/a?b=c";
+    // (名前, 値, 機種名・FW・材質の欄に入れられるか(文字の制限を通る形か), 出てはいけない断片)
+    let kinds: [(&str, &str, bool, &[&str]); 7] = [
+        ("token", TOKEN, true, &[]),
+        ("password", PASS, true, &[]),
+        ("deviceId", DEVICE_ID, true, &[]),
+        ("IP", LOCAL, true, &[]),
+        ("MAC(コロン)", MAC, false, &[]),
+        (
+            "MAC(ハイフン)",
+            "AA-BB-CC-DD-EE-FF",
+            true,
+            &["AA-BB-CC-DD-EE-FF"],
+        ),
+        ("URL", url, false, &["example.invalid", "://"]),
+    ];
+    let mut ran = 0;
+    for (fname, field, limit, wrap) in fields {
+        for (kname, secret, identifier_ok, extra) in kinds {
+            let identifier_field = matches!(field, Field::Model | Field::Fw | Field::Material);
+            if identifier_field && !identifier_ok {
+                continue;
+            }
+            let put = wrap(secret);
+            if put.chars().count() > limit {
+                // 欄に入りきらない(長さで切られて消えるので、この欄では確かめられない)
+                assert!(
+                    field == Field::Material,
+                    "{fname} の欄に {kname} が入りきらない: {put}"
+                );
+                continue;
+            }
+            let (mut msg, mut file, mut model, mut fw, mut material) = (
+                "ok".to_string(),
+                "plain.gcode.3mf".to_string(),
+                "Kobra".to_string(),
+                "2.4.6".to_string(),
+                "PLA".to_string(),
+            );
+            match field {
+                Field::Msg => msg = put,
+                Field::File => file = put,
+                Field::Model => model = put,
+                Field::Fw => fw = put,
+                Field::Material => material = put,
+            }
+            ac12_case_extra(
+                &format!("{fname} に {kname}"),
+                &msg,
+                &file,
+                &model,
+                &fw,
+                &material,
+                extra,
+            );
+            ran += 1;
+        }
+    }
+    // 材質(16 文字)に入るのは、password と IP だけ。確かめた組み合わせが減ったら気づく
+    assert!(ran >= 25, "確かめた組み合わせが減った: {ran}");
 }
 
 #[test]
@@ -1952,6 +2190,431 @@ fn printer_check_with_a_delayed_info_succeeds_before_the_limit_and_fails_after_i
     assert!(!out.text.contains("printer-check: ok"), "{}", out.text);
 }
 
+// ---- TLS: ハンドシェイクのあとの読み取り ----
+
+/// 試験専用の自己署名の証明書と鍵(127.0.0.1 用、期限は 100 年。どこにも使わない。クライアントは証明書を
+/// 検証しないので、中身は問わない)。
+const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBkDCCATagAwIBAgIUUSReGbGsVbSub/eO+xBXRyGtP+cwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJMTI3LjAuMC4xMCAXDTI2MTEyOTAzMzkzMVoYDzIxMjYxMTA1
+MDMzOTMxWjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASQilhP4SPhODNKL724sjdP+2IqYSOmsRx+pxUuR/B0dUkZmzyAPb0g
+3Ew6D6doUmmKbtCw/5gZNsKU3Es91lIdo2QwYjAdBgNVHQ4EFgQUEk2ErKorX4gD
+dUecyLRJFCBUDJAwHwYDVR0jBBgwFoAUEk2ErKorX4gDdUecyLRJFCBUDJAwDwYD
+VR0TAQH/BAUwAwEB/zAPBgNVHREECDAGhwR/AAABMAoGCCqGSM49BAMCA0gAMEUC
+IC1Yj0CrlOXK7lUbWLd0R1RzNRediywzipi0uXRzGd87AiEA9YrTGIfnYDsfMjFa
+R/EmLUPFzw67oPu5W+1xmtm0gmw=
+-----END CERTIFICATE-----
+";
+const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQ6Qdb8ndUdY+nWkS
+rt2bfT6w29d0572p+7ScTILlbpahRANCAASQilhP4SPhODNKL724sjdP+2IqYSOm
+sRx+pxUuR/B0dUkZmzyAPb0g3Ew6D6doUmmKbtCw/5gZNsKU3Es91lId
+-----END PRIVATE KEY-----
+";
+
+fn tls_server_config() -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certs = vec![CertificateDer::from_pem_slice(TEST_CERT_PEM.as_bytes()).unwrap()];
+    let key = PrivateKeyDer::from_pem_slice(TEST_KEY_PEM.as_bytes()).unwrap();
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    )
+}
+
+/// ハンドシェイクのあと、書き込みを 1 バイトずつ `drip` の間隔で送るソケット(レコードが少しずつ届く相手)。
+struct DripSock {
+    inner: TcpStream,
+    /// 1 バイトごとの間隔(マイクロ秒。0 なら普通に送る)
+    drip_us: Arc<AtomicU64>,
+    done: Arc<AtomicBool>,
+}
+
+impl Read for DripSock {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DripSock {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let us = self.drip_us.load(Ordering::Relaxed);
+        if us == 0 {
+            return self.inner.write(buf);
+        }
+        for b in buf {
+            if self.done.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.inner.write_all(&[*b])?;
+            self.inner.flush()?;
+            std::thread::sleep(Duration::from_micros(us));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct TlsProxy {
+    port: u16,
+    /// TLS 1.3 でハンドシェイクが済んだか
+    tls13: Arc<AtomicBool>,
+}
+
+/// TLS を終端して、平文のブローカー(`Rig` のもの)へつなぐ試験用の中継。`drip` が 0 でなければ、ハンドシェイクの
+/// あとの書き込み(セッションチケット・CONNACK など)を 1 バイトずつその間隔で送る。
+fn tls_proxy(backend_port: u16, drip: Duration, done: Arc<AtomicBool>) -> TlsProxy {
+    let listener = TcpListener::bind((LOCAL, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let tls13 = Arc::new(AtomicBool::new(false));
+    {
+        let (done, tls13) = (done.clone(), tls13.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let (done, tls13) = (done.clone(), tls13.clone());
+                        std::thread::spawn(move || {
+                            proxy_session(s, backend_port, drip, done, tls13);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+    }
+    TlsProxy { port, tls13 }
+}
+
+fn proxy_session(
+    client: TcpStream,
+    backend_port: u16,
+    drip: Duration,
+    done: Arc<AtomicBool>,
+    tls13: Arc<AtomicBool>,
+) {
+    client.set_nonblocking(false).unwrap();
+    let _ = client.set_nodelay(true);
+    client
+        .set_read_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+    let drip_us = Arc::new(AtomicU64::new(0));
+    let sock = DripSock {
+        inner: client,
+        drip_us: drip_us.clone(),
+        done: done.clone(),
+    };
+    let conn = rustls::ServerConnection::new(tls_server_config()).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    while tls.conn.is_handshaking() {
+        if done.load(Ordering::Relaxed) {
+            return;
+        }
+        match tls.conn.complete_io(&mut tls.sock) {
+            Ok(_) => {}
+            Err(e) if is_timeout(&e) => {}
+            Err(_) => return,
+        }
+    }
+    tls13.store(
+        tls.conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3),
+        Ordering::Relaxed,
+    );
+    drip_us.store(u64::try_from(drip.as_micros()).unwrap(), Ordering::Relaxed);
+    let Ok(mut backend) = TcpStream::connect((LOCAL, backend_port)) else {
+        return;
+    };
+    backend
+        .set_read_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    loop {
+        if done.load(Ordering::Relaxed) {
+            return;
+        }
+        match tls.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if backend.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(e) if is_timeout(&e) => {}
+            Err(_) => return,
+        }
+        match backend.read(&mut buf) {
+            Ok(0) => {
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                return;
+            }
+            Ok(n) => {
+                if tls.write_all(&buf[..n]).is_err() || tls.flush().is_err() {
+                    return;
+                }
+            }
+            Err(e) if is_timeout(&e) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// 本番の TLS の接続(`TlsConnector`)で、TLS 1.3 のハンドシェイクのあとに続くセッションチケットを受けてから、
+/// MQTT(CONNECT → SUBSCRIBE → 問い合わせ → `info` など)が通る。
+#[test]
+fn mqtt_works_over_the_production_tls_connection_after_the_tls_1_3_session_tickets() {
+    let rig = Rig::new(true, vec![Sc::Serve(good(), true)]);
+    let proxy = tls_proxy(rig.broker_port, Duration::ZERO, rig.done.clone());
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.connector = Box::new(TlsConnector::new().unwrap());
+    wiring.ports.broker = proxy.port;
+    rig.advertised_broker.store(proxy.port, Ordering::Relaxed);
+    wiring.timings.connack_wait = Duration::from_secs(10);
+    wiring.timings.suback_wait = Duration::from_secs(10);
+    wiring.timings.info_dead = Duration::from_secs(10);
+    let (reason, events, snap) = one_attempt_wiring(wiring, h.stop.clone());
+    assert!(
+        proxy.tls13.load(Ordering::Relaxed),
+        "TLS 1.3 で試験している"
+    );
+    assert!(events.contains(&Event::Subscribed), "{reason:?}");
+    assert!(snap.first_info_at.is_some() && snap.last_info_at.is_some());
+    for t in [
+        ReportType::Info,
+        ReportType::Tempature,
+        ReportType::MultiColorBox,
+        ReportType::Peripherie,
+    ] {
+        assert!(snap.report_counts.contains_key(&t), "{t:?}");
+    }
+    // 中継が、peripherie に答えたあと切る
+    assert_eq!(reason, LinkError::Unreachable);
+}
+
+/// TLS のレコードが 1 バイトずつ届く相手でも、読み取りは 1 回ごとに戻り、停止の印(1 秒ごとの確認)と
+/// 各段の期限(CONNACK の 15 秒など)を見られる。
+#[test]
+fn a_tls_record_that_arrives_a_byte_at_a_time_does_not_hold_the_stop_check_or_the_deadlines() {
+    // (a) 停止の印
+    let rig = Rig::new(true, vec![Sc::Serve(good(), false)]);
+    // 8 ms / バイト(読み取りのタイムアウト 20 ms より短い間隔で届き続ける): ハンドシェイクのあとのセッション
+    // チケットだけで数秒かかる。`StreamOwned` は、この間ずっと 1 回の `read` から戻らない
+    let proxy = tls_proxy(rig.broker_port, Duration::from_millis(8), rig.done.clone());
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.connector = Box::new(TlsConnector::new().unwrap());
+    wiring.ports.broker = proxy.port;
+    rig.advertised_broker.store(proxy.port, Ordering::Relaxed);
+    wiring.timings.connack_wait = Duration::from_secs(60);
+    wiring.timings.info_dead = Duration::from_secs(60);
+    let stop = h.stop.clone();
+    let started = Instant::now();
+    std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(500));
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    let (reason, events, _) = one_attempt_wiring(wiring, stop);
+    assert_eq!(reason, LinkError::Internal);
+    assert!(
+        started.elapsed() < Duration::from_millis(500 + 1000),
+        "停止の印のあと、すぐ戻る: {:?}",
+        started.elapsed()
+    );
+    // 少しずつ届くあいだも、読み取りの 1 周(`Tick`)が回っていた
+    let ticks = events.iter().filter(|e| **e == Event::Tick).count();
+    assert!(ticks >= 5, "Tick が回っていない: {ticks}");
+
+    // (b) CONNACK の期限
+    let rig = Rig::new(true, vec![Sc::Serve(good(), false)]);
+    let proxy = tls_proxy(rig.broker_port, Duration::from_millis(8), rig.done.clone());
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.connector = Box::new(TlsConnector::new().unwrap());
+    wiring.ports.broker = proxy.port;
+    rig.advertised_broker.store(proxy.port, Ordering::Relaxed);
+    wiring.timings.connack_wait = Duration::from_millis(600);
+    let started = Instant::now();
+    let (reason, _, _) = one_attempt_wiring(wiring, h.stop.clone());
+    assert_eq!(reason, LinkError::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "期限で戻る: {:?}",
+        started.elapsed()
+    );
+}
+
+/// 接続(TLS を含む)が済んだ直後に停止の印が立っていれば、CONNECT を送らずに終わる。
+#[test]
+fn a_stop_flag_set_right_after_the_connection_is_made_stops_before_connect_is_sent() {
+    struct StopAfter {
+        inner: Box<dyn Connector>,
+        stop: Arc<AtomicBool>,
+    }
+    impl Connector for StopAfter {
+        fn connect(
+            &mut self,
+            ip: Ipv4Addr,
+            port: u16,
+            t: &Timings,
+        ) -> Result<Box<dyn Conn>, LinkError> {
+            let c = self.inner.connect(ip, port, t)?;
+            self.stop.store(true, Ordering::Relaxed);
+            Ok(c)
+        }
+    }
+    let rig = Rig::new(true, vec![Sc::Silent]);
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    let began = Arc::new(Mutex::new(None));
+    let slow = SlowConnector {
+        inner: wiring.connector,
+        // 最初の書き込み(CONNECT)が始まったら記録する
+        after: 0,
+        delay: Duration::ZERO,
+        began: began.clone(),
+    };
+    wiring.connector = Box::new(StopAfter {
+        inner: Box::new(slow),
+        stop: h.stop.clone(),
+    });
+    let (reason, events, _) = one_attempt_wiring(wiring, h.stop.clone());
+    assert_eq!(reason, LinkError::Internal);
+    assert!(began.lock().unwrap().is_none(), "CONNECT を書いていない");
+    assert!(!events.contains(&Event::Subscribed));
+}
+
+// ---- 受信時刻: 書き込みの待ちを含めない ----
+
+/// `after` 回目までの書き込みはそのまま通し、そのあとの最初の書き込みだけ `delay` 待ってから通す接続
+/// (CONNECT・SUBSCRIBE のあと、最初の問い合わせの書き込みが遅い、という状況を作る)。遅れ始めた時刻を記録する。
+struct SlowWrite {
+    inner: Box<dyn Conn>,
+    writes: usize,
+    after: usize,
+    delay: Duration,
+    began: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Read for SlowWrite {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Write for SlowWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        if self.writes == self.after + 1 {
+            *self.began.lock().unwrap() = Some(Instant::now());
+            std::thread::sleep(self.delay);
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct SlowConnector {
+    inner: Box<dyn Connector>,
+    after: usize,
+    delay: Duration,
+    began: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Connector for SlowConnector {
+    fn connect(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        t: &Timings,
+    ) -> Result<Box<dyn Conn>, LinkError> {
+        let inner = self.inner.connect(ip, port, t)?;
+        Ok(Box::new(SlowWrite {
+            inner,
+            writes: 0,
+            after: self.after,
+            delay: self.delay,
+            began: self.began.clone(),
+        }))
+    }
+}
+
+/// SUBACK と同じ読み取りで `info` を受けたあと、最初の問い合わせの書き込みが遅れても、`info` の受信時刻は
+/// 読み取った直後(書き込みの待ちより前)。
+#[test]
+fn the_time_of_an_info_that_came_with_the_suback_does_not_include_the_slow_first_write() {
+    let rig = Rig::new(true, vec![Sc::SubAckWithInfo(Tail::Eof)]);
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.timings.info_dead = Duration::from_secs(20);
+    let began = Arc::new(Mutex::new(None));
+    wiring.connector = Box::new(SlowConnector {
+        inner: wiring.connector,
+        // CONNECT・SUBSCRIBE の 2 回のあと、最初の問い合わせ
+        after: 2,
+        delay: Duration::from_millis(600),
+        began: began.clone(),
+    });
+    let (_reason, _events, snap) = one_attempt_wiring(wiring, h.stop.clone());
+    let began = began.lock().unwrap().expect("遅い書き込みまで進んだ");
+    let first = snap.first_info_at.expect("info を受けた");
+    assert!(
+        first <= began,
+        "受信時刻は、問い合わせの書き込みが始まるより前: {:?} 遅い",
+        first.saturating_duration_since(began)
+    );
+    assert!(snap.reached_subscribe);
+}
+
+/// 期限(`--seconds`)の内側で `info` を受けていれば、そのあとの書き込みの待ちが期限をまたいでも、
+/// `printer-check` は成功する(期限に達したあとに最後のスナップショットを読み直して決める)。
+#[test]
+fn printer_check_succeeds_when_the_info_arrived_in_time_but_the_next_write_crosses_the_limit() {
+    let rig = Rig::new(true, vec![Sc::SubAckWithInfo(Tail::Eof)]);
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.timings.info_dead = Duration::from_secs(20);
+    wiring.timings.connack_wait = Duration::from_secs(5);
+    wiring.timings.suback_wait = Duration::from_secs(5);
+    wiring.connector = Box::new(SlowConnector {
+        inner: wiring.connector,
+        after: 2,
+        delay: Duration::from_millis(2500),
+        began: Arc::new(Mutex::new(None)),
+    });
+    let started = Instant::now();
+    let out = check::run_with(
+        LOCAL.into(),
+        60,
+        wiring,
+        h.stop.clone(),
+        Duration::from_millis(1500),
+    );
+    assert_eq!(out.code, 0, "{}", out.text);
+    assert!(out.text.starts_with("printer-check: ok"), "{}", out.text);
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "期限で終える(書き込みの待ちは待たない)"
+    );
+    assert_no_secret("printer-check", &out.text);
+}
+
 // ---- TLS の期限: ハンドシェイク全体 ----
 
 /// 平文の TCP で ClientHello を受け、(a) 何も返さない (b) TLS のレコードのヘッダを送って本文を 1 バイトずつ
@@ -2110,26 +2773,51 @@ fn a_panic_while_composing_a_report_restores_the_state_and_the_next_round_hits_d
 /// 単発の失敗(不正な SUBACK など)も、本番のループで「待ちに入る時点の Offline」と「次の探索・制御」まで確かめる。
 #[test]
 fn every_failure_kind_goes_offline_at_the_wait_and_the_loop_tries_discovery_and_control_again() {
-    let cases: Vec<(&str, Sc, LinkError)> = vec![
-        ("途中の切断", Sc::Drop, LinkError::Unreachable),
-        ("CONNACK の拒否", Sc::ConnAckRefused, LinkError::Rejected),
-        ("SUBACK の拒否(0x80)", Sc::SubAck(0x80), LinkError::Rejected),
-        ("SUBACK の戻り値が QoS 1", Sc::SubAck(0x01), LinkError::Mqtt),
+    // (名前, ブローカーの口が開いているか, 筋書き, 切れた理由)
+    let cases: Vec<(&str, bool, Sc, LinkError)> = vec![
+        // TCP の接続の拒否(閉じた口。筋書きは使われない)
+        ("接続の拒否", false, Sc::Drop, LinkError::Unreachable),
+        ("途中の切断", true, Sc::Drop, LinkError::Unreachable),
+        (
+            "CONNACK の拒否",
+            true,
+            Sc::ConnAckRefused,
+            LinkError::Rejected,
+        ),
+        (
+            "SUBACK の拒否(0x80)",
+            true,
+            Sc::SubAck(0x80),
+            LinkError::Rejected,
+        ),
+        (
+            "SUBACK の戻り値が QoS 1",
+            true,
+            Sc::SubAck(0x01),
+            LinkError::Mqtt,
+        ),
         (
             "SUBACK のパケット ID 違い",
+            true,
             Sc::SubAckWrongId,
             LinkError::Mqtt,
         ),
-        ("無応答", Sc::Silent, LinkError::Timeout),
-        ("ack と PINGRESP だけ", Sc::AcksOnly, LinkError::Timeout),
+        ("無応答", true, Sc::Silent, LinkError::Timeout),
+        (
+            "ack と PINGRESP だけ",
+            true,
+            Sc::AcksOnly,
+            LinkError::Timeout,
+        ),
         (
             "info のあと不正なパケット",
+            true,
             Sc::SubAckWithInfo(Tail::Garbage),
             LinkError::Mqtt,
         ),
     ];
-    for (name, sc, want) in cases {
-        let rig = Rig::new(true, vec![sc]);
+    for (name, broker_up, sc, want) in cases {
+        let rig = Rig::new(broker_up, vec![sc]);
         let h = Harness::new();
         let seen = run_rounds(&rig, &h, 2);
         assert_eq!(seen.len(), 2, "{name}");
@@ -2151,7 +2839,11 @@ fn every_failure_kind_goes_offline_at_the_wait_and_the_loop_tries_discovery_and_
             2,
             "{name}: 制御の POST"
         );
-        assert_eq!(rig.broker_conns.load(Ordering::Relaxed), 2, "{name}");
+        assert_eq!(
+            rig.broker_conns.load(Ordering::Relaxed),
+            if broker_up { 2 } else { 0 },
+            "{name}"
+        );
         // 待ちは 5 秒から倍(有効な info を受けた試行のあとだけ 5 秒に戻る)
         let want: [u64; 2] = if matches!(want, LinkError::Mqtt) && name.starts_with("info") {
             [5, 5]

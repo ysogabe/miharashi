@@ -1035,7 +1035,15 @@ impl std::fmt::Debug for ConfigPrinter {
             .field("poll_secs", &self.poll_secs)
             .field("stale_secs", &self.stale_secs)
             .field("model_dir", &"(伏せる)")
-            .field("camera", &self.camera)
+            // `enabled = false` では検証しないので、誤って貼った URL や秘密が入りうる。決まった 2 語以外は伏せる
+            .field(
+                "camera",
+                &match self.camera.as_str() {
+                    "off" => "off",
+                    "auto" => "auto",
+                    _ => "(伏せる)",
+                },
+            )
             .finish()
     }
 }
@@ -1835,23 +1843,116 @@ fn known_config_name(name: &str) -> Option<&str> {
     .then_some(name)
 }
 
+/// `text[..end]`(`end` は行の頭のバイトの位置)を TOML の字句として読み、その行の頭が文字列(複数行を含む)・
+/// 配列・インラインテーブルの中でなければ、直前の `[見出し]` の行の中身(見出しが無ければ `None`)を
+/// `Some` で返す。その行の頭が文字列などの中なら(項目の行ではないので)外側の `None`。コメント・文字列の中の
+/// `[` や、複数行の配列の中の `[` で始まる行は見出しにしない。値は読まない(位置だけ使う)。
+fn heading_before(text: &str, end: usize) -> Option<Option<&str>> {
+    let b = text.as_bytes();
+    let (mut i, mut depth, mut at_line_start) = (0usize, 0usize, true);
+    let mut heading: Option<usize> = None;
+    while i < end {
+        let c = *b.get(i)?;
+        if c == b'\n' {
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if at_line_start && matches!(c, b' ' | b'\t' | b'\r') {
+            i += 1;
+            continue;
+        }
+        let first = std::mem::take(&mut at_line_start);
+        match c {
+            b'#' => {
+                while i < end && b.get(i) != Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                if first && depth == 0 {
+                    heading = Some(i);
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let triple = b.get(i..i + 3) == Some(&[c, c, c][..]);
+                if triple {
+                    i += 3;
+                    loop {
+                        if i >= end {
+                            // 複数行の文字列の途中で、行の頭に達した
+                            return None;
+                        }
+                        if c == b'"' && b.get(i) == Some(&b'\\') {
+                            i += 2;
+                        } else if b.get(i..i + 3) == Some(&[c, c, c][..]) {
+                            i += 3;
+                            // 閉じの 3 連続の直前に、引用符が 2 個まで付く
+                            for _ in 0..2 {
+                                if b.get(i) == Some(&c) {
+                                    i += 1;
+                                }
+                            }
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    i += 1;
+                    // 1 行の文字列は、閉じる引用符か行の終わりまで
+                    while i < end && b.get(i).is_some_and(|x| *x != b'\n') {
+                        if c == b'"' && b.get(i) == Some(&b'\\') {
+                            i += 2;
+                        } else if b.get(i) == Some(&c) {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if depth != 0 {
+        // 行の頭が、複数行の配列・インラインテーブルの中
+        return None;
+    }
+    Some(heading.map(|h| {
+        let rest = text.get(h..).unwrap_or("");
+        rest.lines().next().unwrap_or("")
+    }))
+}
+
 /// 間違いの位置(バイトの位置)にある項目の名前。位置の行の `=` の左と、その上にある `[セクション]` から、
-/// 既知の名前のものだけを `printer.poll_secs` の形で返す(値は読まない)。
+/// 既知の名前のものだけを `printer.poll_secs` の形で返す(値は読まない)。見出しは、TOML の字句の上で決める
+/// (複数行の文字列・配列・コメントの中の `[` で始まる行は見出しではない)。決められないときは `None`
+/// (呼び出し側は行・列だけを出す)。
 fn config_item_name(text: &str, at: usize) -> Option<String> {
     let before = text.get(..at)?;
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     let line = text.get(line_start..)?.lines().next().unwrap_or("");
     let key = known_config_name(line.split_once('=')?.0)?;
-    let section = before
-        .get(..line_start)?
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| l.starts_with('['))
-        .and_then(|l| {
-            let inner = l.trim_start_matches('[');
-            known_config_name(inner.split(']').next().unwrap_or(""))
-        });
+    let section = match heading_before(text, line_start)? {
+        None => None,
+        // 見出しの名前が既知でなければ、項目の名前を決められない
+        Some(l) => {
+            let inner = l.trim().trim_start_matches('[');
+            Some(known_config_name(inner.split(']').next().unwrap_or(""))?)
+        }
+    };
     Some(match section {
         Some(s) => format!("{}.{}", s.trim(), key),
         None => key.to_string(),
@@ -2409,6 +2510,69 @@ mod tests {
         }
     }
 
+    /// 見出しは TOML の字句の上で決める。複数行の文字列・複数行の配列・コメント・文字列の中の `[display]` などで
+    /// 始まる行を、見出しと取り違えない。決められないときは、項目の名前を出さず行・列だけにする。
+    #[test]
+    fn the_item_heading_comes_from_toml_tokens_not_from_lines_that_start_with_a_bracket() {
+        // 見出しの代わりに見える行を、直前の複数行の文字列・配列・コメントに入れる
+        let decoys = [
+            "note = \"\"\"\n[display]\n\"\"\"\n",
+            "note = \'\'\'\n[display]\n\'\'\'\n",
+            "note = \"\"\"a \\\"\"\" b\n[display]\n\"\"\"\n",
+            "note = \"\"\"\n[display]\n\"\"\"\"\n",
+            "tiles = [\n[1],\n[display],\n]\n",
+            "t = { a = [\n[display]\n] }\n",
+            "# [display]\n",
+            "note = \"[display]\" # [display]\n",
+            "note = \'[display\'\n",
+        ];
+        for decoy in decoys {
+            let text = format!("[printer]\n{decoy}poll_secs = \"x\"\n");
+            let at = text.rfind("poll_secs").unwrap();
+            assert_eq!(
+                config_item_name(&text, at).as_deref(),
+                Some("printer.poll_secs"),
+                "{text}"
+            );
+        }
+        // 実際の見出しは、その後ろの項目に使う
+        let text = "[printer]\nnote = \"\"\"\n[x]\n\"\"\"\n[display]\nstart_screen = 1\n";
+        let at = text.find("start_screen").unwrap();
+        assert_eq!(
+            config_item_name(text, at).as_deref(),
+            Some("display.start_screen")
+        );
+        let text = "[[screens]]\nsecs = 1\n";
+        let at = text.find("secs").unwrap();
+        assert_eq!(config_item_name(text, at).as_deref(), Some("screens.secs"));
+        // 見出しの前の項目は、見出しなしの名前
+        let text = "poll_secs = 1\n";
+        assert_eq!(config_item_name(text, 0).as_deref(), Some("poll_secs"));
+        // 位置の行の頭が、複数行の文字列・配列の中: 決められない(行・列だけ)
+        for text in [
+            "[printer]\nnote = \"\"\"\npoll_secs = 1\n\"\"\"\n",
+            "[printer]\nnote = [\n  poll_secs = 1,\n]\n",
+            "[printer]\nnote = {\n poll_secs = 1 }\n",
+        ] {
+            let at = text.rfind("poll_secs").unwrap();
+            assert_eq!(config_item_name(text, at), None, "{text}");
+        }
+        // 見出しの名前が既知でなければ、決められない
+        let text = "[unknown]\npoll_secs = 1\n";
+        assert_eq!(
+            config_item_name(text, text.find("poll_secs").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_type_error_after_a_multiline_string_that_looks_like_a_heading_names_the_right_item() {
+        let text = "[printer]\nhost = \"\"\"\n[display]\n\"\"\"\npoll_secs = \"x\"\n";
+        let e = Config::parse(text).unwrap_err();
+        assert!(e.contains("printer.poll_secs"), "{e}");
+        assert!(!e.contains("display.poll_secs"), "{e}");
+    }
+
     /// TOML の構文・型のエラーの文は、`toml` の `message()` を使わず(そこにも入力の値が入る)、位置と固定の説明と
     /// 既知の項目名だけ。どの項目かが行・列と名前で分かる。
     #[test]
@@ -2534,6 +2698,57 @@ mod tests {
         };
         let s = format!("{all:?}");
         assert!(!s.contains("192.0.2.77") && !s.contains("SECRETDIR"));
+    }
+
+    /// `enabled = false` では検証しないので、`camera` に誤って貼った URL や秘密が入りうる。`Debug` には
+    /// `off` と `auto` だけを出し、ほかの値は伏せる。
+    #[test]
+    fn config_printer_debug_shows_only_off_and_auto_for_camera() {
+        for (camera, shown) in [("off", true), ("auto", true)] {
+            let cfg = ConfigPrinter {
+                camera: camera.into(),
+                ..ConfigPrinter::default()
+            };
+            let s = format!("{cfg:?}");
+            assert_eq!(s.contains(&format!("camera: \"{camera}\"")), shown, "{s}");
+        }
+        for camera in [
+            "rtsp://user:SECRETCAMERA@192.0.2.50/stream",
+            "SECRETCAMERA",
+            "OFF",
+            "auto ",
+            "",
+        ] {
+            for enabled in [false, true] {
+                let cfg = ConfigPrinter {
+                    enabled,
+                    camera: camera.into(),
+                    ..ConfigPrinter::default()
+                };
+                let s = format!("{cfg:?} {:#?}", cfg);
+                assert!(
+                    !s.contains("SECRETCAMERA") && !s.contains("192.0.2.50"),
+                    "{s}"
+                );
+                assert!(s.contains("camera: \"(伏せる)\""), "{s}");
+                let all = Config {
+                    printer: cfg,
+                    ..Config::default()
+                };
+                let s = format!("{all:?}");
+                assert!(!s.contains("SECRETCAMERA") && !s.contains("192.0.2.50"));
+            }
+        }
+        // 設定の文字列からそのまま読んだ場合(`enabled = false` で検証されない)も同じ
+        let cfg = Config::parse(
+            "[printer]\nenabled = false\ncamera = \"https://example.invalid/?k=SECRETCAMERA\"\n",
+        )
+        .unwrap();
+        let s = format!("{:?} {:?}", cfg.printer, cfg);
+        assert!(
+            !s.contains("SECRETCAMERA") && !s.contains("example.invalid"),
+            "{s}"
+        );
     }
 
     #[test]

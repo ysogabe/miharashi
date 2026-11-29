@@ -17,6 +17,7 @@
 //! からの推定。給紙のエラー(`AceFeed`)は、箱ごとの直近の `feed_status.code` を持ち、合成した結果から決める。
 
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -709,6 +710,9 @@ pub struct Applied {
     pub ace_whole: bool,
     /// このレポートで `feed_status.code` を読めた箱の `id`
     pub feed_seen: Vec<u8>,
+    /// このレポートで開いた(続いた)給紙のエラーのうち、この接続でまだ `feed_status.code` が届いていない箱の
+    /// 古い値に頼るもの。確かめられたことにせず、未確認のまま持つ(`confirmed` には入れない)
+    pub unverified: Vec<u64>,
 }
 
 /// 合成に要るもの。
@@ -717,6 +721,10 @@ pub struct ApplyCtx<'a> {
     /// 発生番号のカウンタ(呼び出し側が持つ。やり直しでも戻さない)。最初の発生は 1
     pub occurrences: &'a AtomicU64,
     pub now: SystemTime,
+    /// つなぎ直したあと、まだ確かめられていないエラーの発生番号(給紙のエラーの確かめ直しに使う)
+    pub unconfirmed: &'a BTreeSet<u64>,
+    /// この接続のレポートで `feed_status.code` が届いた箱(古い接続の値を確かめたことにしない)
+    pub fresh_feed: &'a BTreeSet<u8>,
 }
 
 /// 整数だけ(小数・文字列・真偽値は `None`)。`id`・`index`・ステータス・層・RGB・エラーの `code` に使う。
@@ -1098,6 +1106,64 @@ fn ace_feed_code(ace: &[AceBox]) -> Option<i64> {
     seen.then_some(200)
 }
 
+/// 給紙のエラー(`AceFeed`)の元の箱(エラーの code を持つ箱のうち id が最小。`ace_feed_code` と同じ選び方)。
+fn ace_error_box(ace: &[AceBox]) -> Option<&AceBox> {
+    ace.iter()
+        .find(|b| b.feed_code.is_some_and(|c| !matches!(c, 0 | 200)))
+}
+
+/// 給紙のエラーの合成と、つなぎ直したあとの確かめ直しを 1 か所で行う(`multiColorBox` のレポートごとに 1 回)。
+/// まとめる前に、確かめられない古い値を取り除く。
+///
+/// - この接続で `feed_status.code` が届いた箱(`ctx.fresh_feed` とこのレポートで届いた箱)の値だけが、エラーを
+///   確かめる根拠になる。届いていない箱の値は、前の接続の古い値
+/// - 未確認の給紙のエラーがあるとき、箱を 1 つ以上読めた `getInfo` の返事は箱全体の状態なので、返事に値の無かった
+///   箱の古い値は捨ててからまとめる。まとめてエラーが無ければ閉じる(返事に給紙のエラーが無い)
+/// - 未確認の給紙のエラーがあるとき、部分更新(`getInfo` 以外・箱が読めなかった返事)の正常値(0 / 200)では閉じない
+///   (閉じるのは `getInfo` だけ)。別のコードのエラーが読めたときは、まとめた結果のとおりに開き直す
+/// - エラーの元の箱が、この接続で値を届けていない箱なら、確かめられたことにしない(`unverified`)
+fn settle_ace_feed(state: &mut PrinterState, ctx: &ApplyCtx<'_>, out: &mut Applied) {
+    let fresh: BTreeSet<u8> = ctx
+        .fresh_feed
+        .iter()
+        .chain(out.feed_seen.iter())
+        .copied()
+        .collect();
+    let was_unconfirmed = state
+        .errors
+        .iter()
+        .any(|e| e.source == ErrorSource::AceFeed && ctx.unconfirmed.contains(&e.occurrence));
+    if was_unconfirmed && out.ace_whole {
+        for b in &mut state.ace {
+            if !fresh.contains(&b.id) {
+                b.feed_code = None;
+            }
+        }
+    }
+    let mut feed = ace_feed_code(&state.ace);
+    if was_unconfirmed {
+        if out.ace_whole {
+            // 返事に給紙のエラーが無い(箱は読めた): 確かめられなかったエラーは閉じる
+            feed = feed.or(Some(200));
+        } else if matches!(feed, Some(0 | 200)) {
+            feed = None;
+        }
+    }
+    update_error(state, ErrorSource::AceFeed, feed, "", ctx, out);
+    if let Some(e) = state
+        .errors
+        .iter()
+        .find(|e| e.source == ErrorSource::AceFeed)
+        && !ace_error_box(&state.ace).is_some_and(|b| fresh.contains(&b.id))
+    {
+        let o = e.occurrence;
+        out.confirmed.retain(|c| *c != o);
+        if !out.unverified.contains(&o) {
+            out.unverified.push(o);
+        }
+    }
+}
+
 // エラーの開閉
 
 /// 発生番号を 1 つ進めて返す。`u64::MAX` に達したら新しく振らない(`None`)。
@@ -1324,6 +1390,7 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
         project_read: false,
         ace_whole: false,
         feed_seen: vec![],
+        unverified: vec![],
     };
 
     match report {
@@ -1381,8 +1448,6 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
                     && obj.get("action").and_then(Value::as_str) == Some("getInfo");
                 out.feed_seen = merged.feed_seen;
             }
-            // 箱ごとの直近の code を合成した結果から決める(届いた箱だけで再計算しない)
-            let feed = ace_feed_code(&state.ace);
             update_error(
                 state,
                 ErrorSource::Report(ReportKind::MultiColorBox),
@@ -1391,7 +1456,7 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
                 ctx,
                 &mut out,
             );
-            update_error(state, ErrorSource::AceFeed, feed, "", ctx, &mut out);
+            settle_ace_feed(state, ctx, &mut out);
         }
         ReportType::Print => {
             // 中身と届く条件は実機で見ていない。ジョブの正は `info.project` なので、エラーの `code` だけ見る
@@ -1457,6 +1522,8 @@ mod tests {
                 redactor: &self.redactor,
                 occurrences: &self.counter,
                 now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+                unconfirmed: &BTreeSet::new(),
+                fresh_feed: &BTreeSet::new(),
             };
             apply_report(&mut self.state, b, &ctx)
         }
@@ -1970,6 +2037,8 @@ mod tests {
             redactor: &rig.redactor,
             occurrences: &rig.counter,
             now: SystemTime::UNIX_EPOCH,
+            unconfirmed: &BTreeSet::new(),
+            fresh_feed: &BTreeSet::new(),
         };
         let a = applied(apply_report(
             &mut fresh,

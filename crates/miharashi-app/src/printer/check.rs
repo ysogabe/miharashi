@@ -86,18 +86,21 @@ pub fn run_with(
             code: 1,
         };
     };
-    let snap = loop {
+    loop {
         // 取得のスレッドが終わったかを先に読み、そのあとにスナップショットを読む(終わっていれば、
-        // 切れた理由の公開まで入っている)。期限の判定も出力も、このスナップショット 1 つで行う
+        // 切れた理由の公開まで入っている)
         let attempt_over = handle.is_finished();
         let snap = shared.load();
         if is_done(&snap, started, Instant::now(), limit, attempt_over) {
-            break snap;
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
-    };
+    }
     // 取得のスレッドは待たない(つなぐ途中で止まっていても、期限で終える)
     stop.store(true, Ordering::Relaxed);
+    // 終えると決めたあと(期限に達したことを確かめたあと)に、最後のスナップショットを読み直す。判定に使った
+    // スナップショットは、期限の直前に受けた `info` の公開より前のことがある。成否も出力も、この 1 つで決める
+    let snap = shared.load();
     render_snapshot(&snap, started, limit)
 }
 

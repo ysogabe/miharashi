@@ -178,7 +178,80 @@ impl Connector for TlsConnector {
         sock.set_read_timeout(Some(t.read_tick))
             .and_then(|()| sock.set_write_timeout(Some(t.write_timeout)))
             .map_err(|_| LinkError::Internal)?;
-        Ok(Box::new(rustls::StreamOwned::new(conn, sock)))
+        Ok(Box::new(TlsStream { conn, sock }))
+    }
+}
+
+/// ハンドシェイクのあとの TLS の接続。`rustls::StreamOwned` は、平文が得られるまで内部で読み取りを繰り返す
+/// (TLS のレコードが少しずつ届くと、1 回の `read` から戻らず、停止の確認や MQTT の期限の判定に戻れない)ので、
+/// 使わない。`read` は 1 回につきソケットの読み取り(`read_tick` のタイムアウト)を高々 1 回だけして、平文が
+/// 得られなければ `WouldBlock` で戻る(`Wire::fill` はこれを時間切れの 1 周として扱う)。
+/// TLS 1.3 のハンドシェイクのあとに届くセッションチケットなどは、この読み取りの中で処理して読み捨てる。
+struct TlsStream {
+    conn: rustls::ClientConnection,
+    sock: TcpStream,
+}
+
+impl TlsStream {
+    /// 溜まっている TLS の出力(平文を暗号化したもの・アラート・鍵の更新の返事)をソケットへ書く。
+    fn write_pending(&mut self) -> io::Result<()> {
+        while self.conn.wants_write() {
+            match self.conn.write_tls(&mut self.sock) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // 先に、すでに復号できている平文を返す
+        match self.conn.reader().read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        self.write_pending()?;
+        // ソケットの読み取りは 1 回だけ(タイムアウトは `read_tick`)
+        let n = self.conn.read_tls(&mut self.sock)?;
+        if n == 0 {
+            // 相手が閉じた
+            return Ok(0);
+        }
+        self.conn
+            .process_new_packets()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // 処理で返事(アラート・鍵の更新)が溜まったら書く
+        self.write_pending()?;
+        match self.conn.reader().read(buf) {
+            Ok(n) => Ok(n),
+            // 平文が出る前(セッションチケットだけ・レコードの途中)。呼び出し側は、時間切れの 1 周として扱って戻る
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.conn.writer().write(buf)?;
+        self.write_pending()?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.conn.writer().flush()?;
+        self.write_pending()?;
+        self.sock.flush()
     }
 }
 
@@ -369,6 +442,8 @@ impl Collector {
             redactor: &self.redactor,
             occurrences: &self.occurrences,
             now: wall,
+            unconfirmed: &self.unconfirmed,
+            fresh_feed: &self.fresh_feed,
         };
         let Outcome::Applied(a) = apply_report(&mut self.state, payload, &ctx) else {
             return ApplyResult::default();
@@ -403,48 +478,29 @@ impl Collector {
         }
     }
 
-    /// 給紙のエラー(`AceFeed`)の発生番号か。
-    fn is_ace_feed(&self, occurrence: u64) -> bool {
-        self.state
-            .errors
-            .iter()
-            .any(|e| e.occurrence == occurrence && e.source == ErrorSource::AceFeed)
-    }
-
-    /// 給紙のエラーの元の箱(エラーの code を持つ箱のうち id が最小。`report.rs` の合成と同じ)が、この接続で
-    /// 値を届けたか。
-    fn ace_error_box_is_fresh(&self) -> bool {
-        self.state
-            .ace
-            .iter()
-            .find(|b| b.feed_code.is_some_and(|c| !matches!(c, 0 | 200)))
-            .is_some_and(|b| self.fresh_feed.contains(&b.id))
-    }
-
     /// つなぎ直したあとの「確かめ直し」。発生元ごとに、確かめる・閉じる根拠を決める。
     ///
-    /// - 確かめる: このレポートで「いま開いている」と読めたエラー(`confirmed`)。ただし給紙(`AceFeed`)は、
-    ///   元の箱がこの接続で値を届けたときだけ(別の箱の部分更新や、古い `feed_status.code` では確かめない)
-    /// - 閉じる(確かめられなかった未確認のエラーだけ):
-    ///   - `info` 由来: 有効な `info`(または `code` を読めた `info`)が届いたとき
-    ///   - `tempature` / `multiColorBox` / `print` 由来: その種類で `code` を読めたレポートが届いたとき
+    /// - 確かめる: このレポートで「いま開いている」と読めたエラー(`confirmed`)。ただし給紙(`AceFeed`)の
+    ///   元の箱がこの接続で値を届けていないときは確かめず、未確認のまま持つ(`unverified`)
+    /// - 閉じる(確かめられなかった未確認のエラーだけ。レポートの `code` を読めたときは、`report.rs` の
+    ///   `update_error` が 0 / 200 で閉じるので、ここで閉じるのは、番号を振れずに開き直せなかった残りだけ):
+    ///   - `info` / `tempature` / `multiColorBox` / `print` 由来: その種類で `code` を読めたレポートが届いたとき
+    ///     (`code` が無い・型違いのときは閉じない。有効な `info` でも同じ)
     ///   - ジョブの失敗: `project` を読めた `info` が届いたとき
-    ///   - 給紙: `getInfo` の返事(箱を合成できたもの)が届いたとき。部分更新では閉じない
+    ///   - 給紙: `report.rs` の `settle_ace_feed` が、まとめの計算と同じ場所で閉じる(`getInfo` の返事だけ。
+    ///     部分更新では閉じない)
     ///
-    /// 根拠が届かないエラーは、未確認のまま残す(そのレポートが届く前に閉じて、同じエラーを新しい発生番号で
-    /// 開き直させない)。
+    /// 根拠が届かないエラーは、未確認のまま元の発生番号を残す(そのレポートが届く前に閉じて、同じエラーを新しい
+    /// 発生番号で開き直させない)。
     fn settle(&mut self, a: &Applied) {
         for o in &a.closed {
             self.unconfirmed.remove(o);
         }
         for &o in &a.confirmed {
-            if self.is_ace_feed(o) && !self.ace_error_box_is_fresh() {
-                // 古い値で続きに見えただけ(新しく開いた番号でも、確かめられるまで未確認で持つ)
-                self.unconfirmed.insert(o);
-            } else {
-                self.unconfirmed.remove(&o);
-            }
+            self.unconfirmed.remove(&o);
         }
+        // 古い値に頼る給紙のエラーは、確かめられるまで未確認で持つ
+        self.unconfirmed.extend(a.unverified.iter().copied());
         if self.unconfirmed.is_empty() {
             return;
         }
@@ -455,7 +511,7 @@ impl Collector {
             .filter(|e| self.unconfirmed.contains(&e.occurrence))
             .filter(|e| match e.source {
                 ErrorSource::Report(ReportKind::Info) => {
-                    a.report == ReportType::Info && (a.valid_info || a.code_read)
+                    a.report == ReportType::Info && a.code_read
                 }
                 ErrorSource::Report(ReportKind::Tempature) => {
                     a.report == ReportType::Tempature && a.code_read
@@ -467,24 +523,15 @@ impl Collector {
                     a.report == ReportType::Print && a.code_read
                 }
                 ErrorSource::JobFailed => a.report == ReportType::Info && a.project_read,
-                ErrorSource::AceFeed => a.report == ReportType::MultiColorBox && a.ace_whole,
+                ErrorSource::AceFeed => false,
             })
             .map(|e| (e.occurrence, e.source))
             .collect();
         for (o, source) in closing {
             self.unconfirmed.remove(&o);
             self.state.errors.retain(|e| e.occurrence != o);
-            match source {
-                ErrorSource::JobFailed => self.state.failed_job = None,
-                // 返事に入っていなかった箱の古い値は捨てる(次の部分更新で、同じエラーを新しい番号で開き直さない)
-                ErrorSource::AceFeed => {
-                    for b in &mut self.state.ace {
-                        if !self.fresh_feed.contains(&b.id) {
-                            b.feed_code = None;
-                        }
-                    }
-                }
-                ErrorSource::Report(_) => {}
+            if source == ErrorSource::JobFailed {
+                self.state.failed_job = None;
             }
         }
     }
@@ -638,6 +685,8 @@ struct Wire {
     queue: VecDeque<Packet>,
     /// 読み取りの途中で見つけた失敗(同じ読み取りの前半の正常なパケットを先に処理してから返す)
     deferred: Option<LinkError>,
+    /// `queue` のパケットを受けた時刻(読み取りが返った直後に記録する。あとの書き込みの待ちを含めない)
+    received_at: Instant,
 }
 
 impl Wire {
@@ -648,6 +697,7 @@ impl Wire {
             buf: vec![0u8; 16 * 1024],
             queue: VecDeque::new(),
             deferred: None,
+            received_at: Instant::now(),
         }
     }
 
@@ -672,6 +722,7 @@ impl Wire {
         match self.conn.read(&mut self.buf) {
             Ok(0) => Err(LinkError::Unreachable),
             Ok(n) => {
+                self.received_at = Instant::now();
                 let mut got = Vec::new();
                 let bytes = self.buf.get(..n).unwrap_or(&[]);
                 let fed = self.framer.feed(bytes, |p| got.push(p));
@@ -876,6 +927,8 @@ impl Worker {
             .wiring
             .connector
             .connect(ip, self.wiring.ports.broker, &t)?;
+        // TLS が済んだ直後にも、停止の印を確かめる(CONNECT を送る前)
+        self.check_stop()?;
         let mut wire = Wire::new(conn);
         let client_id = format!("miharashi-{}", handshake::random_string(b"0123456789", 12)?);
         wire.send(&mqtt::connect(
@@ -890,9 +943,11 @@ impl Worker {
         obs(Event::Subscribed, col);
         let started = Instant::now();
         let mut last_valid_info = started;
-        // つながった直後だけ peripherie(カメラの有無)も問い合わせる。送れなかった失敗は、SUBACK と同じ読み取りで
-        // 届いていたパケット(`info` など)を先に処理してから返す
-        let sent = self.send_queries(
+        // SUBACK と同じ読み取りで届いていたパケット(`info` など)を、問い合わせを書く前に処理する(書き込みの
+        // 待ちが、受けた時刻に入らないようにする)。受けた時刻は読み取った直後のもの
+        self.handle_queue(&mut wire, &ids, col, obs, &mut last_valid_info)?;
+        // つながった直後だけ peripherie(カメラの有無)も問い合わせる
+        self.send_queries(
             &mut wire,
             &ids,
             &[
@@ -901,16 +956,7 @@ impl Worker {
                 QueryKind::MultiColorBox,
                 QueryKind::Peripherie,
             ],
-        );
-        self.handle_queue(
-            &mut wire,
-            &ids,
-            col,
-            obs,
-            Instant::now(),
-            &mut last_valid_info,
         )?;
-        sent?;
         let mut last_ping = started;
         let mut next_poll = started + t.poll_every;
         loop {
@@ -921,9 +967,9 @@ impl Worker {
             }
             // 受け取ったパケットは、読み取りの失敗(切断・フレームの不正)より先に処理する
             let read = wire.fill();
-            let now = Instant::now();
-            self.handle_queue(&mut wire, &ids, col, obs, now, &mut last_valid_info)?;
+            self.handle_queue(&mut wire, &ids, col, obs, &mut last_valid_info)?;
             read?;
+            let now = Instant::now();
             if now.saturating_duration_since(last_valid_info) >= t.info_dead {
                 return Err(LinkError::Timeout);
             }
@@ -967,9 +1013,10 @@ impl Worker {
         ids: &TopicIds,
         col: &mut Collector,
         obs: &mut dyn FnMut(Event, &Collector),
-        now: Instant,
         last_valid_info: &mut Instant,
     ) -> Result<(), LinkError> {
+        // 溜まっているパケットは、すべて同じ読み取りで受けたもの(`fill` は `queue` が空のときだけ読む)
+        let now = wire.received_at;
         while let Some(p) = wire.queue.pop_front() {
             match decode_incoming(&p)? {
                 Incoming::Publish { topic, payload } => {
