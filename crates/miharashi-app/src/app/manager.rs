@@ -698,13 +698,18 @@ impl ScreenManager {
 
     /// 実行ループから毎周期呼ぶ。戻り値: 再描画が必要か。
     ///
-    /// 1 周期の順番(docs/printer/design.md): (1) 周期の最初に写す Provider(3D プリンタ)→ (2) アラートの受け取りと
+    /// 1 周期の順番(docs/printer/design.md): (1) 周期の最初に写す Provider(3D プリンタ)→ 画面の `observe`
+    /// (`is_empty` をこの周期の値に)→ (2) アラートの受け取りと
     /// 期限 → (3) 画面の `set_presentation` → (4) 実測値と時計 → 自動巡回 → (5) 画面の `tick` → 残りの Provider
     /// (写真フィード・T3 Agent・だいだい。今の位置のまま)。
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut redraw = false;
         for p in &mut self.early_providers {
             p.update(&mut self.world);
+        }
+        // 出すものが無いか(`is_empty`)は、巡回の判定より前に、この周期の値で決めておく
+        for s in &mut self.screens {
+            s.observe(&self.world, now);
         }
         // 新しいアラートは前のものを置き換え、表示時間も数え直す
         let mut latest = None;
@@ -1004,7 +1009,8 @@ impl App for ScreenManager {
 
     fn stats(&self) -> Vec<(&'static str, String)> {
         let s = &self.world.system;
-        // 並びは tools/soak_summary.py が読む順(ticks keys screen photo aircraft feed cpu)
+        // 並びは tools/soak_summary.py が読む順(ticks keys screen photo aircraft feed cpu)。
+        // あとから足す画面の項目は `stats_tail` で、ほかの項目より後ろ(行の末尾側)に出す
         let mut out = vec![
             ("ticks", self.ticks.to_string()),
             ("keys", self.keys.to_string()),
@@ -1050,6 +1056,9 @@ impl App for ScreenManager {
             .collect();
         if !live.is_empty() {
             out.push(("gl_objs", live.iter().sum::<i64>().to_string()));
+        }
+        for sc in &self.screens {
+            sc.stats_tail(&mut out);
         }
         out
     }

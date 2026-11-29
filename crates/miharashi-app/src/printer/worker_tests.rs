@@ -3676,7 +3676,7 @@ fn secrets_do_not_reach_the_printer_view_the_alert_view_debug_or_stats() {
     };
     screen.tick(&world, now);
     let mut out = Vec::new();
-    screen.stats(&mut out);
+    screen.stats_tail(&mut out);
     assert_eq!(out.len(), 2, "{out:?}");
     assert_no_secret("stats", &format!("{out:?}"));
     assert_no_secret("page", screen.page().unwrap_or_default());

@@ -1032,8 +1032,15 @@ mod tests {
             // 今の並び: 画面ロジックの値(aircraft を含む)+ gpus + PoC-005 の計測値 + パネル(有効なときだけ)
             let mut e = extra(61 + 60 * i, "Some(13.0)");
             e.insert(4, ("aircraft", "false".to_string()));
+            e.push(("gpus", "GPU0:0,GPU1:0".to_string()));
+            // プリンタを有効にした行(あとの 2 行)は、manager が行の末尾側(cpu より後ろ)に出す項目を持つ
+            if i > 0 {
+                e.extend([
+                    ("printer_link", "online".to_string()),
+                    ("printer_center", "plain".to_string()),
+                ]);
+            }
             e.extend([
-                ("gpus", "GPU0:0,GPU1:0".to_string()),
                 ("cpu_self", format!("{}.5", i + 1)),
                 ("render_ms", "12.0/20.0".to_string()),
                 ("present_ms", "3.0/4.0".to_string()),

@@ -154,6 +154,10 @@ pub trait Screen {
     fn gl_live_objects(&self) -> Option<i64> {
         None
     }
+    /// その周期の `World` と `now` から、`is_empty` などの派生の状態を先に決める(周期の最初の Provider の取り込みの
+    /// 直後、自動巡回の判定より前に `ScreenManager` が呼ぶ)。`tick` は画面の描き直しの判断もするので巡回のあとに走る。
+    /// 巡回の判定が 1 周期前の値を見ないように、`is_empty` が `World` に左右される画面だけが持つ。
+    fn observe(&mut self, _world: &World, _now: Instant) {}
     /// 出すものが無いか(自動巡回の `skip_if_empty`。航空機の画面で半径内に機体がいないとき)。
     fn is_empty(&self) -> bool {
         false
@@ -164,6 +168,9 @@ pub trait Screen {
     }
     /// 状態ログに足す `k=v`(写真画面の photo=12)。表示中かどうかに関係なく出す。
     fn stats(&self, _out: &mut Vec<(&'static str, String)>) {}
+    /// 状態ログの行の末尾側に足す `k=v`。`tools/soak_summary.py` は `photo`・`aircraft`・`feed`・`cpu` の並びを
+    /// 前提にするので、あとから足す項目(`stats` の位置に入れると並びが崩れるもの)はこちらに出す。
+    fn stats_tail(&self, _out: &mut Vec<(&'static str, String)>) {}
 }
 
 /// 画面ロジックに渡すキー操作(テンキーと操作パネルで共通。docs/DESIGN-screens.md §4.1)。

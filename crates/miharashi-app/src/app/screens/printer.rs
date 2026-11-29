@@ -43,7 +43,16 @@ impl CenterMode {
         }
     }
 
-    /// `page()` と状態ログの `printer_center` に出す名前。
+    /// 操作パネルの `page()` に出す名前(ほかの画面と同じ大文字。manager が小文字にして `page=` に出す)。
+    fn page_name(self) -> &'static str {
+        match self {
+            Self::Camera => "CAMERA",
+            Self::Model => "MODEL",
+            Self::Plain => "PLAIN",
+        }
+    }
+
+    /// 状態ログの `printer_center` に出す名前。
     fn name(self) -> &'static str {
         match self {
             Self::Camera => "camera",
@@ -127,11 +136,15 @@ struct Derived {
     printing: bool,
     /// 画面の中に出すエラーの (発生番号, 確かめられているか)
     error: Option<(u64, bool)>,
-    /// 印刷中のジョブ
+    /// 今のジョブ(終わっていないもの)。切断・STALE でも、状態にジョブが残っている間は同じ値のまま
+    /// (手の選択を守るかの判定に使う。候補を出せるか(`printing`)とは別)
     job: Option<JobKey>,
     /// 状態ログの `printer_link`(種類だけ。宛先や受けた値は入れない)
     link: String,
-    generation: Option<u64>,
+    /// 最初の `info` を待っている表示に使う(つながったが購読は済んだ)
+    subscribed: bool,
+    /// ジョブが一時停止している
+    paused: bool,
 }
 
 fn derive(snap: Option<&PrinterSnapshot>, now: Instant, stale_secs: u64) -> Derived {
@@ -155,25 +168,27 @@ fn derive(snap: Option<&PrinterSnapshot>, now: Instant, stale_secs: u64) -> Deri
         empty: !(printing || confirmed),
         printing,
         error,
-        job: printing
-            .then(|| {
-                s.state
-                    .job
-                    .as_ref()
-                    .map(|j| (j.filename.clone(), j.task_id))
-            })
-            .flatten(),
+        job: s
+            .state
+            .job
+            .as_ref()
+            .filter(|j| j.end.is_none())
+            .map(|j| (j.filename.clone(), j.task_id)),
         link,
-        generation: Some(s.generation),
+        subscribed: s.subscribed,
+        paused: s.state.job.as_ref().is_some_and(|j| j.paused),
     }
 }
 
 /// 最後に描画の値を作ったときの条件(これが変わるか 1 秒たつと作り直す)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `state` は鮮度・リンクの状態・エラーの開閉・ジョブの替わり・一時停止など、すぐ知らせる変化だけを持つ
+/// (受信数や数字の増減は入れない。それは 1 秒の間隔でまとめて拾う)。
+#[derive(Debug, Clone, PartialEq)]
 struct BuiltFor {
     at: Instant,
-    generation: Option<u64>,
+    state: Derived,
     shown: CenterMode,
+    cands: Vec<CenterMode>,
     folded_occ: Option<u64>,
 }
 
@@ -297,11 +312,11 @@ impl Screen for PrinterScreen {
         }
     }
 
-    fn tick(&mut self, world: &World, now: Instant) -> bool {
+    fn observe(&mut self, world: &World, now: Instant) {
         self.last_now = now;
         // 出すものが無いかは、見えていないときも毎周期決める(STALE は時間で変わるので世代が同じでも)
         let d = derive(world.printer.as_deref(), now, self.stale_secs);
-        // 手の選択は、そのジョブの間だけ守る(替わった・終わったら捨てる)
+        // 手の選択は、そのジョブの間だけ守る(替わった・終わったら捨てる。切断・STALE は同じジョブのまま)
         if d.job != self.job_key {
             self.choice.release();
             self.job_key = d.job.clone();
@@ -309,19 +324,26 @@ impl Screen for PrinterScreen {
         self.state = d;
         self.cands = self.candidates();
         self.choice.settle(&self.cands);
+    }
+
+    fn tick(&mut self, world: &World, now: Instant) -> bool {
+        // 巡回の前に `observe` で済んでいる。単体で `tick` だけ呼ばれても同じ値になる(同じ周期なら何度でも同じ)
+        self.observe(world, now);
         if !(self.visible && self.display_on) {
             return false;
         }
         let want = BuiltFor {
             at: now,
-            generation: self.state.generation,
+            state: self.state.clone(),
             shown: self.choice.shown,
+            cands: self.cands.clone(),
             folded_occ: self.folded_occ,
         };
         let due = match (&self.view, &self.built) {
             (Some(_), Some(b)) => {
-                b.generation != want.generation
+                b.state != want.state
                     || b.shown != want.shown
+                    || b.cands != want.cands
                     || b.folded_occ != want.folded_occ
                     || now.saturating_duration_since(b.at) >= REBUILD
             }
@@ -387,10 +409,11 @@ impl Screen for PrinterScreen {
     }
 
     fn page(&self) -> Option<&'static str> {
-        Some(self.choice.shown.name())
+        Some(self.choice.shown.page_name())
     }
 
-    fn stats(&self, out: &mut Vec<(&'static str, String)>) {
+    /// `soak_summary.py` が読む並び(`photo` `aircraft` `feed` `cpu`)の後ろに出す。
+    fn stats_tail(&self, out: &mut Vec<(&'static str, String)>) {
         out.push(("printer_link", self.state.link.clone()));
         out.push(("printer_center", self.choice.shown.name().to_string()));
     }
@@ -674,24 +697,24 @@ mod tests {
                 s.tick(&w, t0);
                 let tag = format!("camera={camera} model={model} card={card}");
                 assert_eq!(s.cands, want, "{tag}");
-                assert_eq!(s.page(), Some(want[0].name()), "{tag}: 既定は先頭");
+                assert_eq!(s.page(), Some(want[0].page_name()), "{tag}: 既定は先頭");
                 if card {
                     // (2) カードが先: 畳むだけで、候補は動かない
                     assert_eq!(s.key_labels().select, Some("たたむ"), "{tag}");
                     assert_eq!(select(&mut s, t0), Outcome::Consumed, "{tag}");
-                    assert_eq!(s.page(), Some(want[0].name()), "{tag}");
+                    assert_eq!(s.page(), Some(want[0].page_name()), "{tag}");
                 }
                 // (3) 候補が 2 つ以上なら次へ(1 周して戻る)。1 つならラベルなし・何もしない
                 if want.len() >= 2 {
                     assert_eq!(s.key_labels().select, Some("切替"), "{tag}");
                     for k in 1..=want.len() {
                         assert_eq!(select(&mut s, t0), Outcome::Consumed, "{tag}");
-                        assert_eq!(s.page(), Some(want[k % want.len()].name()), "{tag}");
+                        assert_eq!(s.page(), Some(want[k % want.len()].page_name()), "{tag}");
                     }
                 } else {
                     assert_eq!(s.key_labels().select, None, "{tag}");
                     assert_eq!(select(&mut s, t0), Outcome::Ignored, "{tag}");
-                    assert_eq!(s.page(), Some("plain"), "{tag}");
+                    assert_eq!(s.page(), Some("PLAIN"), "{tag}");
                 }
                 assert_key_labels_match_actions(&mut s, t0);
             }
@@ -703,7 +726,7 @@ mod tests {
         s.tick(&world(online(t0, None)), t0);
         assert_eq!(s.cands, [CenterMode::Plain]);
         assert_eq!(s.key_labels().select, None);
-        assert_eq!(s.page(), Some("plain"));
+        assert_eq!(s.page(), Some("PLAIN"));
     }
 
     /// 手で選んだら、そのジョブの間は守り、選んだものが候補から消えたときだけ次へ移る。
@@ -716,41 +739,41 @@ mod tests {
         s.model_ok = true;
         let w = world(online(t0, Some(job("a.gcode", None))));
         s.tick(&w, t0);
-        assert_eq!(s.page(), Some("camera"));
+        assert_eq!(s.page(), Some("CAMERA"));
         // 手で 3D にする。カメラが消えて戻っても、3D のまま
         select(&mut s, t0);
-        assert_eq!(s.page(), Some("model"));
+        assert_eq!(s.page(), Some("MODEL"));
         s.camera_ok = false;
         s.tick(&w, t0);
-        assert_eq!(s.page(), Some("model"));
+        assert_eq!(s.page(), Some("MODEL"));
         s.camera_ok = true;
         s.tick(&w, t0);
-        assert_eq!(s.page(), Some("model"), "手の選択を守る");
+        assert_eq!(s.page(), Some("MODEL"), "手の選択を守る");
         // 選んだ 3D が消えたら、次の候補(Plain)へ
         s.model_ok = false;
         s.tick(&w, t0);
-        assert_eq!(s.page(), Some("plain"));
+        assert_eq!(s.page(), Some("PLAIN"));
         // 3D が戻っても、手の選択(いまは Plain)のまま
         s.model_ok = true;
         s.tick(&w, t0);
-        assert_eq!(s.page(), Some("plain"));
+        assert_eq!(s.page(), Some("PLAIN"));
         // ジョブが替われば手の選択を捨て、先頭の候補へ
         let w2 = world(online(t0, Some(job("b.gcode", None))));
         s.tick(&w2, t0);
-        assert_eq!(s.page(), Some("camera"));
+        assert_eq!(s.page(), Some("CAMERA"));
         // 手で選んでいなければ、前の候補が消えたら次へ、戻ったらそちらへ戻る
         s.camera_ok = false;
         s.tick(&w2, t0);
-        assert_eq!(s.page(), Some("model"));
+        assert_eq!(s.page(), Some("MODEL"));
         s.camera_ok = true;
         s.tick(&w2, t0);
-        assert_eq!(s.page(), Some("camera"));
+        assert_eq!(s.page(), Some("CAMERA"));
         // ジョブが終われば手の選択も捨てる
         select(&mut s, t0);
-        assert_eq!(s.page(), Some("model"));
+        assert_eq!(s.page(), Some("MODEL"));
         s.tick(&world(online(t0, None)), t0);
         s.tick(&w2, t0);
-        assert_eq!(s.page(), Some("camera"));
+        assert_eq!(s.page(), Some("CAMERA"));
     }
 
     #[test]
@@ -777,7 +800,7 @@ mod tests {
             };
             s.tick(&w, now);
             let mut out = Vec::new();
-            s.stats(&mut out);
+            s.stats_tail(&mut out);
             out
         };
         let pair = |link: &str| {
@@ -836,15 +859,27 @@ mod tests {
         assert!(s.tick(&w, t0 + Duration::from_secs(1)));
         draw(&mut s);
         assert!(!s.tick(&w, t0 + Duration::from_millis(1100)));
-        // 世代が進めば、1 秒たたなくても作り直す(値が同じなら描き直さない)
+        // 世代が進んだだけ(受信数・進み具合の増加)では、1 秒たつまで作り直さない
         let mut next = (*w.printer.clone().unwrap()).clone();
         next.generation = 2;
+        next.report_counts
+            .insert(crate::printer::report::ReportType::Info, 5);
         next.state.job = Some(Job {
             progress: Some(43),
             ..job("a.gcode", None)
         });
         let w2 = world(next);
-        assert!(s.tick(&w2, t0 + Duration::from_millis(1200)));
+        for ms in [1200, 1500, 1900] {
+            assert!(
+                !s.tick(&w2, t0 + Duration::from_millis(ms)),
+                "世代が進んだだけでは作り直さない({ms}ms)"
+            );
+        }
+        assert!(
+            s.tick(&w2, t0 + Duration::from_millis(2100)),
+            "1 秒たてば進み具合が変わる"
+        );
+        draw(&mut s);
         // 消灯中・見えていないときは求めない(is_empty だけ追う)
         s.set_presentation(true, false, false, t0);
         assert!(!s.tick(&w2, t0 + Duration::from_secs(5)));
@@ -853,6 +888,115 @@ mod tests {
         // 戻ったら、描き直す
         s.set_presentation(true, false, true, t0);
         assert!(s.tick(&w2, t0 + Duration::from_secs(10)));
+    }
+
+    /// すぐ知らせる変化(リンクの状態・STALE・エラーの開閉・ジョブの替わり)は、1 秒を待たずに作り直す。
+    #[test]
+    fn urgent_changes_rebuild_at_once() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let printing = || online(t0, Some(job("a.gcode", None)));
+        let mut s = visible_screen(t0);
+        assert!(s.tick(&world(printing()), t0), "最初は描く");
+        // リンクが切れた
+        assert!(s.tick(&world(offline(printing(), t0)), t0 + ms(100)));
+        assert!(!s.tick(&world(offline(printing(), t0)), t0 + ms(200)));
+        // つながり直した(購読のしかたも含めて同じ状態に戻る)
+        assert!(s.tick(&world(printing()), t0 + ms(300)));
+        // エラーが開いた・閉じた
+        assert!(s.tick(&world(with_error(printing(), 1)), t0 + ms(400)));
+        assert!(s.tick(&world(printing()), t0 + ms(500)));
+        // ジョブが替わった
+        let mut other = printing();
+        other.state.job = Some(Job {
+            task_id: Some(2),
+            ..job("b.gcode", None)
+        });
+        assert!(s.tick(&world(other), t0 + ms(600)));
+        // 一時停止
+        let mut paused = printing();
+        paused.state.job = Some(Job {
+            paused: true,
+            ..job("a.gcode", None)
+        });
+        assert!(s.tick(&world(paused), t0 + ms(700)));
+        // STALE に届いた(世代は同じ・時間だけ進む)
+        let w = world(printing());
+        assert!(s.tick(&w, t0 + ms(800)));
+        assert!(s.tick(&w, t0 + Duration::from_secs(STALE)));
+    }
+
+    /// 切断・STALE でも同じジョブなら手の選択を守る。ジョブが替わる・終わるときだけ捨てる。
+    #[test]
+    fn a_manual_choice_survives_a_disconnect_or_stale_but_not_a_new_or_finished_job() {
+        let t0 = Instant::now();
+        let sec = Duration::from_secs;
+        let printing = |name: &str, id: i64| {
+            let mut snap = online(t0, Some(job(name, None)));
+            if let Some(j) = snap.state.job.as_mut() {
+                j.task_id = Some(id);
+            }
+            snap
+        };
+        let mut s = visible_screen(t0);
+        s.model_ok = true;
+        s.tick(&world(printing("a.gcode", 1)), t0);
+        assert_eq!(s.page(), Some("MODEL"), "手で選ぶ前は先頭の候補");
+        assert_eq!(select(&mut s, t0), Outcome::Consumed);
+        assert_eq!(s.page(), Some("PLAIN"));
+        // 切断: 候補は Plain だけ。同じジョブなので、手の選択は残る
+        s.tick(&world(offline(printing("a.gcode", 1), t0)), t0 + sec(1));
+        assert!(s.is_empty());
+        assert!(s.choice.manual);
+        // つなぎ直した: 手で選んだ Plain のまま(先頭の Model に戻らない)
+        s.tick(&world(printing("a.gcode", 1)), t0 + sec(2));
+        assert_eq!(s.page(), Some("PLAIN"));
+        // STALE(世代はそのまま、時間だけ進む)を挟んでも同じ
+        let w = world(printing("a.gcode", 1));
+        s.tick(&w, t0 + sec(STALE));
+        assert!(s.is_empty() && s.choice.manual);
+        s.tick(
+            &world(online(t0 + sec(STALE), Some(job("a.gcode", None)))),
+            t0 + sec(STALE + 1),
+        );
+        assert_eq!(s.page(), Some("PLAIN"));
+        // ジョブが替わった(task_id が違う): 捨てて先頭の候補へ
+        s.tick(&world(printing("b.gcode", 2)), t0 + sec(2));
+        assert_eq!(s.page(), Some("MODEL"));
+        // 手で選び直して、ジョブが終わったら捨てる
+        select(&mut s, t0);
+        assert_eq!(s.page(), Some("PLAIN"));
+        let mut done = printing("b.gcode", 2);
+        done.state.job = Some(Job {
+            task_id: Some(2),
+            ..job("b.gcode", Some(JobEnd::Finished))
+        });
+        s.tick(&world(done), t0 + sec(3));
+        assert!(!s.choice.manual);
+    }
+
+    /// `observe` だけで、その周期の `World` と `now` から `is_empty()` が決まる(`tick` を待たない)。
+    #[test]
+    fn observe_decides_is_empty_from_the_world_and_now_without_a_tick() {
+        let t0 = Instant::now();
+        let mut s = PrinterScreen::new(STALE);
+        let printing = world(online(t0, Some(job("a.gcode", None))));
+        s.observe(&printing, t0);
+        assert!(!s.is_empty());
+        s.observe(&printing, t0 + Duration::from_secs(STALE));
+        assert!(s.is_empty(), "STALE");
+        s.observe(&printing, t0);
+        assert!(!s.is_empty());
+        s.observe(
+            &world(offline(online(t0, Some(job("a.gcode", None))), t0)),
+            t0,
+        );
+        assert!(s.is_empty(), "切断");
+        s.observe(
+            &world(online(t0, Some(job("a.gcode", Some(JobEnd::Finished))))),
+            t0,
+        );
+        assert!(s.is_empty(), "印刷終了");
     }
 
     fn painted(snap: Option<PrinterSnapshot>, size: (u32, u32)) -> Vec<u8> {
