@@ -136,19 +136,73 @@ fn frame(
     }
 
     let (px, py, pw, ph) = (x + 84.0, y + 56.0, w - 108.0, h - 80.0);
-    let ticks = axis_ticks(lo, max);
-    let small = max < 10.0;
-    for v in ticks {
-        let gy = py + ph * (1.0 - (v - lo) / (max - lo));
+    let ticks = tick_lines(lo, max, py, ph);
+    // 目盛りの線はすべて引く。ラベルだけ、重なるものを間引く
+    for &(_, gy) in &ticks {
         c.hline(px, gy, pw, rgba(50, 66, 86, 255));
+    }
+    let small = max < 10.0;
+    for i in visible_labels(&ticks) {
+        let (v, gy) = ticks[i];
         let label = if small {
             format!("{v:.1}{unit}")
         } else {
             format!("{v:.0}{unit}")
         };
-        t.draw_right(c, &label, px - 8.0, gy - 11.0, 18.0, [130, 150, 170, 255]);
+        t.draw_right(
+            c,
+            &label,
+            px - 8.0,
+            gy - LABEL_DY,
+            LABEL_SIZE,
+            [130, 150, 170, 255],
+        );
     }
     (px, py, pw, ph)
+}
+
+/// 目盛りのラベルの文字の大きさ。
+const LABEL_SIZE: f32 = 18.0;
+/// ラベルの上端を、目盛りの線の y からどれだけ上に置くか。
+const LABEL_DY: f32 = 11.0;
+/// ラベルの縦の幅(文字の大きさ)。隣り合う 2 つの線の間隔がこれ未満だと、ラベルが重なる。
+/// 描かれるラベルの矩形は、線の y から (-`LABEL_DY`, -`LABEL_DY` + `LABEL_SIZE`)。
+const LABEL_SPAN: f32 = LABEL_SIZE;
+/// 残すラベルどうしの間の最小の空き(文字の高さのほかに空ける分)。
+const LABEL_GAP: f32 = 2.0;
+
+/// 目盛りの (値, 線の y)(下から上へ)。
+fn tick_lines(lo: f32, max: f32, py: f32, ph: f32) -> Vec<(f32, f32)> {
+    axis_ticks(lo, max)
+        .into_iter()
+        .map(|v| (v, py + ph * (1.0 - (v - lo) / (max - lo))))
+        .collect()
+}
+
+/// ラベルを描く目盛りの番号(昇順)。`ticks` は (値, 線の y) で下から上へ並ぶ。線の座標はそのままで、
+/// ラベルの縦幅(`LABEL_SPAN`)が重なるときだけ間引く。上端・0・下端の順に、残したラベルと離れて
+/// いれば残す(下端のすぐ上が 0 で近すぎるときは、0 を優先して下端を落とす)。ほかは上から順に、
+/// 残したラベルと離れているものだけを足す。
+fn visible_labels(ticks: &[(f32, f32)]) -> Vec<usize> {
+    let min_dist = LABEL_SPAN + LABEL_GAP;
+    let mut kept: Vec<usize> = Vec::new();
+    let apart = |kept: &[usize], i: usize| {
+        kept.iter()
+            .all(|&k| (ticks[k].1 - ticks[i].1).abs() >= min_dist)
+    };
+    let last = ticks.len().saturating_sub(1);
+    let zero = ticks.iter().position(|&(v, _)| v == 0.0);
+    let order = [Some(last), zero, Some(0)]
+        .into_iter()
+        .flatten()
+        .chain((0..ticks.len()).rev());
+    for i in order {
+        if i < ticks.len() && !kept.contains(&i) && apart(&kept, i) {
+            kept.push(i);
+        }
+    }
+    kept.sort_unstable();
+    kept
 }
 
 /// 縦軸の目盛り(下から上へ)。`lo` が 0 なら 0..=max を 4 等分(従来どおり)。負の下限(`lo < 0`)
@@ -251,6 +305,9 @@ pub fn timed_chart(
                 .map(|&(ago, v)| {
                     (
                         px + pw * (1.0 - ago / window_secs),
+                        // 軸の範囲(`lo`..=`max`)の外の値は、上下の端に寄せて描く(はみ出さない)。
+                        // `lo` は最大 4 目盛り分までしか下がらず、`Fixed` の `max` は値に合わせて
+                        // 伸びないので、その外の値は端に張り付く。
                         py + ph * (1.0 - ((v - lo) / (max - lo)).clamp(0.0, 1.0)),
                     )
                 })
@@ -441,5 +498,103 @@ mod tests {
         assert_eq!(px(&zero, mid, row0 - 1.0)[0], 255);
         // 同じ 0 始まりのままなら、0 の線と -10 の線は違う絵になる
         assert_ne!(neg.pixmap.data(), zero.pixmap.data());
+    }
+
+    /// 中央のグラフの枠(映像あり・なし)から、`frame` と同じ式でプロットの縦の位置を出す。
+    fn plot_of(chart: (f32, f32, f32, f32)) -> (f32, f32) {
+        (chart.1 + 56.0, chart.3 - 80.0)
+    }
+
+    /// 目盛りのラベルの矩形(y, 高さ)が、どの組み合わせでも重ならない(3 つの画面サイズ・映像の有無・
+    /// 負の値の有無)。線は間引かず、下端・上端・0 のラベルは残る。
+    #[test]
+    fn tick_labels_never_overlap_and_keep_the_ends_and_zero() {
+        let mut seen_thinning = false;
+        for (w, h) in [(2560, 1080), (1920, 1080), (1280, 720)] {
+            let l = crate::printer::layout(w, h);
+            for (name, chart) in [("plain", l.plain().chart), ("framed", l.framed().chart)] {
+                let (py, ph) = plot_of(chart);
+                for lowest in [0.0, -50.0, -10.0] {
+                    let max = nice_max(60.0, 60.0);
+                    let lo = axis_lo(lowest, max);
+                    let ticks = tick_lines(lo, max, py, ph);
+                    // 線は目盛りの数だけある(間引くのはラベルだけ)
+                    assert_eq!(ticks.len(), axis_ticks(lo, max).len());
+                    let kept = visible_labels(&ticks);
+                    let ctx = format!("{name} {w}x{h} lowest={lowest} ph={ph}");
+                    let top = ticks.len() - 1;
+                    assert!(kept.contains(&top), "上端が残る {ctx}");
+                    let zero = ticks.iter().position(|t| t.0 == 0.0);
+                    if let Some(z) = zero {
+                        assert!(kept.contains(&z), "0 のラベルが残る {ctx}");
+                    }
+                    // 下端は残る。0 がすぐ上にあって近すぎるときだけ 0 を優先して落とす
+                    let near_zero = zero.is_some_and(|z| {
+                        z != 0 && (ticks[0].1 - ticks[z].1).abs() < LABEL_SPAN + LABEL_GAP
+                    });
+                    assert!(kept.contains(&0) || near_zero, "下端が残る {ctx}");
+                    for (a, &i) in kept.iter().enumerate() {
+                        let top_i = ticks[i].1 - LABEL_DY;
+                        for &j in &kept[a + 1..] {
+                            let top_j = ticks[j].1 - LABEL_DY;
+                            let apart = top_i + LABEL_SIZE <= top_j || top_j + LABEL_SIZE <= top_i;
+                            assert!(apart, "{ctx}: {} と {}", ticks[i].0, ticks[j].0);
+                        }
+                    }
+                    seen_thinning |= kept.len() < ticks.len();
+                }
+            }
+        }
+        assert!(seen_thinning, "間引きが必要な組み合わせがある");
+        // 1280x720 の映像付きで、60°C・-50°C: 線の間隔は約 8.5 px(間引かないと重なっていた)
+        let l = crate::printer::layout(1280, 720);
+        let (py, ph) = plot_of(l.framed().chart);
+        let ticks = tick_lines(axis_lo(-50.0, 60.0), 60.0, py, ph);
+        assert_eq!(ticks.len(), 9);
+        assert!(ticks[0].1 - ticks[1].1 < LABEL_SIZE, "{ph}");
+        assert!(visible_labels(&ticks).len() < ticks.len());
+        // 十分に広ければ全部残す
+        let tall = tick_lines(0.0, 60.0, 0.0, 400.0);
+        assert_eq!(visible_labels(&tall), [0, 1, 2, 3, 4]);
+    }
+
+    /// プリンタの `Auto { min: 60 }` で -50°C の線は、底辺(-60)より上に描かれる。固定の軸の外の値は
+    /// 端に張り付く(はみ出さない)。
+    #[test]
+    fn timed_chart_draws_minus_fifty_above_the_bottom_with_the_printer_scale() {
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let (w, h) = (700.0, 400.0);
+        let mut draw = |v: f32, scale: Scale| {
+            let mut c = Canvas::new(w as u32, h as u32);
+            c.clear(rgba(0, 0, 0, 255));
+            let pts: Vec<(f32, f32)> = (0..180).map(|i| (1790.0 - i as f32 * 10.0, v)).collect();
+            let s = [TimedSeries {
+                name: "a",
+                points: &pts,
+                color: [255, 0, 0, 255],
+            }];
+            timed_chart(
+                &mut c,
+                &mut t,
+                (0.0, 0.0, w, h),
+                "t",
+                &s,
+                1800.0,
+                40.0,
+                scale,
+                "",
+            );
+            c
+        };
+        let (px0, pw, py0, ph) = (84.0, w - 108.0, 56.0, h - 80.0);
+        let mid = px0 + pw * 0.5;
+        // 値が -50 だけ: 最大は 60(最小)、下限は -60(4 目盛り分は 15 ずつ)
+        let c = draw(-50.0, Scale::Auto { min: 60.0 });
+        let row = py0 + ph * (1.0 - 10.0 / 120.0);
+        assert_eq!(px(&c, mid, row)[0], 255, "-50 は底辺(-60)の 10°C 上");
+        assert_ne!(px(&c, mid, py0 + ph - 1.0)[0], 255, "底辺には届かない");
+        // 軸の外(下限 -100 より下)は底辺に寄る
+        let c = draw(-500.0, Scale::Fixed(100.0));
+        assert_eq!(px(&c, mid, py0 + ph - 1.0)[0], 255, "範囲外は底辺に寄る");
     }
 }
