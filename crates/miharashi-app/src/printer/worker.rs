@@ -31,7 +31,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
 
 // ---- 時間 ----
@@ -222,8 +222,17 @@ impl Read for TlsStream {
         // ソケットの読み取りは 1 回だけ(タイムアウトは `read_tick`)
         let n = self.conn.read_tls(&mut self.sock)?;
         if n == 0 {
-            // 相手が閉じた
-            return Ok(0);
+            // 相手が TCP を閉じた。TLS の閉じ方(close_notify の有無)は rustls が決める: 正しく閉じたなら `Ok(0)`、
+            // 閉じの通知なしの切断なら `UnexpectedEof`(どちらも worker では `Unreachable`)
+            self.conn
+                .process_new_packets()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return match self.conn.reader().read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                }
+                other => other,
+            };
         }
         self.conn
             .process_new_packets()
@@ -242,10 +251,10 @@ impl Read for TlsStream {
 }
 
 impl Write for TlsStream {
+    /// 平文を TLS の送信の列に受け入れて、受けたバイト数を返す(ソケットへは書かない)。暗号文の送信の失敗は
+    /// `flush` から返す(受け入れたバイトの `Err` を返して、書けたか不明にしない)。
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.conn.writer().write(buf)?;
-        self.write_pending()?;
-        Ok(n)
+        self.conn.writer().write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -323,6 +332,80 @@ pub struct Wiring {
     pub timings: Timings,
     pub log: LogFn,
     pub sleep: SleepFn,
+    /// 受信済みの処理と `printer-check` の期限の確定を同期させる口
+    pub gate: Arc<Gate>,
+}
+
+/// 受信済みのパケットの処理(合成して公開するまで)と、`printer-check` の期限の確定を同期させる口。
+///
+/// worker は、読み取りが返ってパケットを受けたら `enter` で処理に入り(受信時刻はそのあとに記録する)、受けたものを
+/// 全部合成して公開したら `leave` する。書き込みや接続の待ちは、この間に入れない。`printer-check` は期限を確定する
+/// とき `seal` で、処理中ならその公開が終わるまで待ち(上限つき)、以後の `enter` を断る。断られたパケットは、
+/// 期限の確定より後に受けたものとして捨てる。確定のときのスナップショットは `seal` の中で読むので、期限内に
+/// 受けて処理に入った `info` は必ず入り、そのあとの停止(`Internal`)は入らない。
+#[derive(Default)]
+pub struct Gate {
+    state: Mutex<GateState>,
+    cv: Condvar,
+    /// 試験用: 受けたレポートを合成する前に待つ長さ(ミリ秒。解析・公開が遅い状況を作る)
+    #[cfg(test)]
+    pub(crate) apply_delay_ms: AtomicU64,
+}
+
+#[derive(Default)]
+struct GateState {
+    busy: bool,
+    sealed: bool,
+}
+
+impl Gate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 受信済みの処理に入る。封印されたあとなら `false`(処理に入らない)。
+    fn enter(&self) -> bool {
+        let mut st = self.lock();
+        if st.sealed {
+            return false;
+        }
+        st.busy = true;
+        true
+    }
+
+    /// 受信済みの処理を終えた(公開まで済んだ)。
+    fn leave(&self) {
+        self.lock().busy = false;
+        self.cv.notify_all();
+    }
+
+    /// 封印する(以後の `enter` は断る)。処理中なら、終わるまで `wait` を上限に待つ。そのあと、封印したまま
+    /// ロックの下で `f` を実行して返す(`f` の間は `enter` も待たされる)。
+    pub fn seal<R>(&self, wait: Duration, f: impl FnOnce() -> R) -> R {
+        let end = Instant::now() + wait;
+        let mut st = self.lock();
+        st.sealed = true;
+        while st.busy {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            st = self
+                .cv
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        f()
+    }
+
+    #[cfg(test)]
+    fn test_delay(&self) {
+        let ms = self.apply_delay_ms.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
 }
 
 impl Wiring {
@@ -334,6 +417,7 @@ impl Wiring {
             timings: Timings::production(cfg.poll_secs),
             log: Arc::new(|line| eprintln!("{line}")),
             sleep: Box::new(move |d| sleep_unless_stopped(d, &stop)),
+            gate: Arc::new(Gate::default()),
         })
     }
 }
@@ -598,14 +682,16 @@ impl Publisher {
                 self.publish(col);
             }
             Event::Changed { valid_info } => {
-                if valid_info && !matches!(self.link, Link::Online) {
+                let came_online = valid_info && !matches!(self.link, Link::Online);
+                if came_online {
                     self.link = Link::Online;
-                    if self.logged != Some(Logged::Online) {
-                        (self.log)("printer: つながった");
-                        self.logged = Some(Logged::Online);
-                    }
                 }
+                // 公開が先(ログの出力が遅くても、受けた値の公開を待たせない)
                 self.publish(col);
+                if came_online && self.logged != Some(Logged::Online) {
+                    (self.log)("printer: つながった");
+                    self.logged = Some(Logged::Online);
+                }
             }
             Event::Tick => {
                 let now = Instant::now();
@@ -687,10 +773,21 @@ struct Wire {
     deferred: Option<LinkError>,
     /// `queue` のパケットを受けた時刻(読み取りが返った直後に記録する。あとの書き込みの待ちを含めない)
     received_at: Instant,
+    gate: Arc<Gate>,
+    /// 受信済みの処理の中(`gate` に入っている)。`queue` を処理し終えたら `release` で出る
+    busy: bool,
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        if self.busy {
+            self.gate.leave();
+        }
+    }
 }
 
 impl Wire {
-    fn new(conn: Box<dyn Conn>) -> Self {
+    fn new(conn: Box<dyn Conn>, gate: Arc<Gate>) -> Self {
         Self {
             conn,
             framer: Framer::new(),
@@ -698,6 +795,16 @@ impl Wire {
             queue: VecDeque::new(),
             deferred: None,
             received_at: Instant::now(),
+            gate,
+            busy: false,
+        }
+    }
+
+    /// 受けたパケットを全部処理して公開し終えたら、受信済みの処理から出る(`queue` が残っていれば出ない)。
+    fn release(&mut self) {
+        if self.busy && self.queue.is_empty() {
+            self.busy = false;
+            self.gate.leave();
         }
     }
 
@@ -722,6 +829,13 @@ impl Wire {
         match self.conn.read(&mut self.buf) {
             Ok(0) => Err(LinkError::Unreachable),
             Ok(n) => {
+                // 受信済みの処理に入ってから、受信時刻を記録する(`printer-check` が期限を確定したあとなら断られる)
+                if !self.busy {
+                    if !self.gate.enter() {
+                        return Err(LinkError::Internal);
+                    }
+                    self.busy = true;
+                }
                 self.received_at = Instant::now();
                 let mut got = Vec::new();
                 let bytes = self.buf.get(..n).unwrap_or(&[]);
@@ -893,12 +1007,14 @@ impl Worker {
             while let Some(p) = wire.queue.pop_front() {
                 match (decode_incoming(&p)?, want) {
                     (Incoming::ConnAck, Ack::ConnAck) | (Incoming::SubAck, Ack::SubAck) => {
+                        wire.release();
                         return Ok(());
                     }
                     (Incoming::Publish { .. } | Incoming::Ignored | Incoming::PingResp, _) => {}
                     _ => return Err(LinkError::Mqtt),
                 }
             }
+            wire.release();
             self.check_stop()?;
             if Instant::now() >= deadline {
                 return Err(LinkError::Timeout);
@@ -929,7 +1045,7 @@ impl Worker {
             .connect(ip, self.wiring.ports.broker, &t)?;
         // TLS が済んだ直後にも、停止の印を確かめる(CONNECT を送る前)
         self.check_stop()?;
-        let mut wire = Wire::new(conn);
+        let mut wire = Wire::new(conn, self.wiring.gate.clone());
         let client_id = format!("miharashi-{}", handshake::random_string(b"0123456789", 12)?);
         wire.send(&mqtt::connect(
             &client_id,
@@ -1022,6 +1138,8 @@ impl Worker {
                 Incoming::Publish { topic, payload } => {
                     // 購読の下ではないトピックは捨てる
                     if ids.is_under_subscription(&topic) {
+                        #[cfg(test)]
+                        wire.gate.test_delay();
                         let r = col.apply(&payload, now, SystemTime::now());
                         if r.valid_info {
                             *last_valid_info = now;
@@ -1043,6 +1161,8 @@ impl Worker {
                 Incoming::ConnAck | Incoming::SubAck => return Err(LinkError::Mqtt),
             }
         }
+        // 受けたものは全部合成して公開した(書き込みはこのあと)
+        wire.release();
         Ok(())
     }
 

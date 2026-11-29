@@ -513,6 +513,7 @@ impl Rig {
                     stop.store(true, Ordering::Relaxed);
                 }
             }),
+            gate: Arc::new(Gate::default()),
         }
     }
 }
@@ -1408,6 +1409,100 @@ fn a_get_info_with_only_the_other_boxs_error_publishes_that_error_in_the_same_re
     assert!(ace_feed_error(&c).is_none(), "{:?}", c.state.errors);
 }
 
+/// (a) 前の接続で箱 0 が 31、つなぎ直したあとの部分更新で箱 1 が 32: 箱 0 の古い 31 で元の箱が選ばれて、箱 1 の 32 が
+/// 隠れない。届いた 32 が、そのレポートの処理の中で新しい発生として公開され、確かめられている。
+#[test]
+fn a_partial_update_with_a_new_error_on_another_box_beats_the_old_error_of_a_lower_box() {
+    let (mut c, old) = reconnected_with_ace_error(json!([{"id": 0, "feed_status": {"code": 31}}]));
+    apply(
+        &mut c,
+        ace_partial(
+            "feedFilament",
+            json!([{"id": 1, "feed_status": {"code": 32}}]),
+        ),
+    );
+    let (occ, code) = ace_feed_error(&c).expect("箱 1 の異常が公開される");
+    assert_eq!(code, 32, "{:?}", c.state.errors);
+    assert_ne!(occ, old, "箱 0 の古い 31 は閉じて、新しい発生になる");
+    assert!(
+        !c.unconfirmed.contains(&occ),
+        "この接続で届いた値なので確かめられている"
+    );
+    // 箱 0 の古い値は、箱を読めた getInfo が値を返さなければ捨てられる(箱 1 は同じコードで確かめられる)
+    apply(
+        &mut c,
+        ace_get_info(json!([{"id": 1, "feed_status": {"code": 32}}])),
+    );
+    assert_eq!(ace_feed_error(&c), Some((occ, 32)));
+    assert_eq!(
+        c.state.ace.iter().find(|b| b.id == 0).unwrap().feed_code,
+        None
+    );
+}
+
+/// (b) 前の接続で両箱が異常。部分更新で箱 0 の異常を確かめたあと(箱 0 のエラーは確かめ済み)、`getInfo` が箱 0 の
+/// 200 だけを返した: 箱 0 は閉じ、箱 1 の古い異常は、今のエラーが確かめ済みでも捨てられて、新しい発生番号で開かない。
+#[test]
+fn a_get_info_with_only_one_box_does_not_reopen_the_other_boxs_old_error_as_a_new_occurrence() {
+    let boxes = json!([
+        {"id": 0, "feed_status": {"code": 31}},
+        {"id": 1, "feed_status": {"code": 32}},
+    ]);
+    let (mut c, occ) = reconnected_with_ace_error(boxes);
+    // 部分更新で、箱 0 が同じ異常を届けて確かめられる(箱 1 の値はまだ古い)
+    apply(
+        &mut c,
+        ace_partial(
+            "feedFilament",
+            json!([{"id": 0, "feed_status": {"code": 31}}]),
+        ),
+    );
+    assert_eq!(ace_feed_error(&c), Some((occ, 31)));
+    assert!(c.unconfirmed.is_empty(), "確かめ済み");
+    let before = c.state.errors.clone();
+    apply(
+        &mut c,
+        ace_get_info(json!([{"id": 0, "feed_status": {"code": 200}}])),
+    );
+    assert!(
+        ace_feed_error(&c).is_none(),
+        "箱 1 の古い 32 は新しい発生で開かない: {before:?} -> {:?}",
+        c.state.errors
+    );
+    assert!(c.unconfirmed.is_empty());
+    assert_eq!(
+        c.state.ace.iter().find(|b| b.id == 1).unwrap().feed_code,
+        None
+    );
+}
+
+/// (b の変形) 箱 0 が正常になる部分更新(未確認の 31 は箱 1 の古い 32 に開き直る)のあと、`getInfo` が箱 0 の 200
+/// だけを返したら、その未確認のエラーは閉じる。
+#[test]
+fn a_get_info_with_only_one_box_closes_the_unconfirmed_error_of_the_other_box() {
+    let boxes = json!([
+        {"id": 0, "feed_status": {"code": 31}},
+        {"id": 1, "feed_status": {"code": 32}},
+    ]);
+    let (mut c, _) = reconnected_with_ace_error(boxes);
+    apply(
+        &mut c,
+        ace_partial(
+            "feedFilament",
+            json!([{"id": 0, "feed_status": {"code": 200}}]),
+        ),
+    );
+    let (mid, code) = ace_feed_error(&c).expect("箱 1 の古い値が未確認で残る");
+    assert_eq!(code, 32);
+    assert!(c.unconfirmed.contains(&mid));
+    apply(
+        &mut c,
+        ace_get_info(json!([{"id": 0, "feed_status": {"code": 200}}])),
+    );
+    assert!(ace_feed_error(&c).is_none(), "{:?}", c.state.errors);
+    assert!(c.unconfirmed.is_empty());
+}
+
 /// 未確認の給紙のエラーは、別の箱の正常値の部分更新でも、そのエラーの箱の正常値の部分更新でも閉じない。
 /// 閉じるのは `getInfo` が箱を読めた返事で、そのエラーを確かめなかったときだけ。
 #[test]
@@ -1586,6 +1681,17 @@ fn ac12_case(name: &str, msg: &str, file: &str, model: &str, fw: &str, material:
     ac12_case_extra(name, msg, file, model, fw, material, &[]);
 }
 
+/// 試験の値を入れた材質の欄(箱 0 のスロット 0)。16 文字までの `[A-Za-z0-9 ._+-]` の外の値は、欄ごと捨てられて
+/// 空になる(先頭の一部だけ残さない)。
+fn first_material(snap: &PrinterSnapshot) -> Option<String> {
+    snap.state
+        .ace
+        .iter()
+        .find(|b| b.id == 0)
+        .and_then(|b| b.slots.iter().find(|s| s.index == 0))
+        .and_then(|s| s.material.clone())
+}
+
 /// `extra`: `secrets()` のほかに、どこにも出てはいけない文字列(形だけで伏せる値の断片)。
 fn ac12_case_extra(
     name: &str,
@@ -1595,7 +1701,7 @@ fn ac12_case_extra(
     fw: &str,
     material: &str,
     extra: &[&str],
-) {
+) -> Arc<PrinterSnapshot> {
     let no_secret = |what: &str, text: &str| {
         assert_no_secret(what, text);
         for e in extra {
@@ -1701,6 +1807,7 @@ fn ac12_case_extra(
     for h in h.log_lines() {
         no_secret("ログ(printer-check)", &h);
     }
+    snap
 }
 
 #[test]
@@ -1822,6 +1929,84 @@ fn every_kind_of_fake_secret_in_every_field_is_gone_from_the_state_and_the_outpu
     }
     // 材質(16 文字)に入るのは、password と IP だけ。確かめた組み合わせが減ったら気づく
     assert!(ran >= 25, "確かめた組み合わせが減った: {ran}");
+}
+
+/// 材質の欄(16 文字・`[A-Za-z0-9 ._+-]`)の内側に入る MAC(ドット区切り)は、形で伏せる。欄の外(32 文字の token・
+/// deviceId)は、欄ごと捨てられて空になり、先頭の 16 文字も出ない。機種名・FW・材質に URL だけを入れたときも、
+/// 文字の制限で欄が捨てられて空になる(IP・MAC などの値は、`every_kind_of_fake_secret_...` の試験が見ている)。
+/// 値はすべて偽物。
+#[test]
+fn values_outside_the_field_limits_leave_the_field_empty_and_leak_no_piece() {
+    // 材質に、16 文字以内のドット区切りの MAC
+    let snap = ac12_case_extra(
+        "材質に MAC(ドット区切り)",
+        "ok",
+        "plain.gcode.3mf",
+        "Kobra",
+        "2.4.6",
+        "aabb.ccdd.eeff",
+        &["aabb.ccdd.eeff", "aabb.ccdd"],
+    );
+    assert!(
+        first_material(&snap).is_none_or(|m| !m.contains("aabb")),
+        "{:?}",
+        first_material(&snap)
+    );
+    // 材質に 32 文字の token・deviceId: 欄が空になり、先頭の 16 文字も出ない
+    for (name, secret) in [("token", TOKEN), ("deviceId", DEVICE_ID)] {
+        assert_eq!(secret.chars().count(), 32);
+        let head = &secret[..16];
+        let snap = ac12_case_extra(
+            &format!("材質に 32 文字の {name}"),
+            "ok",
+            "plain.gcode.3mf",
+            "Kobra",
+            "2.4.6",
+            secret,
+            &[head, &secret[16..]],
+        );
+        assert_eq!(first_material(&snap), None, "{name}: 欄が空になる");
+    }
+    // URL を単独で入れる(`:` と `/` は文字の制限の外): 機種名・FW・材質のそれぞれで、欄が捨てられる
+    let long_url = "https://example.invalid/a?b=c";
+    let short_url = "http://a.invalid"; // 16 文字(材質の長さの内側。落ちるのは文字の制限のため)
+    assert_eq!(short_url.chars().count(), 16);
+    let pieces: &[&str] = &["example.invalid", "a.invalid", "://"];
+    let snap = ac12_case_extra(
+        "機種名に URL だけ",
+        "ok",
+        "plain.gcode.3mf",
+        long_url,
+        "2.4.6",
+        "PLA",
+        pieces,
+    );
+    // 機種名は `model` を捨てて、次の候補(`printerName`)になる。URL の値は入らない
+    assert_eq!(
+        snap.state.model_name.as_deref(),
+        Some("Anycubic Kobra 3"),
+        "機種名の URL は捨てられる"
+    );
+    let snap = ac12_case_extra(
+        "FW に URL だけ",
+        "ok",
+        "plain.gcode.3mf",
+        "Kobra",
+        long_url,
+        "PLA",
+        pieces,
+    );
+    assert_eq!(snap.state.firmware, None, "FW の欄が空になる");
+    let snap = ac12_case_extra(
+        "材質に URL だけ",
+        "ok",
+        "plain.gcode.3mf",
+        "Kobra",
+        "2.4.6",
+        short_url,
+        pieces,
+    );
+    assert_eq!(first_material(&snap), None, "材質の欄が空になる");
 }
 
 #[test]
@@ -2190,6 +2375,103 @@ fn printer_check_with_a_delayed_info_succeeds_before_the_limit_and_fails_after_i
     assert!(!out.text.contains("printer-check: ok"), "{}", out.text);
 }
 
+/// 期限の直前に `info` を受け、その解析と公開が期限をまたいで続く(試験用の遅れ)。期限を確定する `printer-check` は、
+/// 受けた処理の公開が終わるのを待ってからスナップショットを読むので、成功になる。停止の `Internal` は理由にならない。
+#[test]
+fn printer_check_waits_for_the_processing_of_an_info_received_before_the_limit() {
+    let rig = Rig::new(true, vec![Sc::Delayed(Duration::from_millis(250), good())]);
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.timings.info_dead = Duration::from_secs(20);
+    wiring.timings.connack_wait = Duration::from_secs(20);
+    // 受けてから合成・公開するまで 900ms かかる。check の期限(600ms)はその途中に来る
+    wiring.gate.apply_delay_ms.store(900, Ordering::Relaxed);
+    let started = Instant::now();
+    let out = check::run_with(
+        LOCAL.into(),
+        60,
+        wiring,
+        h.stop.clone(),
+        Duration::from_millis(600),
+    );
+    assert_eq!(out.code, 0, "{}", out.text);
+    assert!(out.text.starts_with("printer-check: ok"), "{}", out.text);
+    assert!(!out.text.contains("internal"), "{}", out.text);
+    let ms: u64 = out
+        .text
+        .split("elapsed_ms=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .expect("elapsed_ms");
+    assert!(
+        (250..=600).contains(&ms),
+        "経過時間は受けた時刻(処理の遅れを含まない): {ms}ms"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "処理の終わりまでしか待たない: {:?}",
+        started.elapsed()
+    );
+    assert_no_secret("printer-check", &out.text);
+}
+
+/// 期限の確定のあとに受けた `info` は、期限のあとのもの。失敗の理由は `timeout` で、停止による `internal` ではない
+/// (確定のあと worker は停止の印で止まり、`Internal` を公開するが、その前に読んだスナップショットで決める)。
+#[test]
+fn printer_check_does_not_report_its_own_stop_as_the_reason() {
+    for (name, delay) in [("受信が期限の後", 900u64), ("無応答のまま期限", 60_000)] {
+        let rig = Rig::new(
+            true,
+            vec![Sc::Delayed(Duration::from_millis(delay), good())],
+        );
+        let h = Harness::new();
+        let mut wiring = rig.wiring(&h);
+        wiring.timings.info_dead = Duration::from_secs(20);
+        wiring.timings.connack_wait = Duration::from_secs(20);
+        wiring.gate.apply_delay_ms.store(200, Ordering::Relaxed);
+        let out = check::run_with(
+            LOCAL.into(),
+            60,
+            wiring,
+            h.stop.clone(),
+            Duration::from_millis(400),
+        );
+        assert_eq!(out.code, 1, "{name}: {}", out.text);
+        assert!(
+            out.text.contains("failed reason=timeout"),
+            "{name}: {}",
+            out.text
+        );
+        assert!(!out.text.contains("internal"), "{name}: {}", out.text);
+    }
+}
+
+/// 「つながった」のログは、受けた値の公開より後に出す(ログの出力が遅くても、公開を待たせない)。
+#[test]
+fn the_snapshot_is_published_before_the_connected_line_is_logged() {
+    let shared = Shared::new();
+    let seen: Arc<Mutex<Option<Arc<PrinterSnapshot>>>> = Arc::new(Mutex::new(None));
+    let log: LogFn = {
+        let (shared, seen) = (shared.clone(), seen.clone());
+        Arc::new(move |l| {
+            if l.contains("つながった") {
+                *seen.lock().unwrap() = Some(shared.load());
+            }
+        })
+    };
+    let mut publisher = Publisher::new(shared, log, 60, Duration::from_secs(10));
+    let mut c = collector_with_secrets();
+    apply(
+        &mut c,
+        info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),
+    );
+    publisher.on_event(Event::Changed { valid_info: true }, &c);
+    let snap = seen.lock().unwrap().clone().expect("ログが出た");
+    assert!(matches!(snap.link, Link::Online), "{:?}", snap.link);
+    assert!(snap.first_info_at.is_some());
+}
+
 // ---- TLS: ハンドシェイクのあとの読み取り ----
 
 /// 試験専用の自己署名の証明書と鍵(127.0.0.1 用、期限は 100 年。どこにも使わない。クライアントは証明書を
@@ -2400,6 +2682,84 @@ fn mqtt_works_over_the_production_tls_connection_after_the_tls_1_3_session_ticke
     }
     // 中継が、peripherie に答えたあと切る
     assert_eq!(reason, LinkError::Unreachable);
+}
+
+/// ハンドシェイクだけ済ませて、`close_notify` を送る(`clean`)か送らずに TCP を閉じる相手へ、本番の TLS の接続でつなぐ。
+fn tls_peer_that_closes(clean: bool) -> (Box<dyn Conn>, std::thread::JoinHandle<()>) {
+    let l = TcpListener::bind((LOCAL, 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(tls_server_config()).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut s).unwrap();
+        }
+        if clean {
+            conn.send_close_notify();
+        }
+        // 溜まっている出力(セッションチケット・close_notify)だけ書く(読みには戻らない)
+        while conn.wants_write() {
+            if conn.write_tls(&mut s).is_err() {
+                break;
+            }
+        }
+        // `s` を落として TCP を閉じる
+    });
+    let c = TlsConnector::new()
+        .unwrap()
+        .connect(Ipv4Addr::LOCALHOST, port, &test_timings())
+        .unwrap();
+    (c, server)
+}
+
+/// 相手が TCP を閉じたときの読み取りは、rustls の判断のとおり: `close_notify` があれば `Ok(0)`、無ければ
+/// `UnexpectedEof`(どちらも worker では `Unreachable`)。
+#[test]
+fn a_tls_connection_closed_by_the_peer_ends_the_read_like_rustls_does() {
+    for (clean, name) in [(true, "close_notify あり"), (false, "close_notify なし")] {
+        let (mut c, server) = tls_peer_that_closes(clean);
+        let mut buf = [0u8; 64];
+        let end = Instant::now() + Duration::from_secs(5);
+        let r = loop {
+            match c.read(&mut buf) {
+                Err(e) if is_timeout(&e) => assert!(Instant::now() < end, "{name}: 閉じを読めない"),
+                other => break other,
+            }
+        };
+        server.join().unwrap();
+        if clean {
+            assert_eq!(r.unwrap(), 0, "{name}");
+        } else {
+            let e = r.expect_err(name);
+            assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{name}: {e:?}");
+            assert_eq!(io_error(&e), LinkError::Unreachable);
+        }
+    }
+}
+
+/// `write` は受け入れた平文のバイト数を返す(ソケットへは書かない)。暗号文の送信の失敗は `flush` から返る。
+#[test]
+fn a_tls_write_accepts_the_bytes_and_a_failed_send_comes_from_flush() {
+    let (mut c, server) = tls_peer_that_closes(false);
+    server.join().unwrap();
+    // 相手は閉じている。それでも `write` は受け入れた数を返す
+    let data = [0x42u8; 1000];
+    assert_eq!(c.write(&data).unwrap(), data.len());
+    let mut failed = None;
+    for _ in 0..50 {
+        assert_eq!(
+            c.write(&data).unwrap(),
+            data.len(),
+            "write はソケットに触れない"
+        );
+        if let Err(e) = c.flush() {
+            failed = Some(e);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let e = failed.expect("送信の失敗は flush から返る");
+    assert_eq!(io_error(&e), LinkError::Unreachable, "{e:?}");
 }
 
 /// TLS のレコードが 1 バイトずつ届く相手でも、読み取りは 1 回ごとに戻り、停止の印(1 秒ごとの確認)と
@@ -2964,7 +3324,7 @@ fn wire_fill_queues_the_good_packets_before_reporting_a_broken_frame() {
     let mut bytes = vec![0x90, 0x03, 0x00, 0x01, 0x00];
     bytes.extend(publish_packet("info", r#"{"type":"info"}"#));
     bytes.extend([0x00, 0x00]);
-    let mut w = Wire::new(Box::new(Once(Some(bytes))));
+    let mut w = Wire::new(Box::new(Once(Some(bytes))), Arc::new(Gate::default()));
     assert_eq!(
         w.fill(),
         Ok(false),
@@ -2981,10 +3341,13 @@ fn wire_fill_queues_the_good_packets_before_reporting_a_broken_frame() {
         "queue が空になってから失敗を返す"
     );
     // 壊れたものだけなら、すぐ返す
-    let mut w = Wire::new(Box::new(Once(Some(vec![0x00, 0x00]))));
+    let mut w = Wire::new(
+        Box::new(Once(Some(vec![0x00, 0x00]))),
+        Arc::new(Gate::default()),
+    );
     assert_eq!(w.fill(), Err(LinkError::Mqtt));
     // 切断(EOF)は queue が空のときだけ返す
-    let mut w = Wire::new(Box::new(Once(None)));
+    let mut w = Wire::new(Box::new(Once(None)), Arc::new(Gate::default()));
     assert_eq!(w.fill(), Err(LinkError::Unreachable));
 }
 

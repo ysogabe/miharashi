@@ -8,7 +8,9 @@
 //! - `--seconds` の期限が来た
 //!
 //! 成功は**期限までに有効な `info` を受けたこと**(購読できただけでは成功にしない)。成否と経過時間は、worker が
-//! 記録した最初の有効な `info` の受信時刻で決める(同じスナップショットで期限の判定と出力をする)。期限内に
+//! 記録した最初の有効な `info` の受信時刻で決める(同じスナップショットで期限の判定と出力をする)。期限の確定は
+//! 受信済みの処理と同期する(`worker::Gate`): 期限内に受けて処理に入ったものは、公開されてからスナップショットを
+//! 読み、そのあとで停止する。停止による `Internal` は、失敗の理由に入らない。期限内に
 //! `info` が来なければ `Timeout`、つながらなければ `LinkError` の種類を出して終了コード 1。引数・設定の誤りは 2。
 //! 取得は worker と同じ部品(`worker::run_once`)で、カメラのコマンドは送らない。
 //!
@@ -27,6 +29,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_SECONDS: u64 = 40;
 /// 最初の有効な `info` のあと、`tempature`・`multiColorBox` の返事を待つ長さ。
 const GRACE: Duration = Duration::from_secs(3);
+/// 期限を確定するとき、受けたレポートの処理(合成と公開)の終わりを待つ上限。処理が詰まっていても、ここで進む。
+const SEAL_WAIT: Duration = Duration::from_secs(2);
 
 /// 確認の結果(標準出力に出す文と、終了コード)。
 #[derive(Debug, PartialEq, Eq)]
@@ -72,6 +76,7 @@ pub fn run_with(
     limit: Duration,
 ) -> CheckOutput {
     let shared = Shared::new();
+    let gate = wiring.gate.clone();
     let started = Instant::now();
     let spawned = {
         let shared = shared.clone();
@@ -96,11 +101,13 @@ pub fn run_with(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // 終えると決めたあと、受信済みの処理と同期して最後のスナップショットを 1 つ読む。判定に使ったスナップショットは、
+    // 期限の直前に受けた `info` の公開より前のことがある。`seal` は、処理中ならその公開が終わるまで待ち(接続や
+    // 書き込みの完了は待たない)、以後の受信は期限の後として断る。読んだあとで停止の印を立てるので、停止による
+    // `Internal` は、このスナップショットにも成否の理由にも入らない。成否も出力も、この 1 つで決める
+    let snap = gate.seal(SEAL_WAIT, || shared.load());
     // 取得のスレッドは待たない(つなぐ途中で止まっていても、期限で終える)
     stop.store(true, Ordering::Relaxed);
-    // 終えると決めたあと(期限に達したことを確かめたあと)に、最後のスナップショットを読み直す。判定に使った
-    // スナップショットは、期限の直前に受けた `info` の公開より前のことがある。成否も出力も、この 1 つで決める
-    let snap = shared.load();
     render_snapshot(&snap, started, limit)
 }
 

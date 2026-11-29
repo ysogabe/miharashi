@@ -1093,32 +1093,41 @@ fn merge_ace(ace: &mut Vec<AceBox>, data: &Value, r: &Redactor) -> Merged {
 }
 
 /// 箱ごとの直近の `feed_status.code` を合成した結果から、`AceFeed` の元の code を決める。エラーの code があれば、
-/// 箱の id が小さいほうのもの(`ace` は id 順。届いた配列の順には依らない)、エラーが無くて OK の code だけなら 200、
-/// どの箱にも code が無ければ `None`(動かさない)。
-fn ace_feed_code(ace: &[AceBox]) -> Option<i64> {
-    let mut seen = false;
-    for code in ace.iter().filter_map(|b| b.feed_code) {
-        if !matches!(code, 0 | 200) {
-            return Some(code);
-        }
-        seen = true;
-    }
-    seen.then_some(200)
+/// この接続で届いた箱(`fresh`)のうち id が最小のもの、無ければ前の接続の古い値のうち id が最小のもの
+/// (`ace` は id 順。届いた配列の順には依らない)。エラーが無くて OK の code だけなら 200、どの箱にも code が無ければ
+/// `None`(動かさない)。まとめる前に、この接続の値を古い値より先に選ぶ(古い箱の異常で、届いた異常が隠れない)。
+fn ace_feed_code(ace: &[AceBox], fresh: &BTreeSet<u8>) -> Option<i64> {
+    let is_error = |c: &i64| !matches!(c, 0 | 200);
+    ace.iter()
+        .filter(|b| fresh.contains(&b.id))
+        .filter_map(|b| b.feed_code)
+        .find(is_error)
+        .or_else(|| {
+            ace.iter()
+                .filter(|b| !fresh.contains(&b.id))
+                .filter_map(|b| b.feed_code)
+                .find(is_error)
+        })
+        .or_else(|| ace.iter().any(|b| b.feed_code.is_some()).then_some(200))
 }
 
-/// 給紙のエラー(`AceFeed`)の元の箱(エラーの code を持つ箱のうち id が最小。`ace_feed_code` と同じ選び方)。
-fn ace_error_box(ace: &[AceBox]) -> Option<&AceBox> {
+/// 給紙のエラー(`AceFeed`)の元の箱(エラーの code を持つ箱。`ace_feed_code` と同じ選び方: 届いた箱が先)。
+fn ace_error_box<'a>(ace: &'a [AceBox], fresh: &BTreeSet<u8>) -> Option<&'a AceBox> {
+    let is_error = |b: &&AceBox| b.feed_code.is_some_and(|c| !matches!(c, 0 | 200));
     ace.iter()
-        .find(|b| b.feed_code.is_some_and(|c| !matches!(c, 0 | 200)))
+        .filter(|b| fresh.contains(&b.id))
+        .find(is_error)
+        .or_else(|| ace.iter().find(is_error))
 }
 
 /// 給紙のエラーの合成と、つなぎ直したあとの確かめ直しを 1 か所で行う(`multiColorBox` のレポートごとに 1 回)。
 /// まとめる前に、確かめられない古い値を取り除く。
 ///
-/// - この接続で `feed_status.code` が届いた箱(`ctx.fresh_feed` とこのレポートで届いた箱)の値だけが、エラーを
-///   確かめる根拠になる。届いていない箱の値は、前の接続の古い値
-/// - 未確認の給紙のエラーがあるとき、箱を 1 つ以上読めた `getInfo` の返事は箱全体の状態なので、返事に値の無かった
-///   箱の古い値は捨ててからまとめる。まとめてエラーが無ければ閉じる(返事に給紙のエラーが無い)
+/// - この接続で `feed_status.code` が届いた箱(`ctx.fresh_feed` とこのレポートで届いた箱)の値が、エラーを
+///   確かめる根拠になり、まとめるときも前の接続の古い値より先に選ぶ。届いていない箱の値は、前の接続の古い値
+/// - 箱を 1 つ以上読めた `getInfo` の返事は箱全体の状態なので、今のエラーの確認状態にかかわらず、返事に値の無かった
+///   箱の古い値は捨ててからまとめる(未確認の給紙のエラーがあれば、まとめてエラーが無いとき閉じる。返事に給紙の
+///   エラーが無い)
 /// - 未確認の給紙のエラーがあるとき、部分更新(`getInfo` 以外・箱が読めなかった返事)の正常値(0 / 200)では閉じない
 ///   (閉じるのは `getInfo` だけ)。別のコードのエラーが読めたときは、まとめた結果のとおりに開き直す
 /// - エラーの元の箱が、この接続で値を届けていない箱なら、確かめられたことにしない(`unverified`)
@@ -1133,14 +1142,14 @@ fn settle_ace_feed(state: &mut PrinterState, ctx: &ApplyCtx<'_>, out: &mut Appli
         .errors
         .iter()
         .any(|e| e.source == ErrorSource::AceFeed && ctx.unconfirmed.contains(&e.occurrence));
-    if was_unconfirmed && out.ace_whole {
+    if out.ace_whole {
         for b in &mut state.ace {
             if !fresh.contains(&b.id) {
                 b.feed_code = None;
             }
         }
     }
-    let mut feed = ace_feed_code(&state.ace);
+    let mut feed = ace_feed_code(&state.ace, &fresh);
     if was_unconfirmed {
         if out.ace_whole {
             // 返事に給紙のエラーが無い(箱は読めた): 確かめられなかったエラーは閉じる
@@ -1154,7 +1163,7 @@ fn settle_ace_feed(state: &mut PrinterState, ctx: &ApplyCtx<'_>, out: &mut Appli
         .errors
         .iter()
         .find(|e| e.source == ErrorSource::AceFeed)
-        && !ace_error_box(&state.ace).is_some_and(|b| fresh.contains(&b.id))
+        && !ace_error_box(&state.ace, &fresh).is_some_and(|b| fresh.contains(&b.id))
     {
         let o = e.occurrence;
         out.confirmed.retain(|c| *c != o);
@@ -1502,6 +1511,8 @@ mod tests {
         state: PrinterState,
         redactor: Redactor,
         counter: AtomicU64,
+        /// この接続で `feed_status.code` が届いた箱(`Collector` と同じ。1 つの Rig は 1 つの接続)
+        fresh_feed: BTreeSet<u8>,
     }
 
     impl Rig {
@@ -1510,6 +1521,7 @@ mod tests {
                 state: PrinterState::default(),
                 redactor: redactor(),
                 counter: AtomicU64::new(0),
+                fresh_feed: BTreeSet::new(),
             }
         }
 
@@ -1523,9 +1535,13 @@ mod tests {
                 occurrences: &self.counter,
                 now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
                 unconfirmed: &BTreeSet::new(),
-                fresh_feed: &BTreeSet::new(),
+                fresh_feed: &self.fresh_feed,
             };
-            apply_report(&mut self.state, b, &ctx)
+            let out = apply_report(&mut self.state, b, &ctx);
+            if let Outcome::Applied(a) = &out {
+                self.fresh_feed.extend(a.feed_seen.iter().copied());
+            }
+            out
         }
     }
 
