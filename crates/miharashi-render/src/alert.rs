@@ -3,6 +3,7 @@
 use crate::canvas::{Canvas, rgba};
 use crate::geo::{prefs, projector};
 use crate::photo_layout::scale;
+use crate::printer::PrinterAlertView;
 use crate::text::TextEngine;
 
 /// 震度の段階。1〜4 はそのまま、5 弱 = 5、5 強 = 6、6 弱 = 7、6 強 = 8、7 = 9。
@@ -274,6 +275,7 @@ fn draw_map_body(c: &mut Canvas, view: &QuakeView, k: f32) {
 pub enum AlertView {
     Quake(QuakeView),
     Disaster(DisasterView),
+    Printer(PrinterAlertView),
 }
 
 /// アラートを画面全体に重ねる。
@@ -281,7 +283,13 @@ pub fn overlay(c: &mut Canvas, t: &mut TextEngine, view: &AlertView) {
     match view {
         AlertView::Quake(v) => quake_overlay(c, t, v),
         AlertView::Disaster(v) => disaster_overlay(c, t, v),
+        AlertView::Printer(v) => printer_overlay(c, t, v),
     }
+}
+
+/// プリンタのエラーを画面全体に重ねる(暗幕 + 赤枠のカード。カードは画面の中のものと共有)。
+pub fn printer_overlay(c: &mut Canvas, t: &mut TextEngine, view: &PrinterAlertView) {
+    crate::printer::printer_alert_overlay(c, t, view);
 }
 
 /// 災害アラートの 1 種類(例: 大雨特別警報)と、それが出ている市町村。

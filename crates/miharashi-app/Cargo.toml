@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# 3D プリンタ(printer): 探索の署名(md-5)・認証情報の復号(aes + cbc + base64)・MQTT の TLS(rustls)。
+# base64 と rustls は ureq と同じ版に解決させる(重複を作らない)。aes / cbc / md-5 は cipher 0.4 / digest 0.10 の世代
+aes = "0.8"
+base64 = "0.23"
+cbc = "0.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # 3D の試験用場面(scene_check)が GL を直接呼ぶ。miharashi-glscene と同じ版
 glow = "0.18.0"
@@ -15,6 +20,9 @@ miharashi-glscene = { path = "../miharashi-glscene" }
 miharashi-render = { version = "0.1.0", path = "../miharashi-render" }
 # 画面に載せる VRM(WithScene)。GPU・DRM に触れる bin 用の feature は要らない
 miharashi-vrm = { path = "../miharashi-vrm", default-features = false }
+md-5 = "0.10"
+# プリンタの MQTT の TLS。provider は ring を明示し、install_default は呼ばない(ureq と同じ rustls)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.152"
 # 上書きファイル(admin.toml)の世代(内容の SHA-256 の先頭 16 桁)
@@ -23,6 +31,13 @@ signal-hook = "0.4.5"
 tiny_http = "0.12.0"
 toml = "1.1.8"
 ureq = "3.4.2"
+# 3D プリンタの .gcode.3mf(ZIP)の読み込み。版は固定し、無圧縮と deflate(flate2 の純 Rust 版)だけを読める最小の機能にする
+# (暗号化・bzip2・zstd・lzma などは入れない)。XML は DOM を作らないストリームの読み方(quick-xml、既定の機能なし)で、
+# 深さ・属性・確保量を読みながら制限する。サムネイルの PNG は tiny-skia と同じ版の png を、バイト数の予算とテキスト・
+# ICC の無視を明示して直接使う
+quick-xml = { version = "=0.42.0", default-features = false }
+png = { version = "=0.18.1", default-features = false }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 miharashi-gpu = { path = "../miharashi-gpu" }

@@ -4,6 +4,7 @@
 //! そのたびに画面全体の位置を数 px ずらす。
 //! 自動巡回(§4.2)が有効なら、設定の順番と秒数で画面を回す。操作があればしばらく止め、時間がたったら次の手順から戻る。
 use super::DataSource;
+use super::printer_alerts::PrinterAlerts;
 use crate::config::RotationStep;
 use crate::screen::{
     App, Composite, GlScene, KeyPress, PanelKeys, PanelRotation, PanelView, Provider,
@@ -40,8 +41,9 @@ struct Rotation {
     steps: Vec<Step>,
     /// 操作のあと止める時間
     pause: Duration,
-    /// 今の手順
-    index: usize,
+    /// 今の手順。まだ選んでいない(起動時に全部の手順が `skip_if_empty` で空だった)なら `None`で、
+    /// `tick_rotation` が先頭から探して、出せる手順ができたときに初めて巡回に入る
+    index: Option<usize>,
     /// 今の手順の残り時間。アラートとメニューの間は減らさない
     remaining: Duration,
     /// 回っている・操作で止めている・止めたまま
@@ -57,8 +59,11 @@ pub struct ScreenManager {
     world: World,
     /// 実測値(1 秒ごと)
     data: Box<dyn DataSource>,
-    /// 毎周期 `World` に写すもの(写真フィードの状態)
+    /// 毎周期 `World` に写すもの(写真フィードの状態)。画面の `tick` のあとに更新する
     providers: Vec<Box<dyn Provider>>,
+    /// 画面の `set_presentation` より前(周期の最初)に `World` へ写すもの(3D プリンタ)。
+    /// アラートの枠と画面の覆われは、この周期の値で決める(docs/printer/design.md「1 周期の順番」)
+    early_providers: Vec<Box<dyn Provider>>,
     text: TextEngine,
     next_tick: Instant,
     tick_len: Duration,
@@ -71,6 +76,11 @@ pub struct ScreenManager {
     /// 表示中のアラートと、閉じる時刻
     alert: Option<(AlertView, Instant)>,
     alert_len: Duration,
+    /// 3D プリンタのアラートの枠(`[printer]` が有効なときだけ)。地震・災害の枠(`alert`)とは別に持ち、
+    /// どちらを見せるかは `visible_alert` が決める
+    printer_alerts: Option<PrinterAlerts>,
+    /// 前の周期に見えていたアラート。替わったら再描画と GPU の重ね絵の作り直しを求める
+    last_visible: Option<AlertView>,
     /// runtime が知らせる出力の電源状態。Agent 演出は消灯中に止める。
     display_on: bool,
     /// モニターの手動オーバーライドが force_off か(消えているあいだのパネルのキーのラベルに使う)
@@ -133,6 +143,7 @@ impl ScreenManager {
             },
             data,
             providers: Vec::new(),
+            early_providers: Vec::new(),
             text,
             next_tick: now,
             tick_len: Duration::from_secs(1),
@@ -141,6 +152,8 @@ impl ScreenManager {
             alerts: None,
             alert: None,
             alert_len,
+            printer_alerts: None,
+            last_visible: None,
             display_on: true,
             display_forced_off: false,
             refresh: None,
@@ -170,6 +183,20 @@ impl ScreenManager {
         // 最初の tick より前の操作パネルの状態にも、Provider の初期値を出す
         p.update(&mut self.world);
         self.providers.push(p);
+        self
+    }
+
+    /// 周期の最初(アラートの受け取りと画面の `set_presentation` より前)に `World` へ写すものを足す。
+    /// 写真フィード・T3 Agent・だいだいは今の位置(画面の `tick` のあと)のままで、ここには足さない。
+    pub fn with_early_provider(mut self, mut p: Box<dyn Provider>) -> Self {
+        p.update(&mut self.world);
+        self.early_providers.push(p);
+        self
+    }
+
+    /// 3D プリンタのアラートの枠を有効にする(`[printer]` が有効なとき)。`stale_secs` は `[printer] stale_secs`。
+    pub fn with_printer_alerts(mut self, stale_secs: u64) -> Self {
+        self.printer_alerts = Some(PrinterAlerts::new(stale_secs));
         self
     }
 
@@ -211,6 +238,13 @@ impl ScreenManager {
         self.gl_available && !self.scene_failed[i]
     }
 
+    /// 各画面に、3D を GL で出せるかを渡す(`Screen::set_gl_ok`)。中央の候補を決める画面が、最初から正しく決められる。
+    fn push_gl_ok(&mut self) {
+        for (i, s) in self.screens.iter_mut().enumerate() {
+            s.set_gl_ok(self.gl_available && !self.scene_failed[i]);
+        }
+    }
+
     /// 自動巡回に入れてよい画面か。GL が要る画面は、GL が使えない・失敗中なら飛ばす(`skip_if_empty` に関係なく)。
     fn rotatable(&self, i: usize) -> bool {
         !self.screens[i].needs_gl() || self.gl_ok(i)
@@ -220,6 +254,7 @@ impl ScreenManager {
     /// `Photo` / `Agents` / `Canvas`(`base` を取り出したもの)では、画面が重ね絵・背景を描いたかどうかの前提が
     /// 変わるので、重ね絵を描き直させる(でないと写真画面では切り替えのフレームからアラート・メニューが消える)。
     fn gl_state_changed(&mut self) {
+        self.push_gl_ok();
         self.force_overlay = true;
         self.top_valid = false;
         self.screens[self.current].invalidate();
@@ -264,9 +299,11 @@ impl ScreenManager {
         self
     }
 
-    /// 自動巡回を始める。登録に無い画面の手順は飛ばす(航空機や室内環境の画面が無効なとき)。
-    /// 手順が 1 つも残らない、または GL が使えず全部が飛ばす画面なら、巡回しない(今の画面のまま)。
-    /// 最初の手順の画面から始める。
+    /// 自動巡回を始める。登録に無い画面の手順は飛ばす。
+    /// 回せる手順(GL が使えず飛ばす画面を除く)が 1 つも残らないなら、巡回しない(今の画面のまま)。
+    /// 最初の手順の画面から始める。ただし最初の手順も `skip_if_empty` で空なら飛ばして次から始める(起動直後は
+    /// 取得に頼る画面がまだ空なので、先頭でも飛ばす)。全部が飛ばす手順なら、今の画面のまま巡回を「まだ選んでいない」
+    /// で作り、`tick_rotation` が出せる手順を見つけたときに巡回へ入る。
     pub fn with_rotation(mut self, steps: &[RotationStep], pause: Duration) -> Self {
         let steps: Vec<Step> = steps
             .iter()
@@ -289,19 +326,29 @@ impl ScreenManager {
             eprintln!("rotation: 回せる画面が無いので巡回しない");
             return self;
         }
-        // 最初の手順は、GL が使えず飛ばす画面(3D だけの画面)なら次から。
-        // 全部が飛ばす画面なら、今の画面のまま巡回しない(先頭の案内の画面に切り替えない)
-        let Some(start) = steps.iter().position(|st| self.rotatable(st.screen)) else {
+        // GL が使えず飛ばす画面(3D だけの画面)しか無いなら、今の画面のまま巡回しない(先頭の案内の画面に切り替えない)
+        if !steps.iter().any(|st| self.rotatable(st.screen)) {
             eprintln!("rotation: GL が要る画面しか無いので巡回しない");
             return self;
-        };
+        }
         let now = Instant::now();
-        let (screen, remaining) = (steps[start].screen, steps[start].secs);
-        self.switch_to(screen, now);
+        let start = steps.iter().position(|st| {
+            self.rotatable(st.screen) && !(st.skip_if_empty && self.screens[st.screen].is_empty())
+        });
+        let (index, remaining) = match start {
+            Some(i) => {
+                self.switch_to(steps[i].screen, now);
+                (Some(i), steps[i].secs)
+            }
+            None => {
+                eprintln!("rotation: 出せる手順がまだ無いので、今の画面のまま待つ");
+                (None, Duration::ZERO)
+            }
+        };
         self.rotation = Some(Rotation {
             steps,
             pause,
-            index: start,
+            index,
             remaining,
             mode: RotationMode::On,
             last: now,
@@ -349,7 +396,7 @@ impl ScreenManager {
 
     /// 自動巡回を進める。戻り値: 画面を切り替えたか。
     fn tick_rotation(&mut self, now: Instant) -> bool {
-        let frozen = self.alert.is_some() || self.menu.is_some();
+        let frozen = self.visible_alert().is_some() || self.menu.is_some();
         let Self {
             rotation,
             screens,
@@ -382,7 +429,9 @@ impl ScreenManager {
             return false;
         }
         let n = r.steps.len();
-        let next = (1..=n).map(|k| (r.index + k) % n).find(|&i| {
+        // まだ手順を選んでいなければ、先頭から探す(`n - 1` の次が先頭)
+        let from = r.index.unwrap_or(n - 1);
+        let next = (1..=n).map(|k| (from + k) % n).find(|&i| {
             let st = &r.steps[i];
             let screen = &screens[st.screen];
             // GL が使えない・失敗中の 3D だけの画面は、CPU の案内を出すだけなので巡回では飛ばす
@@ -390,11 +439,14 @@ impl ScreenManager {
             !(st.skip_if_empty && screen.is_empty()) && (!screen.needs_gl() || gl_ok)
         });
         let Some(i) = next else {
-            // どの手順も飛ばす状態なら、今の画面のまま次の手順の時間だけ待つ
-            r.remaining = r.steps[r.index].secs;
+            // どの手順も飛ばす状態なら、今の画面のまま次の手順の時間だけ待つ。
+            // まだ手順を選んでいないときは、待たずに次の周期でまた探す(出せるようになったらすぐ入る)
+            if let Some(idx) = r.index {
+                r.remaining = r.steps[idx].secs;
+            }
             return false;
         };
-        r.index = i;
+        r.index = Some(i);
         r.remaining = r.steps[i].secs;
         let screen = r.steps[i].screen;
         let changed = screen != self.current;
@@ -434,7 +486,7 @@ impl ScreenManager {
             return true;
         }
         let eligible = ids.iter().any(|id| id == self.screen_id())
-            && self.alert.is_none()
+            && self.visible_alert().is_none()
             && self.menu.is_none();
         if !eligible {
             self.reset_refresh(now);
@@ -514,9 +566,44 @@ impl ScreenManager {
         &self.world.system
     }
 
-    /// アラートを表示中か(画面を消していても点ける)。
+    /// 地震・災害のアラートを表示中か(画面を消していても点ける)。プリンタのアラートは含めない
+    /// (消灯中にモニターを点けない)。
     pub fn alert_active(&self) -> bool {
         self.alert.is_some()
+    }
+
+    /// いま見えるアラート: 地震・災害の枠があればそれ、無ければ点灯中のプリンタの枠。描画(CPU の `layers` と
+    /// GPU の `top`)、画面の覆われ、巡回の停止、キー、操作パネルのキーの表示、焼き付き対策の打ち切りは、
+    /// すべてこれを見る。
+    pub fn visible_alert(&self) -> Option<&AlertView> {
+        pick_visible(&self.alert, &self.printer_alerts)
+    }
+
+    /// プリンタのアラートの帳簿(テスト用)。
+    #[cfg(test)]
+    pub(super) fn printer_alerts(&self) -> Option<&PrinterAlerts> {
+        self.printer_alerts.as_ref()
+    }
+
+    /// プリンタのアラートの枠を更新する(`World.printer` はこの周期の値)。
+    fn update_printer_alerts(&mut self, now: Instant) {
+        let quake = self.alert.is_some();
+        let Self {
+            printer_alerts,
+            world,
+            display_on,
+            alert_len,
+            ..
+        } = self;
+        if let Some(p) = printer_alerts {
+            p.update(
+                world.printer.as_deref(),
+                now,
+                *display_on,
+                quake,
+                *alert_len,
+            );
+        }
     }
 
     fn switch_to(&mut self, i: usize, now: Instant) {
@@ -531,7 +618,7 @@ impl ScreenManager {
     }
 
     fn update_presentation(&mut self, now: Instant) {
-        let covered = self.alert.is_some() || self.menu.is_some();
+        let covered = self.visible_alert().is_some() || self.menu.is_some();
         for (i, screen) in self.screens.iter_mut().enumerate() {
             screen.set_presentation(i == self.current, covered, self.display_on, now);
         }
@@ -540,6 +627,21 @@ impl ScreenManager {
     pub fn set_display_on(&mut self, on: bool, now: Instant) {
         if self.display_on != on {
             self.display_on = on;
+            // 点いたまま `tick` で枠に入った発生が、描かれる前に runtime に消灯されることがある(`PrinterAlerts` が戻す)
+            if let Some(p) = self.printer_alerts.as_mut() {
+                p.set_display_on(on);
+            }
+            // 描いた枠を残して消灯すると、消灯中は見えるアラートが無いので焼き付き対策の演出が始まることがある。
+            // 実行ループは `tick` のあとに点灯してそのまま描くので、演出を残すと最初のフレームが演出になり、次の
+            // `tick` より先のキーで、まだ出ていない枠を閉じられる。点いた時点でプリンタの枠が見えるなら打ち切る
+            // (`tick` と同じ条件。地震・災害の枠が出ているときの動きは変えない)
+            if on
+                && self.refreshing.is_some()
+                && self.alert.is_none()
+                && self.visible_alert().is_some()
+            {
+                self.reset_refresh(now);
+            }
             // 消灯・復帰をはさむと、GPU 側の重ね絵が最後に転送したものか分からない(描かずに戻ったフレームがある)
             self.top_valid = false;
             self.update_presentation(now);
@@ -565,7 +667,7 @@ impl ScreenManager {
                 menu: wake,
             };
         }
-        if self.alert.is_some() {
+        if self.visible_alert().is_some() {
             let close = Some("閉じる");
             return PanelKeys {
                 prev: close,
@@ -611,8 +713,16 @@ impl ScreenManager {
         self.pause_rotation(now);
         // 演出中のキーは演出を打ち切ってから、ふつうに扱う
         self.reset_refresh(now);
-        // アラート表示中のキーは閉じるだけにする
+        // アラート表示中のキーは、見えているものを閉じるだけにする(地震・災害が見えていれば、それだけ。
+        // プリンタの枠は残り、地震・災害が閉じたあと期限内なら見えるようになる)
         if self.alert.take().is_some() {
+            return true;
+        }
+        if self
+            .printer_alerts
+            .as_mut()
+            .is_some_and(|p| p.dismiss_visible())
+        {
             return true;
         }
         let n = self.screens.len();
@@ -659,6 +769,10 @@ impl ScreenManager {
         self.keys += 1;
         self.force_overlay = true;
         self.alert = None;
+        // 操作パネルの画面の選択は、プリンタの枠も閉じる(地震・災害に隠れていても)
+        if let Some(p) = self.printer_alerts.as_mut() {
+            p.dismiss_visible();
+        }
         self.menu = None;
         let now = Instant::now();
         self.pause_rotation(now);
@@ -667,9 +781,23 @@ impl ScreenManager {
     }
 
     /// 実行ループから毎周期呼ぶ。戻り値: 再描画が必要か。
+    ///
+    /// 1 周期の順番(docs/printer/design.md): (1) 周期の最初に写す Provider(3D プリンタ)→ 画面の `observe`
+    /// (`is_empty` をこの周期の値に)→ (2) アラートの受け取りと
+    /// 期限 → (3) 画面の `set_presentation` → (4) 実測値と時計 → 自動巡回 → (5) 画面の `tick` → 残りの Provider
+    /// (写真フィード・T3 Agent・だいだい。今の位置のまま)。
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut redraw = false;
-        // 新しいアラートは前のものを置き換え、表示時間も数え直す
+        for p in &mut self.early_providers {
+            p.update(&mut self.world);
+        }
+        // 出すものが無いか(`is_empty`)は、巡回の判定より前に、この周期の値で決めておく。GL の可否は、
+        // 中央の候補を決める `observe` より前に渡す
+        self.push_gl_ok();
+        for s in &mut self.screens {
+            s.observe(&self.world, now);
+        }
+        // 地震・災害: 新しいアラートは前のものを置き換え、表示時間も数え直す
         let mut latest = None;
         while let Some(v) = self.alerts.as_ref().and_then(|rx| rx.try_recv().ok()) {
             latest = Some(v);
@@ -681,6 +809,20 @@ impl ScreenManager {
         // 表示時間が過ぎたら、ほかの入力が無くても必ず閉じる
         if self.alert.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.alert = None;
+            redraw = true;
+        }
+        // プリンタの枠(地震・災害の枠が閉じたこの周期の値で決める)。見えるアラートが前の周期と違えば、
+        // 描き直しと GPU の重ね絵の作り直しを求める。画面の `set_presentation` はそのあと(覆われがこの周期の値)
+        self.update_printer_alerts(now);
+        // 焼き付き対策の演出中は描画が演出に回り、アラートが描かれない(キーやパネルのラベルは「閉じる」になり、見えない
+        // うちにキーで消せてしまう)。プリンタの枠が見えるようになった周期で演出を打ち切り、同じ周期にアラートを描く。
+        // 地震・災害の枠が出ているときの動きは変えない
+        if self.refreshing.is_some() && self.alert.is_none() && self.visible_alert().is_some() {
+            self.reset_refresh(now);
+            redraw = true;
+        }
+        if self.visible_alert() != self.last_visible.as_ref() {
+            self.last_visible = self.visible_alert().cloned();
             redraw = true;
         }
         self.update_presentation(now);
@@ -727,26 +869,22 @@ impl ScreenManager {
             world,
             text,
             alert,
+            printer_alerts,
             menu,
             ..
         } = self;
+        let visible = pick_visible(alert, printer_alerts);
+        mark_printer_drawn(alert, printer_alerts, visible);
         let mut ctx = RenderContext {
             canvas,
             text,
             world,
-            covered: alert.is_some() || menu.is_some(),
+            covered: visible.is_some() || menu.is_some(),
             force_overlay: true,
         };
         screens[*current].render(&mut ctx);
         glitch::shift(ctx.canvas, dx, dy);
-        layers(
-            ctx.canvas,
-            ctx.text,
-            &titles,
-            *current,
-            *menu,
-            alert.as_ref(),
-        );
+        layers(ctx.canvas, ctx.text, &titles, *current, *menu, visible);
     }
 
     fn titles(&self) -> Vec<&'static str> {
@@ -773,13 +911,16 @@ impl ScreenManager {
             world,
             text,
             alert,
+            printer_alerts,
             menu,
             top,
             top_valid,
             scene_screen,
             ..
         } = self;
-        let covered = alert.is_some() || menu.is_some();
+        let visible = pick_visible(alert, printer_alerts);
+        mark_printer_drawn(alert, printer_alerts, visible);
+        let covered = visible.is_some() || menu.is_some();
         if !covered {
             *top = None;
         }
@@ -834,14 +975,7 @@ impl ScreenManager {
             Composite::Gl(_) => false,
         };
         if draw_alert {
-            layers(
-                ctx.canvas,
-                ctx.text,
-                &titles,
-                *current,
-                *menu,
-                alert.as_ref(),
-            );
+            layers(ctx.canvas, ctx.text, &titles, *current, *menu, visible);
         }
         match &mut comp {
             Composite::Gl(g) => {
@@ -856,7 +990,7 @@ impl ScreenManager {
                     }
                     let c = top.as_mut().expect("上で作った");
                     c.clear(rgba(0, 0, 0, 0));
-                    layers(c, ctx.text, &titles, *current, *menu, alert.as_ref());
+                    layers(c, ctx.text, &titles, *current, *menu, visible);
                     Top::Upload(&c.pixmap)
                 } else {
                     Top::Keep
@@ -896,13 +1030,38 @@ fn layers(
     titles: &[&str],
     current: usize,
     menu: Option<usize>,
-    alert: Option<&(AlertView, Instant)>,
+    alert: Option<&AlertView>,
 ) {
     if let Some(sel) = menu {
         menu::menu(canvas, text, titles, current, sel);
     }
-    if let Some((view, _)) = alert {
+    if let Some(view) = alert {
         alert::overlay(canvas, text, view);
+    }
+}
+
+/// 見えるアラート(`ScreenManager::visible_alert`)。`render` が `self` を分解しているので、フィールドを受ける形にする。
+fn pick_visible<'a>(
+    alert: &'a Option<(AlertView, Instant)>,
+    printer: &'a Option<PrinterAlerts>,
+) -> Option<&'a AlertView> {
+    alert
+        .as_ref()
+        .map(|(v, _)| v)
+        .or_else(|| printer.as_ref().and_then(|p| p.visible()))
+}
+
+/// 見えるアラートがプリンタの枠なら、描いたことを帳簿に伝える(描く前に消灯・切断した発生を戻すため)。
+fn mark_printer_drawn(
+    alert: &Option<(AlertView, Instant)>,
+    printer: &Option<PrinterAlerts>,
+    visible: Option<&AlertView>,
+) {
+    if alert.is_none()
+        && visible.is_some()
+        && let Some(p) = printer
+    {
+        p.mark_drawn();
     }
 }
 
@@ -967,7 +1126,8 @@ impl App for ScreenManager {
 
     fn stats(&self) -> Vec<(&'static str, String)> {
         let s = &self.world.system;
-        // 並びは tools/soak_summary.py が読む順(ticks keys screen photo aircraft feed cpu)
+        // 並びは tools/soak_summary.py が読む順(ticks keys screen photo aircraft feed cpu)。
+        // あとから足す画面の項目は `stats_tail` で、ほかの項目より後ろ(行の末尾側)に出す
         let mut out = vec![
             ("ticks", self.ticks.to_string()),
             ("keys", self.keys.to_string()),
@@ -1013,6 +1173,9 @@ impl App for ScreenManager {
             .collect();
         if !live.is_empty() {
             out.push(("gl_objs", live.iter().sum::<i64>().to_string()));
+        }
+        for sc in &self.screens {
+            sc.stats_tail(&mut out);
         }
         out
     }
@@ -1081,6 +1244,77 @@ mod tests {
             },
             _ => "not-gl",
         }
+    }
+
+    type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    /// 周期の中の出来事を記録する画面。`tick` では、その時点の `World.printer` の世代も記録する。
+    struct Rec(Log);
+
+    impl Screen for Rec {
+        fn id(&self) -> ScreenId {
+            "rec"
+        }
+        fn title(&self) -> &'static str {
+            "REC"
+        }
+        fn set_presentation(&mut self, _v: bool, _c: bool, _d: bool, _now: Instant) {
+            self.0.borrow_mut().push("present".into());
+        }
+        fn tick(&mut self, world: &World, _now: Instant) -> bool {
+            let g = world.printer.as_ref().map(|p| p.generation);
+            self.0.borrow_mut().push(format!("tick(printer={g:?})"));
+            false
+        }
+        fn render(&mut self, ctx: &mut RenderContext<'_>) {
+            ctx.canvas.clear(rgba(0, 0, 0, 255));
+        }
+    }
+
+    /// 呼ばれるたびに `World.printer` の世代を 1 つ進めて、記録する Provider。
+    struct Gen(&'static str, Log, u64);
+
+    impl Provider for Gen {
+        fn update(&mut self, world: &mut World) {
+            self.2 += 1;
+            self.1.borrow_mut().push(self.0.to_string());
+            let mut snap = crate::printer::PrinterSnapshot::initial();
+            snap.generation = self.2;
+            world.printer = Some(std::sync::Arc::new(snap));
+        }
+    }
+
+    /// 1 周期の順番: 周期の最初に写す Provider(3D プリンタ)→ 画面の `set_presentation` → 画面の `tick` →
+    /// 残りの Provider(写真フィードなど。今の位置のまま)。プリンタの値は、その周期の画面の `tick` が読む。
+    #[test]
+    fn the_early_provider_runs_before_the_presentation_and_the_others_stay_after_the_screens() {
+        let log: Log = Default::default();
+        let mut app = ScreenManager::new(
+            vec![Box::new(Rec(log.clone()))],
+            "rec",
+            Box::new(DummyData::new()),
+            dummy_snapshot(0.0),
+            crate::app::text_engine(""),
+            Duration::from_secs(60),
+        )
+        .with_provider(Box::new(Gen("late", log.clone(), 100)))
+        .with_early_provider(Box::new(Gen("early", log.clone(), 0)));
+        // 登録の時点で、どちらも 1 回ずつ初期値を写している
+        assert_eq!(*log.borrow(), ["late", "early"]);
+        log.borrow_mut().clear();
+        let t = Instant::now();
+        app.tick(t);
+        assert_eq!(
+            *log.borrow(),
+            ["early", "present", "tick(printer=Some(2))", "late"],
+            "周期の最初に早い Provider(世代 2)、画面の tick はその値を読む"
+        );
+        log.borrow_mut().clear();
+        app.tick(t + Duration::from_millis(10));
+        assert_eq!(
+            *log.borrow(),
+            ["early", "present", "tick(printer=Some(3))", "late"]
+        );
     }
 
     /// `Gl` 以外のフレームは最上段の層を出さない(`Off` とみなす)ので、そのあとの `Gl` は、

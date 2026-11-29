@@ -1,6 +1,7 @@
 //! 画面ロジック。`ScreenManager`(manager.rs)が登録した画面(screens/)を切り替え、runtime からは `App` として見える。
 //! 画面を足すときは `kiosk` の登録に足す(docs/DESIGN-screen-interface.md)。
 pub mod manager;
+mod printer_alerts;
 pub mod screens {
     pub mod agents;
     pub mod aircraft;
@@ -8,6 +9,8 @@ pub mod screens {
     pub mod daidai;
     pub mod gl_check;
     pub mod photo;
+    pub mod printer;
+    pub mod printer_model;
     pub mod room;
     pub mod status;
     pub mod with_scene;
@@ -152,6 +155,33 @@ pub fn kiosk(
     room: Option<RoomFeeds>,
     aircraft: Option<crate::aircraft::Shared>,
 ) -> ScreenManager {
+    kiosk_with_printer(
+        cfg,
+        size,
+        gpu_max,
+        source,
+        data,
+        snap,
+        room,
+        aircraft,
+        crate::printer::start,
+    )
+}
+
+/// `kiosk` の本体。3D プリンタの取得を始める関数(`printer::start`)を差し替えられる(試験では、実際の宛先へ
+/// つなぎに行く worker を作らず、代役を渡す)。
+#[allow(clippy::too_many_arguments)]
+fn kiosk_with_printer(
+    cfg: &Config,
+    size: (u32, u32),
+    gpu_max: Option<u32>,
+    source: Source,
+    data: Box<dyn DataSource>,
+    snap: Snapshot,
+    room: Option<RoomFeeds>,
+    aircraft: Option<crate::aircraft::Shared>,
+    start_printer: impl FnOnce(&crate::config::ConfigPrinter) -> Option<crate::printer::Started>,
+) -> ScreenManager {
     let geoframe = match &source {
         Source::Geoframe(_) => None,
         Source::File(..) => Some("写真ファイルを直接指定している(GEOFRAME を使わない)"),
@@ -203,6 +233,17 @@ pub fn kiosk(
             .with_video(video),
         ));
     }
+    // 3D プリンタの印刷状況(`[printer] enabled` のときだけ取得のスレッドと画面を作る。取得を始められなければ画面も出さない)
+    let printer = start_printer(&cfg.printer);
+    if let Some(p) = &printer {
+        let mut screen = screens::printer::PrinterScreen::new(cfg.printer.stale_secs)
+            .with_model_dir(&cfg.printer.model_dir);
+        // カメラ(`camera = "auto"` で `video` 付きのビルドのときだけ共有値がある。無ければ候補 `Camera` は出ない)
+        if let Some(c) = &p.camera {
+            screen = screen.with_camera(c.clone());
+        }
+        screens.push(Box::new(screen));
+    }
     // 3D の画面(既定は無効。GL が使えないときは案内を出し、自動巡回では飛ばす)
     if cfg.cube.enabled {
         let (full, third) = cfg.cube.layouts();
@@ -237,6 +278,14 @@ pub fn kiosk(
         m = m.with_provider(Box::new(crate::daidai::DaidaiProvider::new(d.shared)));
         m = m.with_notices(d.notices);
     }
+    // 3D プリンタの取り込みは、画面の `set_presentation` より前(周期の最初)に行う(docs/printer/design.md「1 周期の順番」)
+    if let Some(p) = printer {
+        m = m
+            .with_early_provider(Box::new(crate::printer::PrinterProvider::with_stop(
+                p.shared, p.stop,
+            )))
+            .with_printer_alerts(cfg.printer.stale_secs);
+    }
     m = m.with_admin(|a| {
         a.geoframe = admin_geoframe;
         a.home_assistant = home_assistant;
@@ -265,6 +314,10 @@ use screens::agents::AgentScreen;
 
 #[cfg(test)]
 mod cube_tests;
+#[cfg(test)]
+mod printer_alert_tests;
+#[cfg(test)]
+mod printer_model_tests;
 #[cfg(test)]
 mod scene_tests;
 #[cfg(test)]
@@ -382,6 +435,113 @@ mod tests {
         cfg.daidai.source = "http".into();
         let (ids, _) = kiosk_ids(&cfg);
         assert_eq!(ids, ["status", "photo", "agents"]);
+    }
+
+    /// `printer::start` の代役。実際の宛先へつなぎに行く worker は作らない(無効なら本物と同じく None)。
+    fn fake_printer_start(cfg: &crate::config::ConfigPrinter) -> Option<crate::printer::Started> {
+        cfg.enabled.then(|| crate::printer::Started {
+            shared: crate::printer::Shared::new(),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            camera: None,
+        })
+    }
+
+    fn kiosk_with_fake_printer(cfg: &Config) -> (ScreenManager, std::path::PathBuf) {
+        let (dir, p) = test_photo();
+        let app = kiosk_with_printer(
+            cfg,
+            (64, 36),
+            None,
+            Source::File(p, None),
+            Box::new(DummyData::new()),
+            dummy_snapshot(0.0),
+            None,
+            None,
+            fake_printer_start,
+        );
+        (app, dir)
+    }
+
+    /// `printer` 画面は既定では登録せず(取得のスレッドも作らない)、有効なときだけ daidai の次に登録する。
+    /// 起動時の画面にも選べる。取得は代役(`fake_printer_start`)なので、どこにもつなぎに行かない。
+    #[test]
+    fn printer_screen_is_registered_only_when_enabled() {
+        let build = kiosk_with_fake_printer;
+        let ids = |app: &ScreenManager| -> Vec<&'static str> {
+            App::panel_view(app)
+                .expect("panel view")
+                .screens
+                .iter()
+                .map(|s| s.id)
+                .collect()
+        };
+        let link = |app: &mut ScreenManager| {
+            app.tick(Instant::now());
+            App::stats(app)
+                .into_iter()
+                .find(|(k, _)| *k == "printer_link")
+                .map(|(_, v)| v)
+        };
+        let mut cfg = Config::default();
+        // 既定(無効): 画面も取り込みも無い
+        let (mut app, _d) = build(&cfg);
+        assert_eq!(ids(&app), ["status", "photo"]);
+        assert_eq!(link(&mut app), None);
+        // 有効: daidai の次(cube などの前)
+        cfg.printer.enabled = true;
+        let (mut app, _d) = build(&cfg);
+        assert_eq!(ids(&app), ["status", "photo", "printer"]);
+        let kind = link(&mut app).expect("printer_link が出る");
+        assert_eq!(kind, "connecting", "取り込み(Provider)がつながっている");
+        cfg.daidai.enabled = true;
+        cfg.daidai.feed_path = "/nonexistent/miharashi-daidai-feed.json".into();
+        cfg.cube.enabled = true;
+        let (app, _d) = build(&cfg);
+        assert_eq!(
+            ids(&app),
+            ["status", "photo", "daidai", "printer", "cube", "cube-third"]
+        );
+        // 起動時の画面にできる
+        cfg.ui.start_screen = "printer".into();
+        let (app, _d) = build(&cfg);
+        assert_eq!(app.screen_id(), "printer");
+    }
+
+    /// 状態ログ: プリンタを有効にしても、既存の項目の並びは変わらず、プリンタの項目は行の末尾側(cpu より後ろ)に出る。
+    /// 無効のときの行は、プリンタの画面が無かったときと同じ。
+    #[test]
+    fn printer_stats_come_last_and_leave_the_existing_order_alone() {
+        let keys = |cfg: &Config| -> Vec<&'static str> {
+            let (mut app, _d) = kiosk_with_fake_printer(cfg);
+            app.tick(Instant::now());
+            App::stats(&app).iter().map(|(k, _)| *k).collect()
+        };
+        let mut cfg = Config::default();
+        let off = keys(&cfg);
+        assert_eq!(
+            off,
+            [
+                "ticks",
+                "keys",
+                "screen",
+                "photo",
+                "feed",
+                "cpu",
+                "gpu",
+                "gpus",
+                "page",
+                "refreshes"
+            ],
+            "無効のときの行(以前と同じ)"
+        );
+        cfg.printer.enabled = true;
+        let on = keys(&cfg);
+        assert_eq!(on[..off.len()], off[..], "既存の項目の並びは変わらない");
+        assert_eq!(on[off.len()..], ["printer_link", "printer_center"]);
+        // soak_summary.py の正規表現が前提にする並び(photo の次は aircraft か feed、feed の次は cpu)
+        let at = |k: &str| on.iter().position(|x| *x == k).unwrap();
+        assert!(at("photo") + 1 == at("feed") && at("feed") + 1 == at("cpu"));
+        assert!(at("printer_link") > at("cpu"));
     }
 
     /// フィードのファイルが無くても、だいだい画面を選んで描ける(本体も画面も壊れない)。
@@ -708,7 +868,16 @@ mod tests {
         steps: &[crate::config::RotationStep],
         pause_secs: u64,
     ) -> (ScreenManager, std::rc::Rc<std::cell::Cell<bool>>) {
-        let empty = std::rc::Rc::new(std::cell::Cell::new(false));
+        rotating_from(steps, pause_secs, false)
+    }
+
+    /// `rotating` の、巡回を始める時点で maybe が空かを選べるもの。
+    fn rotating_from(
+        steps: &[crate::config::RotationStep],
+        pause_secs: u64,
+        empty_at_start: bool,
+    ) -> (ScreenManager, std::rc::Rc<std::cell::Cell<bool>>) {
+        let empty = std::rc::Rc::new(std::cell::Cell::new(empty_at_start));
         let app = ScreenManager::new(
             vec![
                 Box::new(StatusScreen::new()),
@@ -780,6 +949,386 @@ mod tests {
             "回せる画面が無ければ巡回しない"
         );
         assert_eq!(none.screen_id(), "status");
+    }
+
+    /// 起動時の最初の手順の選択でも `skip_if_empty && is_empty()` を見る(R4)。先頭が空なら次の手順から始め、
+    /// 飛ばした手順は、あとで出せるようになれば巡回に出る。`skip_if_empty = false` なら空でも先頭から(今までどおり)。
+    #[test]
+    fn rotation_start_skips_an_empty_first_step_but_only_with_skip_if_empty() {
+        let steps = [
+            step("maybe", 10, true),
+            step("blank", 10, false),
+            step("status", 10, false),
+        ];
+        let (mut app, empty) = rotating_from(&steps, 300, true);
+        assert_eq!(app.screen_id(), "blank", "空の先頭を飛ばして次の手順から");
+        assert_eq!(app.rotation_state(), Some("on"));
+        let mut t = Instant::now();
+        assert_eq!(run_for(&mut app, &mut t, 10), "status");
+        empty.set(false);
+        assert_eq!(
+            run_for(&mut app, &mut t, 10),
+            "maybe",
+            "出せるようになれば巡回に出る"
+        );
+
+        // skip_if_empty が false なら、空でも先頭から始める(今までと同じ)
+        let (app, _) = rotating_from(
+            &[step("maybe", 10, false), step("blank", 10, false)],
+            300,
+            true,
+        );
+        assert_eq!(app.screen_id(), "maybe");
+        // 先頭が空でなければ、今までどおり先頭から
+        let (app, _) = rotating_from(&steps, 300, false);
+        assert_eq!(app.screen_id(), "maybe");
+    }
+
+    /// 全部の手順が空で飛ばす状態なら、今の画面のまま巡回を「まだ選んでいない」で作り、
+    /// 出せる手順ができたとき(次の tick)に巡回へ入る。入ってからは今までの巡回と同じ。
+    #[test]
+    fn rotation_that_starts_with_every_step_empty_joins_later() {
+        let (mut app, empty) = rotating_from(&[step("maybe", 10, true)], 300, true);
+        assert_eq!(app.screen_id(), "status", "今の画面(起動時の画面)のまま");
+        assert_eq!(app.rotation_state(), Some("on"), "巡回は作られている");
+        let mut t = Instant::now();
+        assert_eq!(run_for(&mut app, &mut t, 35), "status", "空のあいだは待つ");
+        empty.set(false);
+        assert_eq!(
+            run_for(&mut app, &mut t, 1),
+            "maybe",
+            "出せるようになったらすぐ"
+        );
+        // 入ったあとは、手順の秒数ごと。ほかに出せる手順が無ければ、そのまま
+        assert_eq!(run_for(&mut app, &mut t, 25), "maybe");
+        // 空に戻れば、また飛ばす(今の画面のまま待つ)
+        empty.set(true);
+        assert_eq!(run_for(&mut app, &mut t, 25), "maybe");
+
+        // 先頭が飛ぶ・後ろは GL が要る画面(飛ばす)でも同じ。止めている間・メニュー中は入らない
+        let (mut app, empty) = rotating_from(&[step("maybe", 10, true)], 300, true);
+        let mut t = Instant::now();
+        app.on_key(KeyPress::Menu);
+        empty.set(false);
+        assert_eq!(
+            run_for(&mut app, &mut t, 5),
+            "status",
+            "メニュー中は入らない"
+        );
+    }
+
+    /// 取得に頼る既存の画面(航空機・だいだい)が先頭のときも、起動直後は空なので飛ばされる。
+    /// 受信機に機体がいる・フィードにカードがある状態になれば、あとで巡回に出る。
+    #[test]
+    fn rotation_start_skips_aircraft_and_daidai_while_they_have_nothing() {
+        use screens::aircraft::AircraftScreen;
+        use screens::daidai::DaidaiScreen;
+        use std::sync::{Arc, Mutex};
+        let shared: crate::aircraft::Shared = Arc::new(Mutex::new(None));
+        /// フィードの中身を毎周期 `World` に写す(だいだいの取得の代わり)。
+        struct Feed(Arc<Mutex<crate::daidai::DaidaiSnapshot>>);
+        impl crate::screen::Provider for Feed {
+            fn update(&mut self, w: &mut crate::screen::World) {
+                w.daidai = self.0.lock().unwrap().clone();
+            }
+        }
+        let feed = Arc::new(Mutex::new(crate::daidai::DaidaiSnapshot::default()));
+        let build = |steps: &[crate::config::RotationStep]| {
+            ScreenManager::new(
+                vec![
+                    Box::new(StatusScreen::new()),
+                    Box::new(AircraftScreen::new(shared.clone(), false)),
+                    Box::new(DaidaiScreen::new(crate::daidai::AvatarSet::load(""))),
+                    Box::new(Blank),
+                ],
+                "status",
+                Box::new(DummyData::new()),
+                dummy_snapshot(0.0),
+                text_engine(""),
+                Duration::from_secs(60),
+            )
+            .with_provider(Box::new(Feed(feed.clone())))
+            .with_rotation(steps, Duration::from_secs(300))
+        };
+        // 先頭が aircraft・daidai で空 → 次の手順(blank)から
+        let steps = [
+            step("aircraft", 10, true),
+            step("daidai", 10, true),
+            step("blank", 10, false),
+        ];
+        assert_eq!(build(&steps).screen_id(), "blank");
+        // skip_if_empty = false なら、空でも先頭から(今までと同じ)
+        assert_eq!(
+            build(&[step("aircraft", 10, false), step("blank", 10, false)]).screen_id(),
+            "aircraft"
+        );
+        assert_eq!(
+            build(&[step("daidai", 10, false), step("blank", 10, false)]).screen_id(),
+            "daidai"
+        );
+
+        // 全部が空: 今の画面(status)のまま巡回に入らず待ち、カードが届けば daidai が出る
+        let mut app = build(&[step("aircraft", 10, true), step("daidai", 10, true)]);
+        assert_eq!(
+            (app.screen_id(), app.rotation_state()),
+            ("status", Some("on"))
+        );
+        let mut t = Instant::now();
+        assert_eq!(run_for(&mut app, &mut t, 20), "status");
+        *feed.lock().unwrap() = crate::daidai::parse_feed(
+            r#"{"version":1,"cards":[{"id":"a","kind":"morning","title":"t","body":"b","expires_at":null}]}"#,
+        );
+        // 写真・だいだいの Provider は周期の最後(画面の tick のあと)。取り込み → 画面の tick(is_empty が変わる)→
+        // その次の周期の巡回、の順なので 3 周期かかる(プリンタだけは周期の最初に取り込むので 2 周期)
+        assert_eq!(run_for(&mut app, &mut t, 2), "status");
+        assert_eq!(run_for(&mut app, &mut t, 1), "daidai");
+        // 機体が見えるようになれば aircraft も出る(daidai の次の手順が aircraft)
+        *shared.lock().unwrap() = Some((t, crate::aircraft::demo_view()));
+        assert_eq!(run_for(&mut app, &mut t, 10), "aircraft");
+    }
+
+    /// AC7: 先頭が `printer` で、起動直後(未接続)なら飛ばす。つながって印刷中になれば巡回に出て、
+    /// 終わる・STALE になれば、次の番から飛ばす。プリンタは周期の最初に取り込み、その周期の巡回の判定に使うので、
+    /// 公開の次の周期で出る。
+    #[test]
+    fn rotation_with_the_printer_first_skips_it_until_a_job_is_printing() {
+        use crate::printer::report::{Job, PrinterState};
+        use crate::printer::{Link, PrinterProvider, PrinterSnapshot, Shared};
+        use screens::printer::PrinterScreen;
+        let shared = Shared::new();
+        let mut generation = 0;
+        // (仮想時刻 `at` に最後の info を受けた)オンラインの状態。世代は毎回進める(Provider は世代が変わったときだけ写す)
+        let mut publish = |at: Instant, job: Option<Job>| {
+            generation += 1;
+            shared.publish(std::sync::Arc::new(PrinterSnapshot {
+                generation,
+                link: Link::Online,
+                subscribed: true,
+                last_info_at: Some(at),
+                remain_at: Some(at),
+                state: PrinterState {
+                    job,
+                    ..PrinterState::default()
+                },
+                ..PrinterSnapshot::initial()
+            }));
+        };
+        let job = |end| Job {
+            filename: Some("a.gcode".into()),
+            model_name: crate::printer::model3mf::ModelName::new("a.gcode"),
+            state: None,
+            state_kind: None,
+            task_id: Some(1),
+            print_status: Some(1),
+            progress: Some(10),
+            curr_layer: Some(1),
+            total_layers: Some(10),
+            print_time_min: Some(1),
+            remain_time_min: Some(10),
+            paused: false,
+            resuming: false,
+            end,
+        };
+        let build = |steps: &[crate::config::RotationStep]| {
+            ScreenManager::new(
+                vec![
+                    Box::new(StatusScreen::new()),
+                    Box::new(PrinterScreen::new(60)),
+                    Box::new(Blank),
+                ],
+                "status",
+                Box::new(DummyData::new()),
+                dummy_snapshot(0.0),
+                text_engine(""),
+                Duration::from_secs(60),
+            )
+            .with_early_provider(Box::new(PrinterProvider::new(shared.clone())))
+            .with_rotation(steps, Duration::from_secs(300))
+        };
+        // 先頭が printer で未接続: 飛ばして次の手順(blank)から。skip_if_empty = false なら先頭のまま
+        let first = [step("printer", 10, true), step("blank", 10, false)];
+        assert_eq!(build(&first).screen_id(), "blank");
+        assert_eq!(
+            build(&[step("printer", 10, false), step("blank", 10, false)]).screen_id(),
+            "printer"
+        );
+        // 全部が空: 今の画面のまま巡回に入らず待つ
+        let mut app = build(&[step("printer", 10, true)]);
+        assert_eq!(
+            (app.screen_id(), app.rotation_state()),
+            ("status", Some("on"))
+        );
+        let mut t = Instant::now();
+        assert_eq!(run_for(&mut app, &mut t, 20), "status");
+        // 待機中(ジョブなし)は印刷中ではない
+        publish(t, None);
+        assert_eq!(run_for(&mut app, &mut t, 5), "status");
+        // 印刷中になる: 公開 → 次の周期の最初に取り込み、その周期の巡回の判定が空でないと見て入る
+        publish(t, Some(job(None)));
+        assert_eq!(
+            run_for(&mut app, &mut t, 1),
+            "printer",
+            "公開の次の周期で入る"
+        );
+        // 印刷が終われば、次の番(手順の秒数のあと)に飛ばす: 全部が空なので今の画面のまま
+        publish(t, Some(job(Some(crate::printer::report::JobEnd::Finished))));
+        assert_eq!(run_for(&mut app, &mut t, 30), "printer");
+        // 印刷中でも STALE(最後の info から 60 秒)になれば空: 先頭が printer の 2 手順では blank へ出ていく
+        let mut app = build(&first);
+        let mut t = Instant::now();
+        assert_eq!(app.screen_id(), "blank");
+        publish(t, Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, 10), "printer", "blank → printer");
+        assert_eq!(run_for(&mut app, &mut t, 10), "blank", "blank へ");
+        assert_eq!(run_for(&mut app, &mut t, 10), "printer", "印刷中なので出る");
+        // 世代はそのまま、時間だけ進めて STALE にする
+        let mut stale_for = 0;
+        while stale_for < 61 {
+            stale_for += 1;
+            t += Duration::from_secs(1);
+            app.tick(t);
+        }
+        assert!(
+            ["blank", "printer"].contains(&app.screen_id()),
+            "どちらかに居る"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..30 {
+            seen.insert(run_for(&mut app, &mut t, 1));
+        }
+        assert!(!seen.contains("printer"), "STALE の間は出ない: {seen:?}");
+    }
+
+    /// AC7: 巡回の判定は、その周期の `World.printer` と `now` で決める。切り替えの周期に、切断・印刷終了・STALE への
+    /// 到達が重なっても空のプリンタ画面を出さず、印刷開始が重なれば次の一周を待たずに入る。
+    #[test]
+    fn rotation_judges_the_printer_with_the_state_of_the_same_cycle() {
+        use crate::printer::report::{Job, JobEnd, PrinterState};
+        use crate::printer::{Link, LinkError, PrinterProvider, PrinterSnapshot, Shared};
+        use screens::printer::PrinterScreen;
+        let job = |end| Job {
+            filename: Some("a.gcode".into()),
+            model_name: crate::printer::model3mf::ModelName::new("a.gcode"),
+            state: None,
+            state_kind: None,
+            task_id: Some(1),
+            print_status: Some(1),
+            progress: Some(10),
+            curr_layer: Some(1),
+            total_layers: Some(10),
+            print_time_min: Some(1),
+            remain_time_min: Some(10),
+            paused: false,
+            resuming: false,
+            end,
+        };
+        // `secs` は blank・printer(空なら飛ばす)・status の順に回る
+        let build = |shared: &Shared, secs: u64| {
+            ScreenManager::new(
+                vec![
+                    Box::new(StatusScreen::new()),
+                    Box::new(PrinterScreen::new(60)),
+                    Box::new(Blank),
+                ],
+                "status",
+                Box::new(DummyData::new()),
+                dummy_snapshot(0.0),
+                text_engine(""),
+                Duration::from_secs(60),
+            )
+            .with_early_provider(Box::new(PrinterProvider::new(shared.clone())))
+            .with_rotation(
+                &[
+                    step("blank", secs, false),
+                    step("printer", secs, true),
+                    step("status", secs, false),
+                ],
+                Duration::from_secs(300),
+            )
+        };
+        let mut generation = 0;
+        let mut publish = |shared: &Shared, link: Link, at: Option<Instant>, job: Option<Job>| {
+            generation += 1;
+            shared.publish(std::sync::Arc::new(PrinterSnapshot {
+                generation,
+                link,
+                subscribed: true,
+                last_info_at: at,
+                remain_at: at,
+                state: PrinterState {
+                    job,
+                    ..PrinterState::default()
+                },
+                ..PrinterSnapshot::initial()
+            }));
+        };
+        // 切り替えの周期は、構築のあと `secs` 回目の tick(最初の tick の経過時間は 1 秒以上)
+        let secs = 10;
+        // (a) 対照: 切り替えの周期も印刷中なら printer へ入る
+        let shared = Shared::new();
+        let mut app = build(&shared, secs);
+        let mut t = Instant::now();
+        assert_eq!(
+            app.screen_id(),
+            "blank",
+            "空の printer は飛ばして blank から"
+        );
+        publish(&shared, Link::Online, Some(t), Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, secs - 1), "blank");
+        publish(&shared, Link::Online, Some(t), Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, 1), "printer");
+        // (b) 切り替えの周期に印刷が終わる
+        let shared = Shared::new();
+        let mut app = build(&shared, secs);
+        let mut t = Instant::now();
+        publish(&shared, Link::Online, Some(t), Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, secs - 1), "blank");
+        publish(
+            &shared,
+            Link::Online,
+            Some(t),
+            Some(job(Some(JobEnd::Finished))),
+        );
+        assert_eq!(run_for(&mut app, &mut t, 1), "status", "終わったので飛ばす");
+        assert_eq!(
+            run_for(&mut app, &mut t, 5),
+            "status",
+            "空の printer を出さない"
+        );
+        // (c) 切り替えの周期に切断される
+        let shared = Shared::new();
+        let mut app = build(&shared, secs);
+        let mut t = Instant::now();
+        publish(&shared, Link::Online, Some(t), Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, secs - 1), "blank");
+        let link = Link::Offline {
+            since: t,
+            reason: LinkError::Timeout,
+        };
+        publish(&shared, link, Some(t), Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, 1), "status", "切れたので飛ばす");
+        assert_eq!(run_for(&mut app, &mut t, 5), "status");
+        // (d) 切り替えの周期に STALE(最後の info から 60 秒)へ届く。世代は同じで時間だけ進む
+        let stale = 60;
+        let shared = Shared::new();
+        let mut app = build(&shared, stale);
+        let mut t = Instant::now();
+        publish(&shared, Link::Online, Some(t), Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, stale - 1), "blank");
+        assert_eq!(
+            run_for(&mut app, &mut t, 1),
+            "status",
+            "STALE に届いたので飛ばす"
+        );
+        assert_eq!(run_for(&mut app, &mut t, 5), "status");
+        // (e) 切り替えの周期に印刷が始まる: 次の一周を待たずに入る
+        let shared = Shared::new();
+        let mut app = build(&shared, secs);
+        let mut t = Instant::now();
+        publish(&shared, Link::Online, Some(t), None);
+        assert_eq!(run_for(&mut app, &mut t, secs - 1), "blank");
+        publish(&shared, Link::Online, Some(t), Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, 1), "printer", "始まったので入る");
     }
 
     /// キー・操作パネルで止まり、最後の操作から pause 秒たったら次の手順から戻る。

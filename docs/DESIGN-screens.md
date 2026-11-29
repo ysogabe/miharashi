@@ -34,6 +34,7 @@ Echo Show の「操作パネル」([panel/DESIGN.md](panel/DESIGN.md))とは区�
 | 4 | `aircraft` | AIRCRAFT | 受信機中心のレーダーと、いちばん近い機体の諸元 | 8/2 = 注目する機体を切り替え、5 = 注目を「いちばん近い機体」に戻す |
 | 5 | `agents` | T3 AGENTS | T3 のプロジェクト・スレッドのカードボード(#46、[設計](DESIGN-t3-agent-monitor.md)。OVERVIEW / DETAILS の 2 ページ)。`[agents] enabled = false` なら登録しない | 5 = ページ切替(OVERVIEW / DETAILS) |
 | 6 | `daidai` | DAIDAI | Muse(だいだい)からの通知カードとドット絵のアバター(ポーズ動画のループ再生つき。#97・#99 の PoC、[設計](daidai/DESIGN.md))。`[daidai] enabled = false` なら登録しない | なし(操作不要) |
+| 7 | `printer` | PRINTER | 3D プリンタ(Anycubic Kobra 3 + ACE Pro)の印刷状況(#105、[設計](printer/design.md))。`[printer] enabled = false` なら登録しない | 5 = エラーのカードを畳む / 中央の表示(カメラ・3D・ふつう)の切替。候補もカードも無ければラベルなし |
 
 ### 2.1 室内環境と天気(`room`)
 
@@ -69,6 +70,42 @@ Echo Show の「操作パネル」([panel/DESIGN.md](panel/DESIGN.md))とは区�
 - 8/2 で注目する機体を近い順に切り替える(レーダー上も強調を移す)。5 で「いちばん近い機体」に戻す。
 - 毎秒描き直す(位置は 5 秒ごとに更新。描画の間は速度と進行方向で位置を進めて、動きを滑らかにする)。
 
+### 2.3 3D プリンタ(`printer`)
+
+Issue #105。LAN の中の 3D プリンタに自前のスレッドでつなぎ(MQTT over TLS)、印刷の状況を 3 カラムで出す。要件は [PRD](printer/prd.md)、つなぎ方・状態の型・アラートの規則・3D・カメラの詳細は[設計書](printer/design.md)。ここでは画面の構成と、ほかの仕組みとの関係だけを書く。既定は無効で、無効なら画面もスレッドも作らない。
+
+```
+┌──────────────────────────────────────────────────────────────────────────────────────────────┐
+│ PRINTER  PRINTING  Kobra 3                                         2026/01/01 (木)  12:00    │
+├────────────────────┬────────────────────────────────────────────────┬────────────────────────┤
+│ 進捗のリング         │ ジョブ名のカード                                  │ ACE            箱 27°C │
+│   ╭──╮             │ ┌─ノズル 215/220 ─┐ ┌─ベッド 60/60 ──┐           │ ■ PLA   給紙中          │
+│  │ 42% │            │ └─────────────────┘ └────────────────┘           │ ■ PETG                 │
+│   ╰──╯             │ 温度 30 分のグラフ                                │ ■ 切れ                  │
+│ 123 / 456 層        │  ╱‾‾‾╲___╱‾‾‾‾‾‾                                │ □ 空                    │
+│ 残り 1時間23分 14:32 │                                                │                        │
+└────────────────────┴────────────────────────────────────────────────┴────────────────────────┘
+```
+
+- **構成**: 左 24% は進捗のリング・レイヤー・残り時間と終了予定、中央 46% はジョブ名・温度 2 タイル・30 分の温度グラフ、右 30% は ACE の 1 箱の 4 スロット(色見本・材質・給紙中の印、切れ・空)。上 72px はヘッダ(状態の札・機種名・日時)。2560×1080 を基準にし、高さは `scale(h)`、幅は画面の幅から割る。1920×1080 でも崩さない。
+- **中央の候補**: `Camera`(カメラの映像。`camera = "auto"`)→ `Model`(3D かサムネイル。`model_dir`)→ `Plain`(上の構成。いつも出せる)。`Camera` と `Model` のときは、上 62% に映像か 3D、下にジョブ名と温度の帯、その下に小さな温度グラフ。5 キーで候補を順に切り替える。
+- **状態ごとの表示**:
+
+| 状態 | 表示 | `is_empty()`(`skip_if_empty` で飛ばす) |
+|---|---|---|
+| 未取得(起動直後・初回の失敗を含む) | 「プリンタに接続しています」(失敗していれば「接続できません(種類)」) | 空 |
+| つながったが最初の状態を待っている | 「状態を待っています」 | 空 |
+| 印刷中 | 3 カラム。一時停止・再開の途中はヘッダの札だけ替わる | 空でない |
+| 待機中 | `IDLE` と前回のジョブ(結果・かかった時間) | 空 |
+| 確かめられたエラーがある | 中央にエラーのカード、ヘッダ `ERROR` | 空でない |
+| STALE(最後の状態から `stale_secs`) | 最後の値を薄く、`STALE n 秒前`。3D はサムネイルで止め、カメラは止める | 空 |
+| 切断(一度取れたあと) | 最後の値を薄く、「接続できません(種類)」と最後に取れた時刻、`OFFLINE`。開いたままのエラーは灰色の「未確認」のカード | 空 |
+
+- **アラートとの関係**: プリンタのエラーは、地震・災害と同じ全画面のアラート層に出るが、`ScreenManager` の別の枠で持つ(地震・災害を消さず、消されない)。優先は地震・災害 > プリンタ。点灯の判断(`wants_screen`)は地震・災害の枠だけを見るので、消えているモニターをプリンタのエラーでは点けない。同じエラーの出し直し・短い間の起き直し・回数の上限を manager が抑え、接続が切れている間は出さない。`printer` 画面の中では、確かめられたエラーが続く間はカードを中央に重ね続け、5 キーで上端の赤い帯(ヘッダ)に畳める。
+- **巡回**: `skip_if_empty = true` の手順は、待機中・未接続・STALE・切断なら飛ばす。起動直後の最初の画面の選択でも同じに飛ばす(巡回の先頭が `printer` でも、未接続なら飛ばし、印刷が始まれば出る)。
+- **描き直し**: 1 秒ごと(数字と時計)。3D は 10 fps、映像は 5 fps。見えていない・覆われている・消灯中は 3D と映像を止める。3D は GL が使えるときだけ `Composite::Gl` で重ね、CPU の経路ではサムネイルか `Plain`。
+- **データ**: `World.printer`(worker の最新の状態)。`PrinterProvider` が、画面の `set_presentation` より前(周期の最初)に写す。画面は `observe` で、この周期の値から `is_empty` と中央の候補を決める。journal の stats 行の末尾に `printer_link` と `printer_center`。
+
 ## 3. 全体の構成
 
 ```mermaid
@@ -81,10 +118,13 @@ flowchart LR
         WARN[warnings: 気象庁 r8 の警報・注意報]
         AIR[aircraft: tar1090 + adsbdb]
         QK[quake: 気象庁の地震情報]
+        PRN[printer: 3D プリンタ(MQTT)]
         HA[screen_power: HA の在宅・画面モード]
     end
     SYS --> W[World: system・photo_feed・agents]
     AG[T3 worker / AgentProvider] --> W
+    PRN --> W
+    PRN -- エラー --> AL
     ENV & WX & WARN --> ROOM[RoomScreen: RoomFeeds]
     AIR --> AC[AircraftScreen: Shared]
     WARN -- 特別警報・土砂災害危険警報 --> AL[アラート層]
@@ -118,6 +158,7 @@ flowchart LR
 | システムと時計 | `World.system` | `DataSource` と ScreenManager、1 秒 |
 | 写真フィードの状態・位置 | `World.photo_feed` | PhotoScreen の共有状態を `FeedStateProvider` が毎周期コピー |
 | T3 Agent | `World.agents` | `AgentProvider` が worker の最新値を毎周期コピー。HTTP 取得は 5 秒 |
+| 3D プリンタ | `World.printer` | `PrinterProvider` が worker の最新値を、周期の最初(画面の `set_presentation` より前)にコピー。問い合わせは 5 秒([printer/design.md](printer/design.md)) |
 | 室内環境 | `RoomFeeds.env` | env worker、値 60 秒・履歴 10 分 |
 | 天気 | `RoomFeeds.weather` | weather worker、30 分 |
 | 自宅の市町村の警報 | `RoomFeeds.warnings` | disaster worker、60 秒 |
@@ -173,6 +214,7 @@ pause_after_input_secs = 300
 | photo | 写真は GPU で合成、時刻などの重ね絵だけ CPU(PoC-005) | 写真の切替・フェード中・重ね絵の変化 |
 | room | CPU の Canvas(全面) | 時計の分が変わった時と、データが更新された時 |
 | aircraft | CPU の Canvas(全面) | 1 秒(位置を補間) |
+| printer | CPU の Canvas(全面)。GL が使えるときだけ、中央の枠に 3D を重ねる | 1 秒。3D は 10 fps、映像は 5 fps(見えているときだけ) |
 | アラート層 | CPU(写真画面では重ね絵に描く) | 変化時 |
 
 - 全面を CPU で描く画面は 2560×1080 で 1 枚あたり数 ms〜十数 ms(今の状況画面の `render_ms` と同程度)。

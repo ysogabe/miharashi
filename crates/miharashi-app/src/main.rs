@@ -19,9 +19,11 @@ mod home;
 mod notices;
 mod panel;
 mod photos;
+mod printer;
 mod quake;
 #[cfg(target_os = "linux")]
 mod runtime;
+mod safe_file;
 mod scene_check;
 mod screen;
 mod screen_power;
@@ -486,6 +488,8 @@ fn png_with(cli: Cli, open: &OpenGles) -> Result<(), String> {
         }
     }
     agent_png_fixtures(&out, size, &mut text)?;
+    // PRINTER 画面の見本(偽のデータ。状態の表の各行・中央の枠・全画面のアラート)
+    printer::sample::write_fixtures(&out, size, &mut text)?;
     // 3D だけの画面(試験用の場面)。GL が使えない(renderer = cpu や GPU なし)ときは案内の 1 枚になる
     let mut notice = scene_manager(&cfg, true, scene_check::Base::None, false);
     notice.render(&mut c);
@@ -498,7 +502,7 @@ fn png_with(cli: Cli, open: &OpenGles) -> Result<(), String> {
         vrm_gles_fixtures(check, &cfg, &cli, size, &out, fixture_wall())?;
     }
     println!(
-        "wrote {}/{{status,status-details,menu,photo,alert-quake,alert-disaster,trip-card,everyday-card,aircraft,aircraft-trail-short,aircraft-trail-long,aircraft-focus,aircraft-empty,room,room-offline,room-empty,refresh-glitch,refresh-return,scene-notice,agents-overview,agents-busy,agents-new-*,agents-changed-*,agents-stale,agents-empty,agents-multi-two,agents-multi-stale,agents-multi-four,daidai,daidai-working,daidai-milestone,daidai-making,daidai-empty}}.png ({}x{})",
+        "wrote {}/{{status,status-details,menu,photo,alert-quake,alert-disaster,trip-card,everyday-card,aircraft,aircraft-trail-short,aircraft-trail-long,aircraft-focus,aircraft-empty,room,room-offline,room-empty,refresh-glitch,refresh-return,scene-notice,agents-overview,agents-busy,agents-new-*,agents-changed-*,agents-stale,agents-empty,agents-multi-two,agents-multi-stale,agents-multi-four,daidai,daidai-working,daidai-milestone,daidai-making,daidai-empty,printer*,alert-printer*}}.png ({}x{})",
         out.display(),
         size.0,
         size.1
@@ -1137,6 +1141,21 @@ fn main() -> Result<(), String> {
         "bench-scene" => bench_scene(cli),
         "bench-metrics" => bench_metrics(cli),
         "kms-info" => kms_info(cli),
+        "printer-check" => {
+            let seconds = cli.seconds.unwrap_or(printer::check::DEFAULT_SECONDS);
+            if !(1..=3600).contains(&seconds) {
+                eprintln!("printer-check: --seconds は 1〜3600");
+                std::process::exit(2);
+            }
+            let loaded = match load_config(&cli, false) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("printer-check: {e}");
+                    std::process::exit(2);
+                }
+            };
+            std::process::exit(printer::check::run(&loaded.effective.printer, seconds));
+        }
         "check-config" => load_config(&cli, false).map(|loaded| {
             let (out, err) = check_config_output(&loaded.report);
             println!("{out}");
@@ -1165,7 +1184,7 @@ fn main() -> Result<(), String> {
             }
         }
         other => Err(format!(
-            "unknown command {other}(run / png / agents-demo / demo-video / intro-video / agents-intro-video / bench / bench-gpu / bench-scene / bench-metrics / kms-info / check-config / config-get / t3-token-receive / agents-check)"
+            "unknown command {other}(run / png / agents-demo / demo-video / intro-video / agents-intro-video / bench / bench-gpu / bench-scene / bench-metrics / kms-info / check-config / config-get / printer-check / t3-token-receive / agents-check)"
         )),
     }
 }

@@ -55,6 +55,9 @@ pub struct World {
     pub agents: Vec<crate::agents::ServerSnapshot>,
     /// だいだい画面の最新のフィード(カードは期限の確認前)。DaidaiProvider が更新し、画面は読むだけ。
     pub daidai: crate::daidai::DaidaiSnapshot,
+    /// 3D プリンタの最新の状態(`[printer] enabled` のときだけ Some)。PrinterProvider が世代が変わったときだけ
+    /// `Arc` を差し替え、画面は読むだけ。
+    pub printer: Option<std::sync::Arc<crate::printer::PrinterSnapshot>>,
     /// 今の壁時計。ScreenManager が毎周期書く(`png` の fixture と動画の書き出しでは固定・仮想の時刻)。
     /// 画面は `Local::now()` を直接読まず、これを読む(None は ScreenManager を通さない試験だけ)。
     pub wall: Option<chrono::DateTime<chrono::Local>>,
@@ -129,10 +132,15 @@ pub trait Screen {
     }
     /// GL が使えないと意味がない画面(3D だけの画面)。true なら、GL が使えない・3D が失敗した画面は
     /// `render_composite` でなく `render`(CPU の案内)で描き、自動巡回では飛ばす(docs/DESIGN-screen-plugin-v2.md §6)。
-    /// GL の可否は ScreenManager だけが判断し、画面には渡さない。
+    /// GL の可否は ScreenManager が判断する(`needs_gl` の画面の描き分けは、画面に任せない)。
     fn needs_gl(&self) -> bool {
         false
     }
+    /// この画面の 3D を GL で出せるか(ScreenManager が、GL が使えて、その画面の 3D が失敗していないときに真)。
+    /// 周期の最初(`observe` より前)と、GL の可否が変わったときに渡す。`needs_gl` が偽でも、GL が無いときは 3D を
+    /// 出せないのに、3D だけで中央の候補を作る画面(プリンタの `Model`)が、最初の候補決めからこれを使う。
+    /// 描き分けは今までどおり ScreenManager が決める(これは候補・ラベルを決めるための通知だけ)。
+    fn set_gl_ok(&mut self, _ok: bool) {}
     /// この画面が持つ `GlScene`(終了時の解放用)。`render_composite` が `Composite::Gl` で返す `scene` と同じもの。
     fn gl_scene(&mut self) -> Option<&mut dyn GlScene> {
         None
@@ -151,6 +159,10 @@ pub trait Screen {
     fn gl_live_objects(&self) -> Option<i64> {
         None
     }
+    /// その周期の `World` と `now` から、`is_empty` などの派生の状態を先に決める(周期の最初の Provider の取り込みの
+    /// 直後、自動巡回の判定より前に `ScreenManager` が呼ぶ)。`tick` は画面の描き直しの判断もするので巡回のあとに走る。
+    /// 巡回の判定が 1 周期前の値を見ないように、`is_empty` が `World` に左右される画面だけが持つ。
+    fn observe(&mut self, _world: &World, _now: Instant) {}
     /// 出すものが無いか(自動巡回の `skip_if_empty`。航空機の画面で半径内に機体がいないとき)。
     fn is_empty(&self) -> bool {
         false
@@ -161,6 +173,9 @@ pub trait Screen {
     }
     /// 状態ログに足す `k=v`(写真画面の photo=12)。表示中かどうかに関係なく出す。
     fn stats(&self, _out: &mut Vec<(&'static str, String)>) {}
+    /// 状態ログの行の末尾側に足す `k=v`。`tools/soak_summary.py` は `photo`・`aircraft`・`feed`・`cpu` の並びを
+    /// 前提にするので、あとから足す項目(`stats` の位置に入れると並びが崩れるもの)はこちらに出す。
+    fn stats_tail(&self, _out: &mut Vec<(&'static str, String)>) {}
 }
 
 /// 画面ロジックに渡すキー操作(テンキーと操作パネルで共通。docs/DESIGN-screens.md §4.1)。

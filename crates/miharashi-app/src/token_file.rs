@@ -1,5 +1,7 @@
 //! T3 の bearer token ファイルを安全に開いて読む。
 //!
+//! 開き方と上限つきの読み込みは `safe_file` に移した(ここは token の規則と、そのエラーの文言だけを持つ)。
+//!
 //! - 最後の要素がシンボリックリンクなら開かない(`O_NOFOLLOW`)。リンクの差し替えで別のファイルの中身を
 //!   token として送ってしまうのを防ぐ。
 //! - FIFO・デバイスを開いて固まらない(`O_NONBLOCK` で開き、開いた FD の `fstat` で通常ファイルだけを通す)。
@@ -12,9 +14,10 @@
 //! 親ディレクトリのリンクは追跡する(OS の `open` と同じ)。親の差し替えを防ぐのは、置き場所の権限
 //! (受取ツールが検査する)の役目。
 
-use std::fs::{File, Metadata, OpenOptions};
+use crate::safe_file::{self, SafeFileError};
+use std::fs::{File, Metadata};
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 
 /// token ファイルの最大バイト数(改行を含む)。
 pub const MAX_TOKEN_FILE_BYTES: usize = 8192;
@@ -65,41 +68,27 @@ impl std::fmt::Display for TokenFileError {
     }
 }
 
-/// リンクを追跡せずに開く。FIFO などで固まらないよう `O_NONBLOCK` を付ける(通常のファイルには影響しない)。
+impl From<SafeFileError> for TokenFileError {
+    fn from(e: SafeFileError) -> Self {
+        match e {
+            SafeFileError::Missing => Self::Missing,
+            SafeFileError::Symlink => Self::Symlink,
+            SafeFileError::NotRegular => Self::NotRegular,
+            SafeFileError::Unreadable => Self::Unreadable,
+            SafeFileError::TooLarge => Self::TooLarge,
+        }
+    }
+}
+
+/// リンクを追跡せずに開く(`safe_file::open_regular_nofollow` のエラーを `TokenFileError` に写す)。
 /// 戻りは開いた FD と、その `fstat`。通常のファイルでなければエラー。
 pub fn open_regular_nofollow(path: &str) -> Result<(File, Metadata), TokenFileError> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(TokenFileError::Missing);
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
-        .open(path)
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::ENOENT) | Some(libc::ENOTDIR) => TokenFileError::Missing,
-            Some(libc::ELOOP) => TokenFileError::Symlink,
-            // O_NOFOLLOW で開けないリンクを ENXIO / EMLINK で返す OS もある
-            Some(libc::EMLINK) => TokenFileError::Symlink,
-            _ => TokenFileError::Unreadable,
-        })?;
-    let meta = file.metadata().map_err(|_| TokenFileError::Unreadable)?;
-    if !meta.file_type().is_file() {
-        return Err(TokenFileError::NotRegular);
-    }
-    Ok((file, meta))
+    safe_file::open_regular_nofollow(path).map_err(Into::into)
 }
 
 /// 開いた FD から 8192 バイトまで読む。超えたら `TooLarge`。
 pub fn read_bounded(source: impl Read) -> Result<Vec<u8>, TokenFileError> {
-    let mut buf = Vec::new();
-    source
-        .take(MAX_TOKEN_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| TokenFileError::Unreadable)?;
-    if buf.len() > MAX_TOKEN_FILE_BYTES {
-        return Err(TokenFileError::TooLarge);
-    }
-    Ok(buf)
+    safe_file::read_bounded(source, MAX_TOKEN_FILE_BYTES).map_err(Into::into)
 }
 
 /// 読んだバイト列を token にする。前後の空白(末尾の改行を含む)は落とし、残りは ASCII の印字文字

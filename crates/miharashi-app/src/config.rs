@@ -25,6 +25,7 @@ pub struct Config {
     pub panel: Panel,
     pub agents: ConfigAgents,
     pub daidai: ConfigDaidai,
+    pub printer: ConfigPrinter,
     pub cube: Cube,
     pub gl_check: GlCheck,
     pub vrm: Vrm,
@@ -1006,6 +1007,100 @@ pub struct ConfigDaidai {
     pub notice_state_path: String,
 }
 
+/// 3D プリンタの印刷状況(画面 `printer`。Issue #105、設計は docs/printer/design.md)。既定は無効。
+/// 検証は `enabled` のときだけ。エラー文に `host` と `model_dir` の値は入れない(`check-config` の出力は公開の
+/// Issue に貼られうる)。管理ページの上書き(`admin.toml`)では変えられない(つなぐ先と読む場所を変えさせない)。
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigPrinter {
+    pub enabled: bool,
+    /// プリンタのアドレス(ホスト名か IPv4)。`enabled` なら必須
+    pub host: String,
+    /// 問い合わせの間隔(秒、2〜60)
+    pub poll_secs: u64,
+    /// 最後の `info` からこの秒数で STALE(`poll_secs` × 2 以上、3600 以下)
+    pub stale_secs: u64,
+    /// `.gcode.3mf` を探すフォルダ。空なら 3D を出さない
+    pub model_dir: String,
+    /// `off`(映像を出さない・コマンドを送らない)/ `auto`(試験的)
+    pub camera: String,
+}
+
+/// `host`(プリンタの場所)と `model_dir`(ファイルの場所)は、`Debug` に出さない(ログや panic の文に載らない)。
+impl std::fmt::Debug for ConfigPrinter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigPrinter")
+            .field("enabled", &self.enabled)
+            .field("host", &"(伏せる)")
+            .field("poll_secs", &self.poll_secs)
+            .field("stale_secs", &self.stale_secs)
+            .field("model_dir", &"(伏せる)")
+            // `enabled = false` では検証しないので、誤って貼った URL や秘密が入りうる。決まった 2 語以外は伏せる
+            .field(
+                "camera",
+                &match self.camera.as_str() {
+                    "off" => "off",
+                    "auto" => "auto",
+                    _ => "(伏せる)",
+                },
+            )
+            .finish()
+    }
+}
+
+impl Default for ConfigPrinter {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            poll_secs: 5,
+            stale_secs: 60,
+            model_dir: String::new(),
+            camera: "off".into(),
+        }
+    }
+}
+
+/// プリンタの host として使える文字列か。IPv4 として読めればよい。そうでなければホスト名で、全体 1〜253 文字、
+/// ラベル(`.` で区切った部分)は 1〜63 文字・空でない・英数字で始まり英数字で終わる・中は英数字と `-` だけ。
+pub fn is_printer_host(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    (1..=253).contains(&host.len())
+        && host.split('.').all(|label| {
+            let b = label.as_bytes();
+            (1..=63).contains(&b.len())
+                && b.first().is_some_and(u8::is_ascii_alphanumeric)
+                && b.last().is_some_and(u8::is_ascii_alphanumeric)
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        })
+}
+
+impl ConfigPrinter {
+    /// `[printer]` の検証(`enabled` のときだけ呼ぶ)。エラー文は項目名と範囲だけで、値は入れない。
+    pub fn check(&self) -> Result<(), String> {
+        if !is_printer_host(&self.host) {
+            return Err(
+                "printer.host は必須(IPv4 か、ラベルを . で区切ったホスト名。ラベルは英数字と - の 1〜63 文字で、先頭と末尾は英数字。全体 253 文字まで)".into(),
+            );
+        }
+        if !(2..=60).contains(&self.poll_secs) {
+            return Err("printer.poll_secs は 2〜60".into());
+        }
+        if self.stale_secs < self.poll_secs * 2 || self.stale_secs > 3600 {
+            return Err("printer.stale_secs は poll_secs × 2 以上、3600 以下".into());
+        }
+        if !self.model_dir.is_empty() && !is_plain_path_text(&self.model_dir) {
+            return Err("printer.model_dir に制御文字は使えない".into());
+        }
+        if !matches!(self.camera.as_str(), "off" | "auto") {
+            return Err("printer.camera は off / auto".into());
+        }
+        Ok(())
+    }
+}
+
 /// 監視する接続の総数の上限(`[agents]` の `primary` を含む)。
 pub const MAX_AGENT_SERVERS: usize = 4;
 /// `[agents]` の `url` / `token_file` の接続につける server_id。追加の接続には使えない。
@@ -1633,9 +1728,268 @@ fn validate_extra_servers(c: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// 設定の鍵とセクションの名前(設定の構造体の項目名)。エラー文に項目名を添えるとき、ここにあるものだけを使う
+/// (利用者が書いた未知の名前や値は、エラー文に出さない)。`config/example.toml` の鍵が全部あることを試験で確かめる。
+const KNOWN_CONFIG_NAMES: &[&str] = &[
+    "admin",
+    "agents",
+    "aircraft",
+    "alert",
+    "alerts",
+    "allowed_hosts",
+    "avatar_dir",
+    "camera",
+    "card",
+    "card_secs",
+    "connector",
+    "cube",
+    "daidai",
+    "demo_after_secs",
+    "devices",
+    "disaster",
+    "disaster_poll_secs",
+    "disaster_radius_km",
+    "display",
+    "enabled",
+    "entity",
+    "every_photos",
+    "extra_servers",
+    "feed_path",
+    "font",
+    "forecast_area",
+    "forecast_minutes",
+    "fps",
+    "geoframe",
+    "gl_check",
+    "gpu",
+    "history_hours",
+    "history_minutes",
+    "home_assistant",
+    "home_radius_km",
+    "host",
+    "id",
+    "idle_minutes",
+    "input",
+    "interval_secs",
+    "label",
+    "layout",
+    "listen",
+    "max_rate_per_sec",
+    "max_seconds",
+    "metrics",
+    "mode",
+    "mode_entity",
+    "model",
+    "model_dir",
+    "notice_state_path",
+    "overlay_file",
+    "override_decay_minutes",
+    "panel",
+    "pause_after_input_secs",
+    "photo_interval_secs",
+    "poll_secs",
+    "power",
+    "presence_entity",
+    "price_per_kwh",
+    "printer",
+    "quake",
+    "quake_poll_secs",
+    "radius_km",
+    "rapl_helper_file",
+    "recent_hours",
+    "reconnect_max_secs",
+    "reconnect_min_secs",
+    "refresh_minutes",
+    "refresh_screens",
+    "region",
+    "renderer",
+    "room",
+    "rotation",
+    "rotation_state_dir",
+    "runtime",
+    "screen",
+    "screen_power",
+    "screens",
+    "seat",
+    "second",
+    "secs",
+    "show_minutes",
+    "show_secs",
+    "skip_if_empty",
+    "source",
+    "stale_secs",
+    "start_screen",
+    "state_file",
+    "stats_interval_secs",
+    "steps",
+    "tiles",
+    "timeout_secs",
+    "token_file",
+    "trend_hours",
+    "ui",
+    "url",
+    "video_max_fps",
+    "vrm",
+    "warn",
+];
+
+/// `a.b` の形の名前の各部分がすべて既知なら、そのまま返す。
+fn known_config_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty()
+        && name
+            .split('.')
+            .all(|p| KNOWN_CONFIG_NAMES.contains(&p.trim())))
+    .then_some(name)
+}
+
+/// `text[..end]`(`end` は行の頭のバイトの位置)を TOML の字句として読み、その行の頭が文字列(複数行を含む)・
+/// 配列・インラインテーブルの中でなければ、直前の `[見出し]` の行の中身(見出しが無ければ `None`)を
+/// `Some` で返す。その行の頭が文字列などの中なら(項目の行ではないので)外側の `None`。コメント・文字列の中の
+/// `[` や、複数行の配列の中の `[` で始まる行は見出しにしない。値は読まない(位置だけ使う)。
+fn heading_before(text: &str, end: usize) -> Option<Option<&str>> {
+    let b = text.as_bytes();
+    let (mut i, mut depth, mut at_line_start) = (0usize, 0usize, true);
+    let mut heading: Option<usize> = None;
+    while i < end {
+        let c = *b.get(i)?;
+        if c == b'\n' {
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if at_line_start && matches!(c, b' ' | b'\t' | b'\r') {
+            i += 1;
+            continue;
+        }
+        let first = std::mem::take(&mut at_line_start);
+        match c {
+            b'#' => {
+                while i < end && b.get(i) != Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                if first && depth == 0 {
+                    heading = Some(i);
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let triple = b.get(i..i + 3) == Some(&[c, c, c][..]);
+                if triple {
+                    i += 3;
+                    loop {
+                        if i >= end {
+                            // 複数行の文字列の途中で、行の頭に達した
+                            return None;
+                        }
+                        if c == b'"' && b.get(i) == Some(&b'\\') {
+                            i += 2;
+                        } else if b.get(i..i + 3) == Some(&[c, c, c][..]) {
+                            i += 3;
+                            // 閉じの 3 連続の直前に、引用符が 2 個まで付く
+                            for _ in 0..2 {
+                                if b.get(i) == Some(&c) {
+                                    i += 1;
+                                }
+                            }
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    i += 1;
+                    // 1 行の文字列は、閉じる引用符か行の終わりまで
+                    while i < end && b.get(i).is_some_and(|x| *x != b'\n') {
+                        if c == b'"' && b.get(i) == Some(&b'\\') {
+                            i += 2;
+                        } else if b.get(i) == Some(&c) {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if depth != 0 {
+        // 行の頭が、複数行の配列・インラインテーブルの中
+        return None;
+    }
+    Some(heading.map(|h| {
+        let rest = text.get(h..).unwrap_or("");
+        rest.lines().next().unwrap_or("")
+    }))
+}
+
+/// 間違いの位置(バイトの位置)にある項目の名前。位置の行の `=` の左と、その上にある `[セクション]` から、
+/// 既知の名前のものだけを `printer.poll_secs` の形で返す(値は読まない)。見出しは、TOML の字句の上で決める
+/// (複数行の文字列・配列・コメントの中の `[` で始まる行は見出しではない)。決められないときは `None`
+/// (呼び出し側は行・列だけを出す)。
+fn config_item_name(text: &str, at: usize) -> Option<String> {
+    let before = text.get(..at)?;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line = text.get(line_start..)?.lines().next().unwrap_or("");
+    let key = known_config_name(line.split_once('=')?.0)?;
+    let section = match heading_before(text, line_start)? {
+        None => None,
+        // 見出しの名前が既知でなければ、項目の名前を決められない
+        Some(l) => {
+            let inner = l.trim().trim_start_matches('[');
+            Some(known_config_name(inner.split(']').next().unwrap_or(""))?)
+        }
+    };
+    Some(match section {
+        Some(s) => format!("{}.{}", s.trim(), key),
+        None => key.to_string(),
+    })
+}
+
+/// 設定の読み込みの失敗の文。TOML のエラーの文(`message()` も `Display` も)は、間違った値や行を引用する。
+/// `[printer]` の `host` などの値が `check-config` の出力(公開の Issue に貼られうる)に出ないよう、エラーの文は
+/// 使わず、固定の説明(構文の誤りか、値の型・形の不一致か)と位置(行・列)、既知の項目名だけで組み立てる。
+fn toml_error_text(text: &str, e: &toml::de::Error) -> String {
+    let syntax_ok = text.parse::<toml::Table>().is_ok();
+    let what = if syntax_ok {
+        "値の型・形が合わない、または未知の項目がある"
+    } else {
+        "TOML の構文の誤り"
+    };
+    let span = e.span();
+    let place = span.as_ref().map(|r| {
+        let before = text.get(..r.start).unwrap_or("");
+        let line = before.matches('\n').count() + 1;
+        let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        format!("{line} 行 {col} 列: ")
+    });
+    let item = (syntax_ok)
+        .then(|| span.and_then(|r| config_item_name(text, r.start)))
+        .flatten()
+        .map(|n| format!("(項目 {n})"))
+        .unwrap_or_default();
+    format!(
+        "設定の読み込みに失敗: {}{what}{item}",
+        place.unwrap_or_default()
+    )
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let cfg: Config = toml::from_str(text).map_err(|e| format!("設定の読み込みに失敗: {e}"))?;
+        let cfg: Config = toml::from_str(text).map_err(|e| toml_error_text(text, &e))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1766,8 +2120,9 @@ impl Config {
         if !matches!(self.display.renderer.as_str(), "auto" | "cpu" | "gles") {
             return Err("display.renderer は auto / cpu / gles".into());
         }
-        const START_SCREENS: [&str; 6] =
-            ["status", "photo", "room", "aircraft", "agents", "daidai"];
+        const START_SCREENS: [&str; 7] = [
+            "status", "photo", "room", "aircraft", "agents", "daidai", "printer",
+        ];
         // 3D の画面(キューブ、状態を汚す試験画面)。有効にしたものだけ起動時の画面に選べる
         const GL_SCREENS: [&str; 4] = ["cube", "cube-third", "dirty-a", "dirty-b"];
         let (full, third) = self.cube.layouts();
@@ -1810,13 +2165,16 @@ impl Config {
                 ));
             }
         } else if !START_SCREENS.contains(&start) {
-            return Err("ui.start_screen は status / photo / room / aircraft / agents / daidai / cube / cube-third / dirty-a / dirty-b".into());
+            return Err("ui.start_screen は status / photo / room / aircraft / agents / daidai / printer / cube / cube-third / dirty-a / dirty-b".into());
         }
         if self.ui.start_screen == "agents" && !self.agents.enabled {
             return Err("ui.start_screen = agents には agents.enabled = true が必要".into());
         }
         if self.ui.start_screen == "daidai" && !self.daidai.enabled {
             return Err("ui.start_screen = daidai には daidai.enabled = true が必要".into());
+        }
+        if self.ui.start_screen == "printer" && !self.printer.enabled {
+            return Err("ui.start_screen = printer には printer.enabled = true が必要".into());
         }
         const REFRESH_SCREENS: [&str; 4] = ["status", "photo", "room", "aircraft"];
         if let Some(id) = self
@@ -1866,7 +2224,7 @@ impl Config {
                 && !GL_SCREENS.contains(&st.screen.as_str())
         }) {
             return Err(format!(
-                "rotation.steps に未知の画面 {:?}(status / photo / room / aircraft / agents / daidai / cube / cube-third / dirty-a / dirty-b)",
+                "rotation.steps に未知の画面 {:?}(status / photo / room / aircraft / agents / daidai / printer / cube / cube-third / dirty-a / dirty-b)",
                 st.screen
             ));
         }
@@ -1960,6 +2318,9 @@ impl Config {
                 return Err("daidai.notice_state_path に制御文字は使えない".into());
             }
         }
+        if self.printer.enabled {
+            self.printer.check()?;
+        }
         Ok(())
     }
 }
@@ -2016,6 +2377,431 @@ mod tests {
         assert!(Config::parse(&format!("{start}{on}")).is_ok());
         let rot = "[rotation]\nenabled = true\nsteps = [{ screen = \"daidai\", secs = 30, skip_if_empty = true }]\n";
         assert!(Config::parse(rot).is_ok());
+    }
+
+    /// `printer` は起動時の画面と巡回の手順に書ける。画面が無効なら起動時の画面には選べない(daidai と同じ)。
+    #[test]
+    fn printer_screen_id_is_valid_for_start_screen_and_rotation_only_when_enabled() {
+        let start = "[ui]\nstart_screen = \"printer\"\n";
+        let on = "[printer]\nenabled = true\nhost = \"192.0.2.10\"\n";
+        let e = Config::parse(start).unwrap_err();
+        assert!(e.contains("printer.enabled"), "{e}");
+        assert!(Config::parse(&format!("{start}{on}")).is_ok());
+        // 有効でも host が無ければ、[printer] の検査で止まる
+        assert!(Config::parse(&format!("{start}[printer]\nenabled = true\n")).is_err());
+        let rot = "[rotation]\nenabled = true\nsteps = [{ screen = \"printer\", secs = 20, skip_if_empty = true }]\n";
+        assert!(
+            Config::parse(rot).is_ok(),
+            "巡回の手順は、無効でも書ける(登録が無ければ飛ばす)"
+        );
+        assert!(Config::parse(&format!("{rot}{on}")).is_ok());
+        // 管理ページの対象(焼き付き対策の画面)には足さない
+        assert!(Config::parse("[ui]\nrefresh_screens = [\"printer\"]\n").is_err());
+        // 画面 id の案内に printer が入る
+        let e = Config::parse("[ui]\nstart_screen = \"x\"\n").unwrap_err();
+        assert!(e.contains("printer"), "{e}");
+    }
+
+    #[test]
+    fn printer_defaults_and_rules() {
+        let d = Config::parse("").unwrap().printer;
+        assert!(!d.enabled, "既定は無効");
+        assert_eq!(
+            (
+                d.host.as_str(),
+                d.poll_secs,
+                d.stale_secs,
+                d.camera.as_str()
+            ),
+            ("", 5, 60, "off")
+        );
+        assert!(d.model_dir.is_empty());
+        // 無効なら値を検査しない(daidai と同じ)
+        assert!(
+            Config::parse("[printer]\nhost = \"a b\"\npoll_secs = 0\ncamera = \"x\"\n").is_ok()
+        );
+        // 有効なら host は必須
+        let e = Config::parse("[printer]\nenabled = true\n").unwrap_err();
+        assert!(e.contains("printer.host"), "{e}");
+        let on = "[printer]\nenabled = true\nhost = \"192.0.2.10\"\n";
+        let ok = Config::parse(on).unwrap().printer;
+        assert!(ok.enabled);
+        assert_eq!(ok.host, "192.0.2.10");
+        assert!(
+            Config::parse(&format!("{on}model_dir = \"/models\"\ncamera = \"auto\"\n")).is_ok()
+        );
+        assert!(
+            Config::parse("[printer]\nenabled = true\nhost = \"printer.example.test\"\n").is_ok()
+        );
+        // 範囲と文字(範囲の境目を含む)
+        for good in [
+            "poll_secs = 2\nstale_secs = 4",
+            "poll_secs = 60\nstale_secs = 120",
+            "poll_secs = 60\nstale_secs = 3600",
+            "stale_secs = 10",
+            "stale_secs = 3600",
+        ] {
+            assert!(Config::parse(&format!("{on}{good}\n")).is_ok(), "{good}");
+        }
+        for bad in [
+            "poll_secs = 1",
+            "poll_secs = 61",
+            "poll_secs = 5\nstale_secs = 9",
+            "stale_secs = 3601",
+            "poll_secs = 60\nstale_secs = 119",
+            "camera = \"on\"",
+            "camera = \"\"",
+            "model_dir = \"/a\\u0007b\"",
+        ] {
+            let e = Config::parse(&format!("{on}{bad}\n")).unwrap_err();
+            assert!(e.contains("printer"), "{bad}: {e}");
+        }
+        for host in [
+            "",
+            "a b",
+            "a/b",
+            "a:80",
+            "http://192.0.2.10",
+            "a@b",
+            "日本語",
+            "a\\u0007b",
+            &"a".repeat(254),
+            "a..b",
+            ".a",
+            "a.",
+            "-host",
+            "host-",
+            "a.-b.c",
+            "a.b-.c",
+            "a_b",
+            &"a".repeat(64),
+            &format!("x.{}", "a".repeat(64)),
+        ] {
+            let text = format!("[printer]\nenabled = true\nhost = \"{host}\"\n");
+            assert!(Config::parse(&text).is_err(), "{host:?}");
+        }
+        // 全体 253 文字ちょうどの複数ラベル(63 + 1 + 63 + 1 + 63 + 1 + 61)と、63 文字のラベル
+        let long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long.len(), 253);
+        for host in [
+            long.as_str(),
+            &"a".repeat(63),
+            "a-b.c-d.example",
+            "a.b",
+            "x",
+            "192.0.2.10",
+            "255.255.255.255",
+            "1.2.3.4.example",
+            "a--b",
+        ] {
+            let text = format!("[printer]\nenabled = true\nhost = \"{host}\"\n");
+            assert!(Config::parse(&text).is_ok(), "{host:?}");
+        }
+        assert!(
+            Config::parse(&format!(
+                "[printer]\nenabled = true\nhost = \"{}.a\"\n",
+                long
+            ))
+            .is_err(),
+            "254 文字"
+        );
+        assert!(is_printer_host("192.0.2.10") && !is_printer_host("192.0.2."));
+        assert!(
+            Config::parse("[printer]\nnope = 1\n").is_err(),
+            "未知のキーは不可"
+        );
+    }
+
+    /// AC12/AC14: 検証のエラー文に host と model_dir の値を入れない。
+    /// TOML の構文・型の誤りの文も、間違った行の原文(host・model_dir の値)を引用しない。
+    #[test]
+    fn toml_errors_do_not_quote_the_source_line() {
+        for text in [
+            "[printer]\nenabled = true\nhost = 192.0.2.77\n",
+            "[printer]\nenabled = true\nhost = \"192.0.2.77\"\nmodel_dir = 3\n",
+            "[printer]\nenabled = true\nhost = \"192.0.2.77\"\nSECRETKEY = 3\nmodel_dir = \"/SECRETDIR\"\n",
+        ] {
+            let e = Config::parse(text).unwrap_err();
+            assert!(e.starts_with("設定の読み込みに失敗: "), "{e}");
+            assert!(!e.contains("192.0.2.77") && !e.contains("SECRETDIR"), "{e}");
+            assert!(
+                e.contains(" 行 ") && !e.contains('|'),
+                "位置だけで原文の引用が無い: {e}"
+            );
+        }
+    }
+
+    /// 見出しは TOML の字句の上で決める。複数行の文字列・複数行の配列・コメント・文字列の中の `[display]` などで
+    /// 始まる行を、見出しと取り違えない。決められないときは、項目の名前を出さず行・列だけにする。
+    #[test]
+    fn the_item_heading_comes_from_toml_tokens_not_from_lines_that_start_with_a_bracket() {
+        // 見出しの代わりに見える行を、直前の複数行の文字列・配列・コメントに入れる
+        let decoys = [
+            "note = \"\"\"\n[display]\n\"\"\"\n",
+            "note = \'\'\'\n[display]\n\'\'\'\n",
+            "note = \"\"\"a \\\"\"\" b\n[display]\n\"\"\"\n",
+            "note = \"\"\"\n[display]\n\"\"\"\"\n",
+            "tiles = [\n[1],\n[display],\n]\n",
+            "t = { a = [\n[display]\n] }\n",
+            "# [display]\n",
+            "note = \"[display]\" # [display]\n",
+            "note = \'[display\'\n",
+        ];
+        for decoy in decoys {
+            let text = format!("[printer]\n{decoy}poll_secs = \"x\"\n");
+            let at = text.rfind("poll_secs").unwrap();
+            assert_eq!(
+                config_item_name(&text, at).as_deref(),
+                Some("printer.poll_secs"),
+                "{text}"
+            );
+        }
+        // 実際の見出しは、その後ろの項目に使う
+        let text = "[printer]\nnote = \"\"\"\n[x]\n\"\"\"\n[display]\nstart_screen = 1\n";
+        let at = text.find("start_screen").unwrap();
+        assert_eq!(
+            config_item_name(text, at).as_deref(),
+            Some("display.start_screen")
+        );
+        let text = "[[screens]]\nsecs = 1\n";
+        let at = text.find("secs").unwrap();
+        assert_eq!(config_item_name(text, at).as_deref(), Some("screens.secs"));
+        // 見出しの前の項目は、見出しなしの名前
+        let text = "poll_secs = 1\n";
+        assert_eq!(config_item_name(text, 0).as_deref(), Some("poll_secs"));
+        // 位置の行の頭が、複数行の文字列・配列の中: 決められない(行・列だけ)
+        for text in [
+            "[printer]\nnote = \"\"\"\npoll_secs = 1\n\"\"\"\n",
+            "[printer]\nnote = [\n  poll_secs = 1,\n]\n",
+            "[printer]\nnote = {\n poll_secs = 1 }\n",
+        ] {
+            let at = text.rfind("poll_secs").unwrap();
+            assert_eq!(config_item_name(text, at), None, "{text}");
+        }
+        // 見出しの名前が既知でなければ、決められない
+        let text = "[unknown]\npoll_secs = 1\n";
+        assert_eq!(
+            config_item_name(text, text.find("poll_secs").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_type_error_after_a_multiline_string_that_looks_like_a_heading_names_the_right_item() {
+        let text = "[printer]\nhost = \"\"\"\n[display]\n\"\"\"\npoll_secs = \"x\"\n";
+        let e = Config::parse(text).unwrap_err();
+        assert!(e.contains("printer.poll_secs"), "{e}");
+        assert!(!e.contains("display.poll_secs"), "{e}");
+    }
+
+    /// TOML の構文・型のエラーの文は、`toml` の `message()` を使わず(そこにも入力の値が入る)、位置と固定の説明と
+    /// 既知の項目名だけ。どの項目かが行・列と名前で分かる。
+    #[test]
+    fn toml_errors_name_the_item_and_place_but_never_the_value() {
+        // (設定の文面, 出してはいけない値, 入っていてほしい文)
+        let cases: Vec<(String, &str, Vec<&str>)> = vec![
+            (
+                "[printer]\nenabled = true\nhost = \"192.0.2.10\"\npoll_secs = \"192.0.2.77\"\n"
+                    .into(),
+                "192.0.2.77",
+                vec!["4 行 13 列", "printer.poll_secs", "値の型・形"],
+            ),
+            (
+                "[printer]\nenabled = true\nhost = 5\n".into(),
+                "host = 5",
+                vec!["3 行 8 列", "printer.host"],
+            ),
+            (
+                "[printer]\nenabled = true\nhost = \"192.0.2.10\"\ncamera = [\"SECRETCAMERA\"]\n"
+                    .into(),
+                "SECRETCAMERA",
+                vec!["4 行 10 列", "printer.camera"],
+            ),
+            (
+                "[printer]\nenabled = true\nhost = \"192.0.2.77\n".into(),
+                "192.0.2.77",
+                vec!["構文の誤り", " 行 "],
+            ),
+            (
+                "[printer]\nenabled = true\nmodel_dir = \"/SECRETDIR\nhost = \"x\"\n".into(),
+                "SECRETDIR",
+                vec!["構文の誤り"],
+            ),
+            (
+                "[printer]\nSECRETKEY = 3\n".into(),
+                "SECRETKEY",
+                vec!["2 行 1 列", "未知の項目"],
+            ),
+            // ほかのセクションも同じ組み立て
+            (
+                "[runtime]\nmax_seconds = \"SECRETVALUE\"\n".into(),
+                "SECRETVALUE",
+                vec!["2 行 15 列", "runtime.max_seconds"],
+            ),
+            (
+                "[display]\nmode = [\"SECRETVALUE\"]\n".into(),
+                "SECRETVALUE",
+                vec!["2 行 8 列", "display.mode"],
+            ),
+            (
+                "[daidai]\nenabled = \"SECRETVALUE\"\n".into(),
+                "SECRETVALUE",
+                vec!["2 行 11 列", "daidai.enabled"],
+            ),
+            (
+                "[rotation]\nsteps = [{ screen = \"daidai\", secs = \"SECRETVALUE\" }]\n".into(),
+                "SECRETVALUE",
+                vec!["2 行", "rotation.steps"],
+            ),
+            // 未知のセクションは名前を出さない
+            (
+                "[SECRETSECTION]\nenabled = 1\n".into(),
+                "SECRETSECTION",
+                vec!["1 行 2 列"],
+            ),
+        ];
+        for (text, secret, wants) in cases {
+            let e = Config::parse(&text).unwrap_err();
+            assert!(e.starts_with("設定の読み込みに失敗: "), "{e}");
+            assert!(!e.contains(secret), "値が出ている: {e}");
+            assert!(!e.contains('|') && !e.contains('`'), "原文の引用: {e}");
+            for want in wants {
+                assert!(e.contains(want), "{want} が無い: {e}");
+            }
+        }
+    }
+
+    /// 項目名の許可の一覧(`KNOWN_CONFIG_NAMES`)に、設定の構造体の項目が全部ある。未知の鍵を 1 つ入れたときの
+    /// 拒否の文(`expected one of ...`)から、構造体が実際に持つ項目名を取り出して比べる(試験だけで文を読む)。
+    #[test]
+    fn known_config_names_cover_every_struct_field() {
+        fn fields_of(text: &str) -> Vec<String> {
+            let e = toml::from_str::<Config>(text).unwrap_err();
+            let m = e.message();
+            let m = m.split("expected").nth(1).unwrap_or("");
+            m.split('`').skip(1).step_by(2).map(String::from).collect()
+        }
+        let top = fields_of("zzz_unknown = 1\n");
+        assert!(top.len() >= 20, "{top:?}");
+        let mut seen: Vec<String> = top.clone();
+        for sec in &top {
+            seen.extend(fields_of(&format!("[{sec}]\nzzz_unknown = 1\n")));
+        }
+        // 配列のテーブル(`[[...]]`)の中身
+        for sec in ["agents.extra_servers", "rotation.steps", "room.tiles"] {
+            seen.extend(fields_of(&format!("[[{sec}]]\nzzz_unknown = 1\n")));
+        }
+        let missing: Vec<&String> = seen
+            .iter()
+            .filter(|k| !KNOWN_CONFIG_NAMES.contains(&k.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "一覧に無い項目: {missing:?}");
+        assert!(seen.iter().any(|k| k == "poll_secs") && seen.iter().any(|k| k == "model_dir"));
+    }
+
+    #[test]
+    fn config_printer_debug_hides_host_and_model_dir() {
+        let cfg = ConfigPrinter {
+            enabled: true,
+            host: "192.0.2.77".into(),
+            model_dir: "/SECRETDIR/models".into(),
+            ..ConfigPrinter::default()
+        };
+        let s = format!("{cfg:?} {:?}", Config::parse("").unwrap().printer);
+        assert!(!s.contains("192.0.2.77") && !s.contains("SECRETDIR"), "{s}");
+        assert!(
+            s.contains("poll_secs: 5") && s.contains("camera: \"off\""),
+            "{s}"
+        );
+        let all = Config {
+            printer: cfg,
+            ..Config::default()
+        };
+        let s = format!("{all:?}");
+        assert!(!s.contains("192.0.2.77") && !s.contains("SECRETDIR"));
+    }
+
+    /// `enabled = false` では検証しないので、`camera` に誤って貼った URL や秘密が入りうる。`Debug` には
+    /// `off` と `auto` だけを出し、ほかの値は伏せる。
+    #[test]
+    fn config_printer_debug_shows_only_off_and_auto_for_camera() {
+        for (camera, shown) in [("off", true), ("auto", true)] {
+            let cfg = ConfigPrinter {
+                camera: camera.into(),
+                ..ConfigPrinter::default()
+            };
+            let s = format!("{cfg:?}");
+            assert_eq!(s.contains(&format!("camera: \"{camera}\"")), shown, "{s}");
+        }
+        for camera in [
+            "rtsp://user:SECRETCAMERA@192.0.2.50/stream",
+            "SECRETCAMERA",
+            "OFF",
+            "auto ",
+            "",
+        ] {
+            for enabled in [false, true] {
+                let cfg = ConfigPrinter {
+                    enabled,
+                    camera: camera.into(),
+                    ..ConfigPrinter::default()
+                };
+                let s = format!("{cfg:?} {:#?}", cfg);
+                assert!(
+                    !s.contains("SECRETCAMERA") && !s.contains("192.0.2.50"),
+                    "{s}"
+                );
+                assert!(s.contains("camera: \"(伏せる)\""), "{s}");
+                let all = Config {
+                    printer: cfg,
+                    ..Config::default()
+                };
+                let s = format!("{all:?}");
+                assert!(!s.contains("SECRETCAMERA") && !s.contains("192.0.2.50"));
+            }
+        }
+        // 設定の文字列からそのまま読んだ場合(`enabled = false` で検証されない)も同じ
+        let cfg = Config::parse(
+            "[printer]\nenabled = false\ncamera = \"https://example.invalid/?k=SECRETCAMERA\"\n",
+        )
+        .unwrap();
+        let s = format!("{:?} {:?}", cfg.printer, cfg);
+        assert!(
+            !s.contains("SECRETCAMERA") && !s.contains("example.invalid"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn printer_validation_errors_do_not_echo_host_or_model_dir() {
+        let host = "SECRETHOSTVALUE/x";
+        let dir = "/SECRETDIRVALUE\\u0007";
+        let cases = [
+            format!("[printer]\nenabled = true\nhost = \"{host}\"\n"),
+            format!("[printer]\nenabled = true\nhost = \"192.0.2.10\"\nmodel_dir = \"{dir}\"\n"),
+            format!(
+                "[printer]\nenabled = true\nhost = \"{host}\"\npoll_secs = 0\nmodel_dir = \"{dir}\"\ncamera = \"SECRETCAMERA\"\n"
+            ),
+            "[printer]\nenabled = true\nhost = \"192.0.2.10\"\ncamera = \"SECRETCAMERA\"\n"
+                .to_string(),
+        ];
+        for text in cases {
+            let e = Config::parse(&text).unwrap_err();
+            for secret in [
+                "SECRETHOSTVALUE",
+                "SECRETDIRVALUE",
+                "SECRETCAMERA",
+                "192.0.2.10",
+            ] {
+                assert!(!e.contains(secret), "{secret} が出ている: {e}");
+            }
+        }
     }
 
     #[test]
@@ -3388,11 +4174,10 @@ mod tests {
             "{e}"
         );
         // 知らないキー・必須キーの欠落
-        assert!(ms_err("[[agents.extra_servers]]\nid = \"a\"\nurl = \"http://192.0.2.11:3773\"\ntoken_file = \"/t\"\nenabled = true\n").contains("unknown field"));
-        assert!(
-            ms_err("[[agents.extra_servers]]\nid = \"a\"\nurl = \"http://192.0.2.11:3773\"\n")
-                .contains("token_file")
-        );
+        assert!(ms_err("[[agents.extra_servers]]\nid = \"a\"\nurl = \"http://192.0.2.11:3773\"\ntoken_file = \"/t\"\nenabled = true\n").contains("未知の項目"));
+        // 必須の項目(token_file)が無い: 文は固定で、位置(テーブルの行)だけを示す
+        let e = ms_err("[[agents.extra_servers]]\nid = \"a\"\nurl = \"http://192.0.2.11:3773\"\n");
+        assert!(e.contains(" 行 ") && e.contains("値の型・形"), "{e}");
     }
 
     #[test]
