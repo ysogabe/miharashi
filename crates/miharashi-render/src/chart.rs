@@ -66,8 +66,9 @@ pub fn line_chart_ex(
         .fold(0.0, f32::max);
     let max = scale.resolve(peak);
     let legend: Vec<(&str, [u8; 4])> = series.iter().map(|s| (s.name, s.color)).collect();
-    // 既存の画面の絵は変えない(目盛りのラベルは間引かず、全部描く)
-    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, (0.0, max), unit, false);
+    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend);
+    // 既存の画面(状況画面など)の絵は変えない: 上から下へ、線とラベルを交互に描く(T3 前と画素単位で同じ)
+    draw_ticks_top_down(c, t, (px, py, pw, ph), max, unit);
     if series.iter().all(|s| s.data.len() < 2) {
         no_data(c, t, (px, py, pw, ph));
     }
@@ -101,18 +102,13 @@ impl Scale {
 
 type Rect = (f32, f32, f32, f32);
 
-/// 枠・題名・凡例・縦軸の目盛りを描き、プロット領域(x, y, 幅, 高さ)を返す。`thin_labels` が真なら、
-/// 重なる目盛りのラベルを間引く(`visible_labels`)。偽なら全部描く。
-#[allow(clippy::too_many_arguments)]
+/// 枠・題名・凡例を描き、プロット領域(x, y, 幅, 高さ)を返す。縦軸の目盛りは呼び出し側が描く。
 fn frame(
     c: &mut Canvas,
     t: &mut TextEngine,
     (x, y, w, h): Rect,
     title: &str,
     legend: &[(&str, [u8; 4])],
-    (lo, max): (f32, f32),
-    unit: &str,
-    thin_labels: bool,
 ) -> Rect {
     c.fill_rect(x, y, w, h, rgba(16, 24, 36, 255));
     c.stroke_rect(x, y, w, h, 1.0, rgba(60, 80, 105, 255));
@@ -138,14 +134,46 @@ fn frame(
         lx -= 28.0 * k;
     }
 
-    let (px, py, pw, ph) = (x + 84.0, y + 56.0, w - 108.0, h - 80.0);
+    (x + 84.0, y + 56.0, w - 108.0, h - 80.0)
+}
+
+/// 縦軸の目盛り(0..=`max` を 4 等分)を、上から下へ、線とラベルを交互に描く。`line_chart_ex` 用
+/// (T3 のプリンタ対応より前の描き方のまま。ラベルは間引かない)。
+fn draw_ticks_top_down(
+    c: &mut Canvas,
+    t: &mut TextEngine,
+    (px, py, pw, ph): Rect,
+    max: f32,
+    unit: &str,
+) {
+    for i in 0..=4 {
+        let gy = py + ph * i as f32 / 4.0;
+        c.hline(px, gy, pw, rgba(50, 66, 86, 255));
+        let v = max * (4 - i) as f32 / 4.0;
+        let label = if max < 10.0 {
+            format!("{v:.1}{unit}")
+        } else {
+            format!("{v:.0}{unit}")
+        };
+        t.draw_right(c, &label, px - 8.0, gy - 11.0, 18.0, [130, 150, 170, 255]);
+    }
+}
+
+/// 縦軸の目盛り(`lo`..=`max`)を描く(`timed_chart` 用)。線はすべて引き、ラベルは重なるものを間引く
+/// (`visible_labels`)。
+fn draw_ticks_thinned(
+    c: &mut Canvas,
+    t: &mut TextEngine,
+    (px, py, pw, ph): Rect,
+    (lo, max): (f32, f32),
+    unit: &str,
+) {
     let ticks = tick_lines(lo, max, py, ph);
-    // 目盛りの線はすべて引く。ラベルは、`thin_labels` のときだけ重なるものを間引く
     for &(_, gy) in &ticks {
         c.hline(px, gy, pw, rgba(50, 66, 86, 255));
     }
     let small = max < 10.0;
-    for i in labels_to_draw(&ticks, thin_labels) {
+    for i in visible_labels(&ticks) {
         let (v, gy) = ticks[i];
         let label = if small {
             format!("{v:.1}{unit}")
@@ -161,7 +189,6 @@ fn frame(
             [130, 150, 170, 255],
         );
     }
-    (px, py, pw, ph)
 }
 
 /// 目盛りのラベルの文字の大きさ。
@@ -180,15 +207,6 @@ fn tick_lines(lo: f32, max: f32, py: f32, ph: f32) -> Vec<(f32, f32)> {
         .into_iter()
         .map(|v| (v, py + ph * (1.0 - (v - lo) / (max - lo))))
         .collect()
-}
-
-/// ラベルを描く目盛りの番号。`thin` が偽なら全部、真なら `visible_labels` で間引く。
-fn labels_to_draw(ticks: &[(f32, f32)], thin: bool) -> Vec<usize> {
-    if thin {
-        visible_labels(ticks)
-    } else {
-        (0..ticks.len()).collect()
-    }
 }
 
 /// ラベルを描く目盛りの番号(昇順)。`ticks` は (値, 線の y) で下から上へ並ぶ。線の座標はそのままで、
@@ -306,8 +324,9 @@ pub fn timed_chart(
         .fold(0.0, f32::min);
     let lo = axis_lo(lowest, max);
     let legend: Vec<(&str, [u8; 4])> = series.iter().map(|s| (s.name, s.color)).collect();
+    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend);
     // プリンタの温度グラフは背が低くなるので、重なる目盛りのラベルを間引く
-    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, (lo, max), unit, true);
+    draw_ticks_thinned(c, t, (px, py, pw, ph), (lo, max), unit);
     if runs.iter().flatten().all(|r| r.len() < 2) {
         no_data(c, t, (px, py, pw, ph));
     }
@@ -513,6 +532,223 @@ mod tests {
         assert_ne!(neg.pixmap.data(), zero.pixmap.data());
     }
 
+    /// T3 のプリンタ対応より前(d567cb7 の親)の `line_chart_ex` の実装そのまま(比較用)。
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_line_chart_ex(
+        c: &mut Canvas,
+        t: &mut TextEngine,
+        (x, y, w, h): (f32, f32, f32, f32),
+        title: &str,
+        series: &[Series],
+        scale: Scale,
+        unit: &str,
+    ) {
+        let max = match scale {
+            Scale::Fixed(m) => m,
+            Scale::Auto { min } => {
+                let peak = series
+                    .iter()
+                    .flat_map(|s| s.data.iter().copied())
+                    .filter(|v| v.is_finite())
+                    .fold(0.0, f32::max);
+                nice_max(peak, min)
+            }
+        };
+        c.fill_rect(x, y, w, h, rgba(16, 24, 36, 255));
+        c.stroke_rect(x, y, w, h, 1.0, rgba(60, 80, 105, 255));
+        t.draw(c, title, x + 16.0, y + 10.0, 24.0, [180, 200, 220, 255]);
+        let legend_w: f32 = series.iter().map(|s| t.measure(s.name, 22.0) + 50.0).sum();
+        let room = w - 16.0 - (16.0 + t.measure(title, 24.0) + 16.0);
+        let k = (room / legend_w).clamp(0.6, 1.0);
+        let mut lx = x + w - 16.0;
+        for s in series.iter().rev() {
+            let tw = t.measure(s.name, 22.0 * k);
+            lx -= tw;
+            t.draw(
+                c,
+                s.name,
+                lx,
+                y + 12.0 + 11.0 * (1.0 - k),
+                22.0 * k,
+                s.color,
+            );
+            lx -= 22.0 * k;
+            c.fill_rect(
+                lx,
+                y + 21.0,
+                14.0 * k,
+                6.0,
+                rgba(s.color[0], s.color[1], s.color[2], 255),
+            );
+            lx -= 28.0 * k;
+        }
+        let (px, py, pw, ph) = (x + 84.0, y + 56.0, w - 108.0, h - 80.0);
+        for i in 0..=4 {
+            let gy = py + ph * i as f32 / 4.0;
+            c.hline(px, gy, pw, rgba(50, 66, 86, 255));
+            let v = max * (4 - i) as f32 / 4.0;
+            let label = if max < 10.0 {
+                format!("{v:.1}{unit}")
+            } else {
+                format!("{v:.0}{unit}")
+            };
+            t.draw_right(c, &label, px - 8.0, gy - 11.0, 18.0, [130, 150, 170, 255]);
+        }
+        if series.iter().all(|s| s.data.len() < 2) {
+            let mw = t.measure("--", 32.0);
+            t.draw(
+                c,
+                "--",
+                px + (pw - mw) / 2.0,
+                py + ph / 2.0 - 20.0,
+                32.0,
+                [130, 150, 170, 255],
+            );
+        }
+        for s in series {
+            if s.data.len() < 2 {
+                continue;
+            }
+            let pts: Vec<(f32, f32)> = s
+                .data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    (
+                        px + pw * i as f32 / (s.data.len() - 1) as f32,
+                        py + ph * (1.0 - (v / max).clamp(0.0, 1.0)),
+                    )
+                })
+                .collect();
+            c.fill_under(&pts, py + ph, rgba(s.color[0], s.color[1], s.color[2], 36));
+            c.polyline(&pts, 2.5, rgba(s.color[0], s.color[1], s.color[2], 255));
+        }
+    }
+
+    /// `line_chart_ex`(状況画面)は、T3 の前と画素単位で同じ絵を描く。STATUS の 1600x880 / 1600x832
+    /// (プロットの高さ 12 px 前後でラベルが重なる)/ 2560x1080 / 1920x1080 の下段グラフ相当の
+    /// 寸法で、軸(Auto / Fixed)と系列(0・1・2 本、2 点未満)を変えて全画素を比べる。
+    #[test]
+    fn line_chart_ex_is_pixel_identical_to_the_version_before_the_printer_work() {
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let wave = |n: usize, amp: f32, ph: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| amp * (0.5 + 0.5 * (i as f32 * 0.21 + ph).sin()))
+                .collect()
+        };
+        let a = wave(120, 100.0, 0.0);
+        let b = wave(120, 63.0, 1.7);
+        let small = wave(90, 4.0, 0.4);
+        let single = [42.0f32];
+        // (幅, 高さ): STATUS の下段のグラフ枠(三分割・二分割)。高さ 92 はプロット 12 px、156 は 76 px。
+        let rects: [(f32, f32); 10] = [
+            (518.0, 92.0),
+            (518.0, 156.0),
+            (518.0, 232.0),
+            (780.0, 92.0),
+            (780.0, 156.0),
+            (840.0, 130.0),
+            (840.0, 250.0),
+            (600.0, 91.0),
+            (600.0, 160.0),
+            (1100.0, 340.0),
+        ];
+        let mut cases = 0;
+        for (w, h) in rects {
+            let sets: Vec<(&str, Vec<Series>, Scale, &str)> = vec![
+                (
+                    "PRESSURE %",
+                    vec![
+                        Series {
+                            name: "CPU",
+                            data: &a,
+                            color: [90, 170, 255, 255],
+                        },
+                        Series {
+                            name: "MEM",
+                            data: &b,
+                            color: [255, 160, 60, 255],
+                        },
+                    ],
+                    Scale::Fixed(100.0),
+                    "%",
+                ),
+                (
+                    "NETWORK Mbps",
+                    vec![
+                        Series {
+                            name: "RX",
+                            data: &b,
+                            color: [90, 170, 255, 255],
+                        },
+                        Series {
+                            name: "TX",
+                            data: &a,
+                            color: [255, 160, 60, 255],
+                        },
+                    ],
+                    Scale::Auto { min: 8.0 },
+                    "",
+                ),
+                (
+                    "POWER W",
+                    vec![Series {
+                        name: "GPU",
+                        data: &a,
+                        color: [255, 160, 60, 255],
+                    }],
+                    Scale::Auto { min: 50.0 },
+                    " W",
+                ),
+                (
+                    "SMALL",
+                    vec![Series {
+                        name: "x",
+                        data: &small,
+                        color: [120, 220, 140, 255],
+                    }],
+                    Scale::Auto { min: 2.0 },
+                    "",
+                ),
+                (
+                    "EMPTY",
+                    vec![Series {
+                        name: "x",
+                        data: &single,
+                        color: [120, 220, 140, 255],
+                    }],
+                    Scale::Fixed(100.0),
+                    "%",
+                ),
+                ("NONE", vec![], Scale::Fixed(100.0), "%"),
+            ];
+            for (title, series, scale, unit) in &sets {
+                let mut new = Canvas::new(1700, 400);
+                let mut old = Canvas::new(1700, 400);
+                new.clear(rgba(0, 0, 0, 255));
+                old.clear(rgba(0, 0, 0, 255));
+                line_chart_ex(
+                    &mut new, &mut t, 20.0, 10.0, w, h, title, series, *scale, unit,
+                );
+                legacy_line_chart_ex(
+                    &mut old,
+                    &mut t,
+                    (20.0, 10.0, w, h),
+                    title,
+                    series,
+                    *scale,
+                    unit,
+                );
+                assert!(
+                    new.pixmap.data() == old.pixmap.data(),
+                    "{title} {w}x{h} scale={scale:?}: 旧版と画素が違う"
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 60);
+    }
+
     /// 中央のグラフの枠(映像あり・なし)から、`frame` と同じ式でプロットの縦の位置を出す。
     fn plot_of(chart: (f32, f32, f32, f32)) -> (f32, f32) {
         (chart.1 + 56.0, chart.3 - 80.0)
@@ -574,7 +810,6 @@ mod tests {
     /// `line_chart_ex`(状況画面など)は、背が低くても目盛りのラベルを全部描く(間引くのは温度グラフだけ)。
     #[test]
     fn line_chart_ex_draws_every_tick_label_even_when_short() {
-        assert_eq!(labels_to_draw(&[(0.0, 0.0); 5], false), [0, 1, 2, 3, 4]);
         let mut t = TextEngine::new("Noto Sans CJK JP");
         let bg = [16u8, 24, 36, 255];
         // 間引かれる高さ(間隔 = ph / 4 が 20 未満)で、隣のラベルの矩形と重ならない(間隔 18 以上)範囲
