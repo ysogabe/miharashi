@@ -211,8 +211,9 @@ impl Redactor {
         self.identifier_inner(s, max_chars, false)
     }
 
-    /// ファームウェアの版。受信した欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜3 個。`2.4`・`2.4.6`)の
-    /// ときだけ、IPv4 の形での一致を使わない(2〜3 個の中に 4 組の IPv4 は入らない)。4 個以上(`2.4.6.7`・
+    /// ファームウェアの版。受信した欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜3 個。`2.4`・`2.4.6`)か、
+    /// 対象機種で確認済みの版([`KNOWN_FIRMWARE`]。4 個だが IPv4 ではないと確かめてある)と完全に一致するときだけ、
+    /// IPv4 の形での一致を使わない(2〜3 個の中に 4 組の IPv4 は入らない)。それ以外の 4 個以上(`2.4.6.8`・
     /// `192.168.0.5.1`)は IPv4 の形の検査を通すので、IPv4 と区別できない部分があれば「不明」になる。どの場合も、
     /// 知っている秘密(IP を含む)との一致・ほかの形・文字の制限は同じに効く。
     pub fn firmware(&self, s: &str) -> Option<String> {
@@ -228,7 +229,8 @@ impl Redactor {
         }
         // 版の形かどうかは、受信した値そのもの(制御文字を除く前)で見る。除くと版の形になる値
         // (`2.4\n192.168.0.5`)に例外を使わない
-        let ipv4_shape = !(firmware && is_version_shape_without_ipv4(s.trim()));
+        let ipv4_shape =
+            !(firmware && (is_version_shape_without_ipv4(s.trim()) || KNOWN_FIRMWARE.contains(&s.trim())));
         let cleaned = self.clean_inner(s, max_chars, ipv4_shape);
         let t = cleaned.trim();
         let ok = !t.is_empty() && t.bytes().all(is_identifier_byte);
@@ -239,6 +241,10 @@ impl Redactor {
 fn is_identifier_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'+' | b'-')
 }
+
+/// 対象機種(Kobra 3)の実機で確認済みの版(docs/poc/POC-009.md 付録 A)。数字のかたまりが 4 つで IPv4 の形だが、
+/// 版そのものなので、完全に一致したときだけ IPv4 の形の検査を外す(知っている秘密との照合は外さない)。
+const KNOWN_FIRMWARE: &[&str] = &["2.4.6.7"];
 
 /// `^\d{1,4}(\.\d{1,4}){1,2}$`(数字のかたまりが 2〜3 個。4 組の IPv4 を含みえない版の形)。
 fn is_version_shape_without_ipv4(s: &str) -> bool {
@@ -1708,8 +1714,8 @@ mod tests {
         assert_eq!(last.end, Some(JobEnd::Finished));
         assert_eq!(last.filename.as_deref(), Some("example-previous.gcode.3mf"));
         assert_eq!(s.model_name.as_deref(), Some("Anycubic Kobra 3"));
-        // 4 つの数字の版は IPv4 と区別できないので、ファームウェアも「不明」(PoC の実機の版 `2.4.6.7` も)
-        assert_eq!(s.firmware, None);
+        // 4 つの数字の版は IPv4 と区別できないので「不明」にするが、実機で確認済みの版 `2.4.6.7` だけは残す
+        assert_eq!(s.firmware.as_deref(), Some("2.4.6.7"));
         assert_eq!(s.printer_state.as_deref(), Some("busy"));
         assert_eq!(
             s.nozzle,
@@ -3097,7 +3103,10 @@ mod tests {
         );
         // ファームウェア: 数字のかたまりが 4 つの版は IPv4 と区別できないので「不明」。それ以外は残す。
         // 知っている IP と一致すれば None
-        assert_eq!(r.firmware("2.4.6.7"), None);
+        assert_eq!(r.firmware("2.4.6.7").as_deref(), Some("2.4.6.7")); // 確認済みの版は完全一致だけ残す
+        assert_eq!(r.firmware(" 2.4.6.7 ").as_deref(), Some("2.4.6.7"));
+        assert_eq!(r.firmware("2.4.6.8"), None);
+        assert_eq!(r.firmware("12.4.6.7"), None);
         assert_eq!(r.firmware("2.4.6").as_deref(), Some("2.4.6"));
         assert_eq!(r.firmware("2.4.6.7.1"), None); // 5 個は IPv4 の形の検査を通す(先頭の 4 組が IPv4 の形)
         assert_eq!(r.firmware("192.168.0.5.1"), None);
@@ -3129,6 +3138,7 @@ mod tests {
         // 版の形でも、知っている秘密(IP を含む)との一致は伏せる
         assert_eq!(r.firmware("192.0.2.10"), None);
         assert_eq!(Redactor::new(["6.7"]).firmware("2.4.6.7"), None);
+        assert_eq!(Redactor::new(["2.4.6.7"]).firmware("2.4.6.7"), None); // 確認済みの版でも、秘密との一致は伏せる
         assert_eq!(Redactor::new(["4.6"]).firmware("2.4.6"), None);
         assert_eq!(Redactor::new(["4"]).firmware("2.4.6"), None);
         // 文字種の検査は、長さで切る前の値に対して行う(上限より後ろの禁止文字も見逃さない)

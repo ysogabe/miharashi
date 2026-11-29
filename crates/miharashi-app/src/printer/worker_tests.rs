@@ -2445,6 +2445,36 @@ fn printer_check_summarizes_a_good_printer() {
     assert_no_secret("printer-check の出力", t);
 }
 
+/// AC15: 実機で確認済みの FW `2.4.6.7`(IPv4 の形)は、掃除を通っても `printer-check` の出力に出る。別の 4 つの
+/// 数字の版や、知っている IP と一致する版は「不明」(`-`)のまま。
+#[test]
+fn printer_check_shows_the_confirmed_firmware_but_not_other_ipv4_shaped_versions() {
+    let started = Instant::now();
+    let limit = Duration::from_secs(10);
+    let render = |version: &str| {
+        let mut c = collector_with_secrets();
+        let mut info = info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3");
+        info["data"]["version"] = json!(version);
+        assert!(apply(&mut c, info).valid_info);
+        let snap = crate::printer::PrinterSnapshot {
+            generation: 1,
+            link: Link::Online,
+            subscribed: true,
+            last_info_at: c.last_info_at,
+            first_info_at: Some(started + Duration::from_millis(100)),
+            state: c.state.clone(),
+            ..crate::printer::PrinterSnapshot::initial()
+        };
+        let out = check::render_snapshot(&snap, started, limit);
+        assert_eq!(out.code, 0, "{}", out.text);
+        assert_no_secret("printer-check の出力", &out.text);
+        out.text
+    };
+    assert!(render("2.4.6.7").contains("firmware=\"2.4.6.7\""));
+    assert!(render("2.4.6.8").contains("firmware=-"));
+    assert!(render(LOCAL).contains("firmware=-"));
+}
+
 /// 公開は、レポートが届くたびに行う(温度の履歴の点や次の `info` に頼らない)。問い合わせが 1 巡しかない長い間隔と、
 /// 点が足されない長い温度の間隔でも、`peripherie`(状態を変えない)まで要約に入り、すぐ終わる。
 #[test]
