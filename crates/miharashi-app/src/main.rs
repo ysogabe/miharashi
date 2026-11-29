@@ -1139,6 +1139,21 @@ fn main() -> Result<(), String> {
         "bench-scene" => bench_scene(cli),
         "bench-metrics" => bench_metrics(cli),
         "kms-info" => kms_info(cli),
+        "printer-check" => {
+            let seconds = cli.seconds.unwrap_or(printer::check::DEFAULT_SECONDS);
+            if !(1..=3600).contains(&seconds) {
+                eprintln!("printer-check: --seconds は 1〜3600");
+                std::process::exit(2);
+            }
+            let loaded = match load_config(&cli, false) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("printer-check: {e}");
+                    std::process::exit(2);
+                }
+            };
+            std::process::exit(printer::check::run(&loaded.effective.printer, seconds));
+        }
         "check-config" => load_config(&cli, false).map(|loaded| {
             let (out, err) = check_config_output(&loaded.report);
             println!("{out}");
@@ -1167,7 +1182,7 @@ fn main() -> Result<(), String> {
             }
         }
         other => Err(format!(
-            "unknown command {other}(run / png / agents-demo / demo-video / intro-video / agents-intro-video / bench / bench-gpu / bench-scene / bench-metrics / kms-info / check-config / config-get / t3-token-receive / agents-check)"
+            "unknown command {other}(run / png / agents-demo / demo-video / intro-video / agents-intro-video / bench / bench-gpu / bench-scene / bench-metrics / kms-info / check-config / config-get / printer-check / t3-token-receive / agents-check)"
         )),
     }
 }

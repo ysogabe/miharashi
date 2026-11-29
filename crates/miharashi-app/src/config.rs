@@ -25,6 +25,7 @@ pub struct Config {
     pub panel: Panel,
     pub agents: ConfigAgents,
     pub daidai: ConfigDaidai,
+    pub printer: ConfigPrinter,
     pub cube: Cube,
     pub gl_check: GlCheck,
     pub vrm: Vrm,
@@ -1006,6 +1007,70 @@ pub struct ConfigDaidai {
     pub notice_state_path: String,
 }
 
+/// 3D プリンタの印刷状況(画面 `printer`。Issue #105、設計は docs/printer/design.md)。既定は無効。
+/// 検証は `enabled` のときだけ。エラー文に `host` と `model_dir` の値は入れない(`check-config` の出力は公開の
+/// Issue に貼られうる)。管理ページの上書き(`admin.toml`)では変えられない(つなぐ先と読む場所を変えさせない)。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigPrinter {
+    pub enabled: bool,
+    /// プリンタのアドレス(ホスト名か IPv4)。`enabled` なら必須
+    pub host: String,
+    /// 問い合わせの間隔(秒、2〜60)
+    pub poll_secs: u64,
+    /// 最後の `info` からこの秒数で STALE(`poll_secs` × 2 以上、3600 以下)
+    pub stale_secs: u64,
+    /// `.gcode.3mf` を探すフォルダ。空なら 3D を出さない
+    pub model_dir: String,
+    /// `off`(映像を出さない・コマンドを送らない)/ `auto`(試験的)
+    pub camera: String,
+}
+
+impl Default for ConfigPrinter {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            poll_secs: 5,
+            stale_secs: 60,
+            model_dir: String::new(),
+            camera: "off".into(),
+        }
+    }
+}
+
+/// プリンタの host として使える文字列か: `[A-Za-z0-9.-]` の 1〜253 文字。
+pub fn is_printer_host(host: &str) -> bool {
+    (1..=253).contains(&host.len())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+impl ConfigPrinter {
+    /// `[printer]` の検証(`enabled` のときだけ呼ぶ)。エラー文は項目名と範囲だけで、値は入れない。
+    pub fn check(&self) -> Result<(), String> {
+        if !is_printer_host(&self.host) {
+            return Err(
+                "printer.host は必須(ホスト名か IPv4。英数字・ . ・ - の 1〜253 文字)".into(),
+            );
+        }
+        if !(2..=60).contains(&self.poll_secs) {
+            return Err("printer.poll_secs は 2〜60".into());
+        }
+        if self.stale_secs < self.poll_secs * 2 || self.stale_secs > 3600 {
+            return Err("printer.stale_secs は poll_secs × 2 以上、3600 以下".into());
+        }
+        if !self.model_dir.is_empty() && !is_plain_path_text(&self.model_dir) {
+            return Err("printer.model_dir に制御文字は使えない".into());
+        }
+        if !matches!(self.camera.as_str(), "off" | "auto") {
+            return Err("printer.camera は off / auto".into());
+        }
+        Ok(())
+    }
+}
+
 /// 監視する接続の総数の上限(`[agents]` の `primary` を含む)。
 pub const MAX_AGENT_SERVERS: usize = 4;
 /// `[agents]` の `url` / `token_file` の接続につける server_id。追加の接続には使えない。
@@ -1633,9 +1698,26 @@ fn validate_extra_servers(c: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// 設定の読み込みの失敗の文。TOML のエラー文(`Display`)は、間違った行の原文を引用する。`[printer]` の
+/// `host` などの値が `check-config` の出力(公開の Issue に貼られうる)に出ないよう、位置(行・列)と
+/// 種類の説明だけにする。
+fn toml_error_text(text: &str, e: &toml::de::Error) -> String {
+    let place = e.span().map(|r| {
+        let before = text.get(..r.start).unwrap_or("");
+        let line = before.matches('\n').count() + 1;
+        let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        format!("{line} 行 {col} 列: ")
+    });
+    format!(
+        "設定の読み込みに失敗: {}{}",
+        place.unwrap_or_default(),
+        e.message()
+    )
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let cfg: Config = toml::from_str(text).map_err(|e| format!("設定の読み込みに失敗: {e}"))?;
+        let cfg: Config = toml::from_str(text).map_err(|e| toml_error_text(text, &e))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1960,6 +2042,9 @@ impl Config {
                 return Err("daidai.notice_state_path に制御文字は使えない".into());
             }
         }
+        if self.printer.enabled {
+            self.printer.check()?;
+        }
         Ok(())
     }
 }
@@ -2016,6 +2101,132 @@ mod tests {
         assert!(Config::parse(&format!("{start}{on}")).is_ok());
         let rot = "[rotation]\nenabled = true\nsteps = [{ screen = \"daidai\", secs = 30, skip_if_empty = true }]\n";
         assert!(Config::parse(rot).is_ok());
+    }
+
+    #[test]
+    fn printer_defaults_and_rules() {
+        let d = Config::parse("").unwrap().printer;
+        assert!(!d.enabled, "既定は無効");
+        assert_eq!(
+            (
+                d.host.as_str(),
+                d.poll_secs,
+                d.stale_secs,
+                d.camera.as_str()
+            ),
+            ("", 5, 60, "off")
+        );
+        assert!(d.model_dir.is_empty());
+        // 無効なら値を検査しない(daidai と同じ)
+        assert!(
+            Config::parse("[printer]\nhost = \"a b\"\npoll_secs = 0\ncamera = \"x\"\n").is_ok()
+        );
+        // 有効なら host は必須
+        let e = Config::parse("[printer]\nenabled = true\n").unwrap_err();
+        assert!(e.contains("printer.host"), "{e}");
+        let on = "[printer]\nenabled = true\nhost = \"192.0.2.10\"\n";
+        let ok = Config::parse(on).unwrap().printer;
+        assert!(ok.enabled);
+        assert_eq!(ok.host, "192.0.2.10");
+        assert!(
+            Config::parse(&format!("{on}model_dir = \"/models\"\ncamera = \"auto\"\n")).is_ok()
+        );
+        assert!(
+            Config::parse("[printer]\nenabled = true\nhost = \"printer.example.test\"\n").is_ok()
+        );
+        // 範囲と文字(範囲の境目を含む)
+        for good in [
+            "poll_secs = 2\nstale_secs = 4",
+            "poll_secs = 60\nstale_secs = 120",
+            "poll_secs = 60\nstale_secs = 3600",
+            "stale_secs = 10",
+            "stale_secs = 3600",
+        ] {
+            assert!(Config::parse(&format!("{on}{good}\n")).is_ok(), "{good}");
+        }
+        for bad in [
+            "poll_secs = 1",
+            "poll_secs = 61",
+            "poll_secs = 5\nstale_secs = 9",
+            "stale_secs = 3601",
+            "poll_secs = 60\nstale_secs = 119",
+            "camera = \"on\"",
+            "camera = \"\"",
+            "model_dir = \"/a\\u0007b\"",
+        ] {
+            let e = Config::parse(&format!("{on}{bad}\n")).unwrap_err();
+            assert!(e.contains("printer"), "{bad}: {e}");
+        }
+        for host in [
+            "",
+            "a b",
+            "a/b",
+            "a:80",
+            "http://192.0.2.10",
+            "a@b",
+            "日本語",
+            "a\\u0007b",
+            &"a".repeat(254),
+        ] {
+            let text = format!("[printer]\nenabled = true\nhost = \"{host}\"\n");
+            assert!(Config::parse(&text).is_err(), "{host:?}");
+        }
+        assert!(
+            Config::parse(&format!(
+                "[printer]\nenabled = true\nhost = \"{}\"\n",
+                "a".repeat(253)
+            ))
+            .is_ok()
+        );
+        assert!(
+            Config::parse("[printer]\nnope = 1\n").is_err(),
+            "未知のキーは不可"
+        );
+    }
+
+    /// AC12/AC14: 検証のエラー文に host と model_dir の値を入れない。
+    /// TOML の構文・型の誤りの文も、間違った行の原文(host・model_dir の値)を引用しない。
+    #[test]
+    fn toml_errors_do_not_quote_the_source_line() {
+        for text in [
+            "[printer]\nenabled = true\nhost = 192.0.2.77\n",
+            "[printer]\nenabled = true\nhost = \"192.0.2.77\"\nmodel_dir = 3\n",
+            "[printer]\nenabled = true\nhost = \"192.0.2.77\"\nSECRETKEY = 3\nmodel_dir = \"/SECRETDIR\"\n",
+        ] {
+            let e = Config::parse(text).unwrap_err();
+            assert!(e.starts_with("設定の読み込みに失敗: "), "{e}");
+            assert!(!e.contains("192.0.2.77") && !e.contains("SECRETDIR"), "{e}");
+            assert!(
+                e.contains(" 行 ") && !e.contains('|'),
+                "位置だけで原文の引用が無い: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn printer_validation_errors_do_not_echo_host_or_model_dir() {
+        let host = "SECRETHOSTVALUE/x";
+        let dir = "/SECRETDIRVALUE\\u0007";
+        let cases = [
+            format!("[printer]\nenabled = true\nhost = \"{host}\"\n"),
+            format!("[printer]\nenabled = true\nhost = \"192.0.2.10\"\nmodel_dir = \"{dir}\"\n"),
+            format!(
+                "[printer]\nenabled = true\nhost = \"{host}\"\npoll_secs = 0\nmodel_dir = \"{dir}\"\ncamera = \"SECRETCAMERA\"\n"
+            ),
+            "[printer]\nenabled = true\nhost = \"192.0.2.10\"\ncamera = \"SECRETCAMERA\"\n"
+                .to_string(),
+        ];
+        for text in cases {
+            let e = Config::parse(&text).unwrap_err();
+            for secret in [
+                "SECRETHOSTVALUE",
+                "SECRETDIRVALUE",
+                "SECRETCAMERA",
+                "192.0.2.10",
+            ] {
+                assert!(!e.contains(secret), "{secret} が出ている: {e}");
+            }
+        }
     }
 
     #[test]

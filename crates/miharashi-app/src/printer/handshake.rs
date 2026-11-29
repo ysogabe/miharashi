@@ -33,6 +33,21 @@ pub const DID_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 pub const NONCE_LEN: usize = 6;
 pub const DID_LEN: usize = 32;
 
+/// 探索・制御の口と MQTT の口。本番は固定の 18910 / 9883(`Ports::STANDARD`)。口を変えられるのは、
+/// テストでローカルのサーバーに向けるときだけ(宛先の IP の照合はどちらでも同じに行う)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ports {
+    pub discovery: u16,
+    pub broker: u16,
+}
+
+impl Ports {
+    pub const STANDARD: Ports = Ports {
+        discovery: DISCOVERY_PORT,
+        broker: BROKER_PORT,
+    };
+}
+
 const TOKEN_LEN: usize = 32;
 const MAX_CRED_CHARS: usize = 256;
 
@@ -69,6 +84,7 @@ pub struct Discovery {
     /// 制御 URL の path と query(host・port は呼び出し側の IP と固定の口から作り直す)
     ctrl_path_and_query: String,
     ip: Ipv4Addr,
+    ports: Ports,
 }
 
 impl std::fmt::Debug for Discovery {
@@ -78,11 +94,18 @@ impl std::fmt::Debug for Discovery {
 }
 
 impl Discovery {
-    /// 探索の本文を検証する。`ip` は今回の周期で解決した、設定の host の IP。
+    /// 固定の口(`Ports::STANDARD`)で検証する版。試験が使う(本番は口を渡す `parse_with_ports`)。
+    #[cfg(test)]
+    pub fn parse(body: &[u8], ip: Ipv4Addr) -> Result<Self, LinkError> {
+        Self::parse_with_ports(body, ip, Ports::STANDARD)
+    }
+
+    /// 探索の本文を検証する。`ip` は今回の周期で解決した、設定の host の IP。本番の口は `Ports::STANDARD`で、
+    /// 別の口を渡すのは試験だけ。
     /// - `ctrlType` が `lan` でなければ `LanModeOff`
     /// - `token` は 32 文字の ASCII 英数字、`modelId` は数字 1〜10 桁(文字列でも数値でも)
-    /// - `ctrlInfoUrl` は scheme が http・host が `ip`・port が 18910・userinfo なしのときだけ使う(違えば `Unsupported`)
-    pub fn parse(body: &[u8], ip: Ipv4Addr) -> Result<Self, LinkError> {
+    /// - `ctrlInfoUrl` は scheme が http・host が `ip`・port が探索の口・userinfo なしのときだけ使う(違えば `Unsupported`)
+    pub fn parse_with_ports(body: &[u8], ip: Ipv4Addr, ports: Ports) -> Result<Self, LinkError> {
         // serde のエラー文は値の断片を含みうるので、種類に畳んで捨てる
         let raw: RawDiscovery = serde_json::from_slice(body).map_err(|_| LinkError::BadResponse)?;
         match raw.ctrl_type.as_ref().and_then(Value::as_str) {
@@ -112,12 +135,13 @@ impl Discovery {
             Some(Value::String(s)) => s,
             _ => return Err(LinkError::BadResponse),
         };
-        let ctrl_path_and_query = check_ctrl_url(&url, ip)?;
+        let ctrl_path_and_query = check_ctrl_url(&url, ip, ports.discovery)?;
         Ok(Self {
             token,
             model_id,
             ctrl_path_and_query,
             ip,
+            ports,
         })
     }
 
@@ -144,14 +168,20 @@ impl Discovery {
             '?'
         };
         Ok(format!(
-            "http://{}:{DISCOVERY_PORT}{}{sep}ts={ts}&nonce={nonce}&sign={sign}&did={did}",
-            self.ip, self.ctrl_path_and_query
+            "http://{}:{}{}{sep}ts={ts}&nonce={nonce}&sign={sign}&did={did}",
+            self.ip, self.ports.discovery, self.ctrl_path_and_query
         ))
     }
 
     /// 探索の URL(`GET`)。
+    #[cfg(test)]
     pub fn info_url(ip: Ipv4Addr) -> String {
-        format!("http://{ip}:{DISCOVERY_PORT}/info")
+        Self::info_url_at(ip, DISCOVERY_PORT)
+    }
+
+    /// 探索の URL(口を指定する版。テストだけが別の口を渡す)。
+    pub fn info_url_at(ip: Ipv4Addr, port: u16) -> String {
+        format!("http://{ip}:{port}/info")
     }
 
     /// 制御の応答を検証して、MQTT の認証情報を取り出す。
@@ -171,7 +201,7 @@ impl Discovery {
         };
         let key = self.token.get(16..32).ok_or(LinkError::Internal)?;
         let plain = decrypt(&info, &iv_src, key)?;
-        parse_credentials(&plain, self.ip)
+        parse_credentials(&plain, self.ip, self.ports.broker)
     }
 }
 
@@ -218,13 +248,17 @@ struct RawCredentials {
 
 /// 復号した認証情報を検証する。broker の host が `ip`・port が 9883(省略は 9883 とみなす)でなければ
 /// `Unsupported`。`deviceId` は 16 進 32 文字、`username`・`password` は 1〜256 文字で制御文字なし。
-fn parse_credentials(plain: &[u8], ip: Ipv4Addr) -> Result<BrokerCredentials, LinkError> {
+fn parse_credentials(
+    plain: &[u8],
+    ip: Ipv4Addr,
+    port: u16,
+) -> Result<BrokerCredentials, LinkError> {
     let raw: RawCredentials = serde_json::from_slice(plain).map_err(|_| LinkError::BadResponse)?;
     let broker = match raw.broker {
         Some(Value::String(s)) => s,
         _ => return Err(LinkError::BadResponse),
     };
-    check_broker(&broker, ip)?;
+    check_broker(&broker, ip, port)?;
     let text = |v: Option<Value>| match v {
         Some(Value::String(s)) => Ok(s),
         _ => Err(LinkError::BadResponse),
@@ -244,7 +278,7 @@ fn parse_credentials(plain: &[u8], ip: Ipv4Addr) -> Result<BrokerCredentials, Li
 }
 
 /// `scheme://host[:port]` を照合する。scheme は見ない(つなぐのは常に TLS)。userinfo・path・query は不可。
-fn check_broker(broker: &str, ip: Ipv4Addr) -> Result<(), LinkError> {
+fn check_broker(broker: &str, ip: Ipv4Addr, want_port: u16) -> Result<(), LinkError> {
     let (scheme, rest) = broker.split_once("://").ok_or(LinkError::Unsupported)?;
     if scheme.is_empty()
         || !scheme
@@ -264,14 +298,14 @@ fn check_broker(broker: &str, ip: Ipv4Addr) -> Result<(), LinkError> {
         // port の省略は 9883 とみなす: プロトコル資料の §3.5 に「省略時は 9883」とある
         None => (rest, BROKER_PORT),
     };
-    if host != ip.to_string() || port != BROKER_PORT {
+    if host != ip.to_string() || port != want_port {
         return Err(LinkError::Unsupported);
     }
     Ok(())
 }
 
 /// `ctrlInfoUrl` を照合して、path と query を返す。host・port は返さない(呼び出し側が作り直す)。
-fn check_ctrl_url(url: &str, ip: Ipv4Addr) -> Result<String, LinkError> {
+fn check_ctrl_url(url: &str, ip: Ipv4Addr, want_port: u16) -> Result<String, LinkError> {
     let rest = match url.get(..7) {
         Some(p) if p.eq_ignore_ascii_case("http://") => &url[7..],
         _ => return Err(LinkError::Unsupported),
@@ -287,7 +321,7 @@ fn check_ctrl_url(url: &str, ip: Ipv4Addr) -> Result<String, LinkError> {
     }
     let (host, port) = authority.rsplit_once(':').ok_or(LinkError::Unsupported)?;
     let port: u16 = port.parse().map_err(|_| LinkError::Unsupported)?;
-    if host != ip.to_string() || port != DISCOVERY_PORT {
+    if host != ip.to_string() || port != want_port {
         return Err(LinkError::Unsupported);
     }
     Ok(match tail {

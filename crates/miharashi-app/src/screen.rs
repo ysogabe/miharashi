@@ -55,6 +55,9 @@ pub struct World {
     pub agents: Vec<crate::agents::ServerSnapshot>,
     /// だいだい画面の最新のフィード(カードは期限の確認前)。DaidaiProvider が更新し、画面は読むだけ。
     pub daidai: crate::daidai::DaidaiSnapshot,
+    /// 3D プリンタの最新の状態(`[printer] enabled` のときだけ Some)。PrinterProvider が世代が変わったときだけ
+    /// `Arc` を差し替え、画面は読むだけ。
+    pub printer: Option<std::sync::Arc<crate::printer::PrinterSnapshot>>,
     /// 今の壁時計。ScreenManager が毎周期書く(`png` の fixture と動画の書き出しでは固定・仮想の時刻)。
     /// 画面は `Local::now()` を直接読まず、これを読む(None は ScreenManager を通さない試験だけ)。
     pub wall: Option<chrono::DateTime<chrono::Local>>,

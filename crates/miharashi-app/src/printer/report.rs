@@ -492,6 +492,7 @@ impl JobState {
     }
 
     /// 終わった状態か(Finished / Stopped / Failed / Canceled)。
+    #[allow(dead_code)] // T1 で作ったが呼び手が無い(終わりの判定は `job_end` が行う)。最後の整理で要否を決める
     fn is_end(self) -> bool {
         matches!(
             self,
@@ -523,12 +524,14 @@ pub struct Job {
 
 impl Job {
     /// 終了予定。`now` に残り時間(分)を足す。計算が溢れたら `None`。
+    #[allow(dead_code)] // 画面(T4 以降)が使う
     pub fn eta(&self, now: SystemTime) -> Option<SystemTime> {
         let secs = u64::from(self.remain_time_min?).checked_mul(60)?;
         now.checked_add(Duration::from_secs(secs))
     }
 
     /// 層の進み(0〜1)。`total_layers` が 0・不明なら `None`。
+    #[allow(dead_code)] // 3D(T6)が使う
     pub fn layer_ratio(&self) -> Option<f32> {
         let total = self.total_layers.filter(|t| *t > 0)?;
         let cur = self.curr_layer?;
@@ -694,6 +697,9 @@ pub struct Applied {
     pub opened: Vec<u64>,
     /// このレポートで閉じたエラーの発生番号
     pub closed: Vec<u64>,
+    /// このレポートで「いま開いている」と確かめられたエラーの発生番号(開いたものと、同じ元・同じコードの続き)。
+    /// つなぎ直したあとの「未確認」を確かめるのに使う
+    pub confirmed: Vec<u64>,
 }
 
 /// 合成に要るもの。
@@ -1103,10 +1109,11 @@ fn update_error(
     if let Some(p) = pos
         && state.errors.get(p).is_some_and(|e| e.code == code)
     {
-        if let Some(e) = state.errors.get_mut(p)
-            && !msg.is_empty()
-        {
-            e.msg = msg.to_string();
+        if let Some(e) = state.errors.get_mut(p) {
+            if !msg.is_empty() {
+                e.msg = msg.to_string();
+            }
+            out.confirmed.push(e.occurrence);
         }
         return;
     }
@@ -1126,6 +1133,7 @@ fn update_error(
         opened_at: ctx.now,
     });
     out.opened.push(occurrence);
+    out.confirmed.push(occurrence);
 }
 
 /// ジョブの `failed` の開閉。開くのは、届いたジョブの `state` が failed のとき(伏せる前の値から変換した列挙値)。
@@ -1289,6 +1297,7 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
         camera_present: None,
         opened: vec![],
         closed: vec![],
+        confirmed: vec![],
     };
 
     match report {

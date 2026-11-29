@@ -237,6 +237,10 @@ pub fn kiosk(
         m = m.with_provider(Box::new(crate::daidai::DaidaiProvider::new(d.shared)));
         m = m.with_notices(d.notices);
     }
+    // 3D プリンタ(`[printer] enabled` のときだけ取得のスレッドを起動する。画面の登録はまだしない)
+    if let Some(p) = crate::printer::start(&cfg.printer) {
+        m = m.with_provider(Box::new(crate::printer::PrinterProvider::new(p.shared)));
+    }
     m = m.with_admin(|a| {
         a.geoframe = admin_geoframe;
         a.home_assistant = home_assistant;

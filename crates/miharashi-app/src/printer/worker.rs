@@ -1,0 +1,948 @@
+//! プリンタの取得の worker(設計書「取得の流れ(worker)」)。
+//!
+//! 1 周期 = 名前解決(IPv4 だけ、1 回)→ ハンドシェイク(`handshake` + プリンタ専用の ureq の Agent)→
+//! TCP(5 秒)→ TLS(10 秒)→ CONNECT → CONNACK(15 秒)→ SUBSCRIBE → SUBACK の検証 → 問い合わせと受信。
+//! 購読できただけでは `Online` にせず、有効な `info` を受けて `Online` にする。切れたら認証情報と接続の
+//! バッファを捨て、待ってからハンドシェイクからやり直す(待ちは 5 秒から倍、最大 60 秒。5 秒に戻すのは
+//! 有効な `info` を受けたときだけ)。
+//!
+//! 外界への口は `Wiring` に集める(試験で差し替える): 接続(`Connector`)、口の番号(`Ports`)、時間(`Timings`)、
+//! ログ、待ち。HTTP は本番と同じ ureq の Agent がそのまま動く(試験はローカルの HTTP サーバーに向ける)。
+//!
+//! 秘密(token・認証情報・deviceId・IP)は、ここで作るエラー・ログ・`Debug` に出さない。エラーは `LinkError`
+//! (種類だけ)。ログは「つながった / 切れた(種類)/ 内部のエラーでやり直す」だけで、理由が変わったときだけ出す。
+//! worker の本体は `catch_unwind` で包み、panic したら `Offline { Internal }` にして同じ待ちを通してやり直す。
+//! 発生番号のカウンタ・待ちの状態・状態の持ち主(`Collector`)は `catch_unwind` の外に置く。
+
+use super::handshake::{self, Discovery, MAX_BODY_BYTES, Ports};
+use super::mqtt::{
+    self, CommandMeta, Framer, Incoming, Outgoing, Packet, QueryKind, TopicIds, decode_incoming,
+    encode_outgoing,
+};
+use super::report::{
+    Applied, ApplyCtx, ErrorSource, Outcome, PrinterState, Redactor, ReportType, apply_report,
+};
+use super::{Link, LinkError, PrinterSnapshot, Shared, TempHistory, TempSample};
+use crate::config::ConfigPrinter;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::convert::Infallible;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant, SystemTime};
+
+// ---- 時間 ----
+
+/// worker が使う時間をすべてここに集める。本番は `production`(設計書の数)、試験は短い値を渡す。
+#[derive(Debug, Clone)]
+pub struct Timings {
+    /// TCP の接続の期限
+    pub tcp_connect: Duration,
+    /// TLS のハンドシェイクの期限
+    pub tls_handshake: Duration,
+    /// CONNACK を待つ期限
+    pub connack_wait: Duration,
+    /// SUBACK を待つ期限
+    pub suback_wait: Duration,
+    /// ソケットの読み取りのタイムアウト(これごとに期限と停止の印を見る)
+    pub read_tick: Duration,
+    /// ソケットの書き込みのタイムアウト
+    pub write_timeout: Duration,
+    /// PINGREQ の間隔
+    pub ping_every: Duration,
+    /// 問い合わせの間隔(`poll_secs`)
+    pub poll_every: Duration,
+    /// 有効な `info` がこれだけ届かなければ切る
+    pub info_dead: Duration,
+    /// 温度の履歴に点を足す間隔
+    pub temp_every: Duration,
+    /// 再試行の待ちの最初と上限
+    pub backoff_start: Duration,
+    pub backoff_max: Duration,
+    /// CONNECT に入れる keepalive(秒)
+    pub keepalive_secs: u16,
+}
+
+impl Timings {
+    /// 設計書の数: TCP 5 秒・TLS 10 秒・CONNACK 15 秒・読み取り 1 秒・書き込み 5 秒・PINGREQ 30 秒・温度 10 秒・
+    /// 切断は `max(poll × 6, 30)` 秒・待ちは 5 秒から最大 60 秒・keepalive 60 秒。
+    pub fn production(poll_secs: u64) -> Self {
+        let poll = Duration::from_secs(poll_secs);
+        Self {
+            tcp_connect: Duration::from_secs(5),
+            tls_handshake: Duration::from_secs(10),
+            connack_wait: Duration::from_secs(15),
+            suback_wait: Duration::from_secs(15),
+            read_tick: Duration::from_secs(1),
+            write_timeout: Duration::from_secs(5),
+            ping_every: Duration::from_secs(30),
+            poll_every: poll,
+            info_dead: poll.saturating_mul(6).max(Duration::from_secs(30)),
+            temp_every: Duration::from_secs(10),
+            backoff_start: Duration::from_secs(5),
+            backoff_max: Duration::from_secs(60),
+            keepalive_secs: 60,
+        }
+    }
+}
+
+/// 再試行の待ち。5 秒から倍にして最大 60 秒。`reset` は有効な `info` を受けたときだけ呼ぶ。
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    start: Duration,
+    max: Duration,
+    next: Duration,
+}
+
+impl Backoff {
+    pub fn new(start: Duration, max: Duration) -> Self {
+        Self {
+            start,
+            max,
+            next: start,
+        }
+    }
+
+    /// 今回の待ちを返し、次回の待ちを倍にする(上限まで)。
+    pub fn take(&mut self) -> Duration {
+        let wait = self.next;
+        self.next = wait.saturating_mul(2).min(self.max);
+        wait
+    }
+
+    pub fn reset(&mut self) {
+        self.next = self.start;
+    }
+}
+
+// ---- 接続 ----
+
+/// 読み書きできる接続(本番は TLS、試験は平文の TCP)。タイムアウトは `Connector` が設定して返す。
+pub trait Conn: Read + Write + Send {}
+impl<T: Read + Write + Send> Conn for T {}
+
+/// ブローカーへの接続の作り方。本番は TCP → TLS、試験は平文の TCP をそのまま返す。
+pub trait Connector: Send {
+    /// `ip:port` へつなぐ。返す接続は、読み取りのタイムアウトが `t.read_tick`、書き込みが `t.write_timeout`。
+    fn connect(&mut self, ip: Ipv4Addr, port: u16, t: &Timings)
+    -> Result<Box<dyn Conn>, LinkError>;
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// 本番の接続: TCP(`tcp_connect`)→ TLS(`tls_handshake`)。証明書は検証しない(`mqtt` の中の verifier)。
+pub struct TlsConnector {
+    config: Arc<rustls::ClientConfig>,
+}
+
+impl TlsConnector {
+    pub fn new() -> Result<Self, LinkError> {
+        Ok(Self {
+            config: mqtt::tls_client_config()?,
+        })
+    }
+}
+
+impl Connector for TlsConnector {
+    fn connect(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        t: &Timings,
+    ) -> Result<Box<dyn Conn>, LinkError> {
+        let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+        let mut sock = TcpStream::connect_timeout(&addr, t.tcp_connect).map_err(|e| {
+            if is_timeout(&e) {
+                LinkError::Timeout
+            } else {
+                LinkError::Unreachable
+            }
+        })?;
+        // 失敗しても動く(遅くなるだけ)ものは無視する
+        let _ = sock.set_nodelay(true);
+        sock.set_read_timeout(Some(t.tls_handshake))
+            .and_then(|()| sock.set_write_timeout(Some(t.write_timeout)))
+            .map_err(|_| LinkError::Internal)?;
+        let name = rustls::pki_types::ServerName::IpAddress(IpAddr::V4(ip).into());
+        let mut conn =
+            rustls::ClientConnection::new(self.config.clone(), name).map_err(|_| LinkError::Tls)?;
+        let deadline = Instant::now() + t.tls_handshake;
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock).map_err(|e| {
+                if is_timeout(&e) {
+                    LinkError::Timeout
+                } else {
+                    LinkError::Tls
+                }
+            })?;
+            if conn.is_handshaking() && Instant::now() >= deadline {
+                return Err(LinkError::Timeout);
+            }
+        }
+        sock.set_read_timeout(Some(t.read_tick))
+            .map_err(|_| LinkError::Internal)?;
+        Ok(Box::new(rustls::StreamOwned::new(conn, sock)))
+    }
+}
+
+// ---- 外界への口 ----
+
+/// ログの出し先(本番は stderr、試験は集める)。
+pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
+/// 待ち(本番は停止の印を見ながら眠る。試験は記録して即座に返す)。
+pub type SleepFn = Box<dyn FnMut(Duration) + Send>;
+
+/// worker が外界に触れる口。試験はここを差し替える。
+pub struct Wiring {
+    pub connector: Box<dyn Connector>,
+    pub ports: Ports,
+    pub timings: Timings,
+    pub log: LogFn,
+    pub sleep: SleepFn,
+}
+
+impl Wiring {
+    /// 本番: TLS・固定の口・設計書の時間・stderr・停止の印を見ながらの眠り。
+    pub fn production(cfg: &ConfigPrinter, stop: Arc<AtomicBool>) -> Result<Self, LinkError> {
+        Ok(Self {
+            connector: Box::new(TlsConnector::new()?),
+            ports: Ports::STANDARD,
+            timings: Timings::production(cfg.poll_secs),
+            log: Arc::new(|line| eprintln!("{line}")),
+            sleep: Box::new(move |d| sleep_unless_stopped(d, &stop)),
+        })
+    }
+}
+
+fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
+    let step = Duration::from_millis(250);
+    let end = Instant::now() + total;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(step));
+    }
+}
+
+// ---- 取得した値の持ち主 ----
+
+/// 受けたレポートを合成した状態と、その周辺(つなぎ直したあとの「未確認」・届いた数)。worker と `printer-check` で
+/// 同じものを使う。`catch_unwind` の外に置く。
+pub struct Collector {
+    pub state: PrinterState,
+    pub last_info_at: Option<Instant>,
+    pub camera_present: bool,
+    /// つなぎ直したあと、まだ確かめられていないエラーの発生番号
+    pub unconfirmed: BTreeSet<u64>,
+    pub counts: BTreeMap<ReportType, u32>,
+    /// 発生番号のカウンタ(やり直しでも戻さない)
+    occurrences: Arc<AtomicU64>,
+    redactor: Redactor,
+    sweep: Sweep,
+}
+
+/// つなぎ直したあとの「確かめ直し」の進み具合。
+#[derive(Default)]
+struct Sweep {
+    active: bool,
+    seen: BTreeSet<ReportType>,
+    valid_infos: u32,
+}
+
+/// 1 つのレポートを合成した結果。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ApplyResult {
+    pub valid_info: bool,
+    /// 公開する値が変わった(合成できたレポートは、届いた数が変わるので常に変わったとする。
+    /// 読めなかったレポートだけ `false`)
+    pub changed: bool,
+}
+
+impl Collector {
+    pub fn new(occurrences: Arc<AtomicU64>) -> Self {
+        Self {
+            state: PrinterState::default(),
+            last_info_at: None,
+            camera_present: false,
+            unconfirmed: BTreeSet::new(),
+            counts: BTreeMap::new(),
+            occurrences,
+            redactor: Redactor::without_secrets(),
+            sweep: Sweep::default(),
+        }
+    }
+
+    /// 開いているエラーを全部「未確認」にする(切れたとき・つなぎ直すとき)。
+    pub fn mark_unconfirmed(&mut self) {
+        self.unconfirmed = self.state.errors.iter().map(|e| e.occurrence).collect();
+    }
+
+    /// 新しい接続の始まり(認証情報ができたあと)。伏せる値を差し替え、エラーを未確認にし、確かめ直しを始める。
+    /// 箱ごとの直近の `feed_status.code` は、新しい接続のレポートで届いたものだけを信じる(古い値で確かめない)。
+    pub fn begin_session(&mut self, redactor: Redactor) {
+        self.redactor = redactor;
+        self.mark_unconfirmed();
+        for b in &mut self.state.ace {
+            b.feed_code = None;
+        }
+        self.sweep = Sweep {
+            active: !self.unconfirmed.is_empty(),
+            ..Sweep::default()
+        };
+    }
+
+    /// 新しい接続が終わった(認証情報を捨てる)。
+    pub fn end_session(&mut self) {
+        self.redactor = Redactor::without_secrets();
+    }
+
+    /// panic のあと、最後に公開した値に戻す(途中まで書き換わった状態を使い続けない)。
+    pub fn restore_from(&mut self, snap: &PrinterSnapshot) {
+        self.state = snap.state.clone();
+        self.last_info_at = snap.last_info_at;
+        self.camera_present = snap.camera_present;
+        self.unconfirmed = snap.unconfirmed.clone();
+        self.counts = snap.report_counts.clone();
+        self.end_session();
+        self.sweep = Sweep::default();
+    }
+
+    /// 受けた PUBLISH の本文を合成する。
+    pub fn apply(&mut self, payload: &[u8], now: Instant, wall: SystemTime) -> ApplyResult {
+        let ctx = ApplyCtx {
+            redactor: &self.redactor,
+            occurrences: &self.occurrences,
+            now: wall,
+        };
+        let Outcome::Applied(a) = apply_report(&mut self.state, payload, &ctx) else {
+            return ApplyResult::default();
+        };
+        let n = self.counts.entry(a.report).or_insert(0);
+        *n = n.saturating_add(1);
+        if a.valid_info {
+            self.last_info_at = Some(now);
+        }
+        if let Some(c) = a.camera_present {
+            self.camera_present = c;
+        }
+        for o in a.confirmed.iter().chain(a.closed.iter()) {
+            self.unconfirmed.remove(o);
+        }
+        self.step_sweep(&a);
+        // 合成できたレポートは、状態が変わらなくても公開する(`peripherie` は `camera_present` と届いた数だけ、
+        // 値が同じ `tempature` は届いた数だけが変わる。公開が次の `info` や温度の点まで遅れないようにする)
+        ApplyResult {
+            valid_info: a.valid_info,
+            changed: true,
+        }
+    }
+
+    /// 確かめ直しの規則: つなぎ直したあと、有効な `info`・`tempature`・`multiColorBox` がそろった(または有効な
+    /// `info` が 2 回届いた)時点で、それでも確かめられていないエラーを閉じる。途中では閉じない(別の元の
+    /// エラーを、そのレポートが届く前に閉じて、同じエラーを新しい発生番号で開き直させない)。
+    fn step_sweep(&mut self, a: &Applied) {
+        if !self.sweep.active {
+            return;
+        }
+        if a.valid_info {
+            self.sweep.valid_infos += 1;
+            self.sweep.seen.insert(ReportType::Info);
+        } else if a.report != ReportType::Info {
+            self.sweep.seen.insert(a.report);
+        }
+        let all = [
+            ReportType::Info,
+            ReportType::Tempature,
+            ReportType::MultiColorBox,
+        ]
+        .iter()
+        .all(|t| self.sweep.seen.contains(t));
+        if all || self.sweep.valid_infos >= 2 {
+            self.sweep.active = false;
+            let stale = std::mem::take(&mut self.unconfirmed);
+            let closing_job_failed = self
+                .state
+                .errors
+                .iter()
+                .any(|e| stale.contains(&e.occurrence) && e.source == ErrorSource::JobFailed);
+            self.state.errors.retain(|e| !stale.contains(&e.occurrence));
+            if closing_job_failed {
+                self.state.failed_job = None;
+            }
+        }
+    }
+}
+
+// ---- 公開 ----
+
+/// worker の途中経過。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// SUBACK を確かめた
+    Subscribed,
+    /// 公開する値が変わった
+    Changed { valid_info: bool },
+    /// 読み取りの 1 周(時間で決まる処理に使う)
+    Tick,
+}
+
+/// 状態を `Shared` に出す。つながりの状態(`Link`)・温度の履歴・ログを持つ。理由が変わったときだけログを出す。
+pub struct Publisher {
+    shared: Shared,
+    log: LogFn,
+    /// 最後に公開したもの(panic のあとの復元と、変わっていないときに公開しない判断に使う)
+    pub last: Arc<PrinterSnapshot>,
+    link: Link,
+    subscribed: bool,
+    reached_subscribe: bool,
+    temps: TempHistory,
+    last_temp_at: Option<Instant>,
+    stale: Duration,
+    temp_every: Duration,
+    logged: Option<Logged>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Logged {
+    Online,
+    Offline(LinkError),
+}
+
+impl Publisher {
+    pub fn new(shared: Shared, log: LogFn, stale_secs: u64, temp_every: Duration) -> Self {
+        let last = shared.load();
+        Self {
+            shared,
+            log,
+            last,
+            link: Link::Connecting,
+            subscribed: false,
+            reached_subscribe: false,
+            temps: TempHistory::default(),
+            last_temp_at: None,
+            stale: Duration::from_secs(stale_secs),
+            temp_every,
+            logged: None,
+        }
+    }
+
+    pub fn on_event(&mut self, ev: Event, col: &Collector) {
+        match ev {
+            Event::Subscribed => {
+                self.subscribed = true;
+                self.reached_subscribe = true;
+                self.publish(col);
+            }
+            Event::Changed { valid_info } => {
+                if valid_info && !matches!(self.link, Link::Online) {
+                    self.link = Link::Online;
+                    if self.logged != Some(Logged::Online) {
+                        (self.log)("printer: つながった");
+                        self.logged = Some(Logged::Online);
+                    }
+                }
+                self.publish(col);
+            }
+            Event::Tick => {
+                let now = Instant::now();
+                let fresh = matches!(self.link, Link::Online)
+                    && col
+                        .last_info_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < self.stale);
+                let due = self
+                    .last_temp_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= self.temp_every);
+                if fresh && due {
+                    self.temps.push(TempSample {
+                        at: now,
+                        nozzle: col.state.nozzle.current,
+                        bed: col.state.bed.current,
+                    });
+                    self.last_temp_at = Some(now);
+                    self.publish(col);
+                }
+            }
+        }
+    }
+
+    /// 切れた(接続の 1 回が終わった)。`since` は切れた最初の時刻のまま、再試行の間は変えない。
+    pub fn set_offline(&mut self, reason: LinkError, col: &Collector) {
+        let since = match self.link {
+            Link::Offline { since, .. } => since,
+            _ => Instant::now(),
+        };
+        self.link = Link::Offline { since, reason };
+        self.subscribed = false;
+        if self.logged != Some(Logged::Offline(reason)) {
+            if reason == LinkError::Internal {
+                (self.log)("printer: 内部のエラーでやり直す");
+            } else {
+                (self.log)(&format!("printer: 切れた({reason})"));
+            }
+            self.logged = Some(Logged::Offline(reason));
+        }
+        self.publish(col);
+    }
+
+    /// 変わったときだけ、世代を 1 つ進めて公開する(再試行のたびに世代を進めない)。
+    fn publish(&mut self, col: &Collector) {
+        let candidate = PrinterSnapshot {
+            generation: self.last.generation,
+            link: self.link.clone(),
+            subscribed: self.subscribed,
+            reached_subscribe: self.reached_subscribe,
+            last_info_at: col.last_info_at,
+            state: col.state.clone(),
+            unconfirmed: col.unconfirmed.clone(),
+            temps: self.temps.clone(),
+            camera_present: col.camera_present,
+            report_counts: col.counts.clone(),
+        };
+        if candidate == *self.last {
+            return;
+        }
+        let next = Arc::new(PrinterSnapshot {
+            generation: candidate.generation.wrapping_add(1),
+            ..candidate
+        });
+        self.shared.publish(next.clone());
+        self.last = next;
+    }
+}
+
+// ---- 取得 ----
+
+/// 1 つの接続(MQTT)の読み書き。受けたバイトは `Framer` に溜めて 1 パケットずつ取り出す。
+struct Wire {
+    conn: Box<dyn Conn>,
+    framer: Framer,
+    buf: Vec<u8>,
+    queue: VecDeque<Packet>,
+}
+
+impl Wire {
+    fn new(conn: Box<dyn Conn>) -> Self {
+        Self {
+            conn,
+            framer: Framer::new(),
+            buf: vec![0u8; 16 * 1024],
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> Result<(), LinkError> {
+        self.conn
+            .write_all(bytes)
+            .and_then(|()| self.conn.flush())
+            .map_err(|e| io_error(&e))
+    }
+
+    /// 1 回読む。読み取りがタイムアウトしたら `true`。パケットがそろえば `queue` に積む。
+    fn fill(&mut self) -> Result<bool, LinkError> {
+        match self.conn.read(&mut self.buf) {
+            Ok(0) => Err(LinkError::Unreachable),
+            Ok(n) => {
+                let mut got = Vec::new();
+                let bytes = self.buf.get(..n).unwrap_or(&[]);
+                self.framer.feed(bytes, |p| got.push(p))?;
+                self.queue.extend(got);
+                Ok(false)
+            }
+            Err(e) if is_timeout(&e) || e.kind() == io::ErrorKind::Interrupted => Ok(true),
+            Err(e) => Err(io_error(&e)),
+        }
+    }
+}
+
+/// 接続の読み書きの失敗。TLS の層の失敗(`InvalidData`)は `Tls`、時間切れは `Timeout`、それ以外(切断など)は
+/// `Unreachable`。エラー文は使わない。
+fn io_error(e: &io::Error) -> LinkError {
+    if is_timeout(e) {
+        LinkError::Timeout
+    } else if e.kind() == io::ErrorKind::InvalidData {
+        LinkError::Tls
+    } else {
+        LinkError::Unreachable
+    }
+}
+
+/// ureq のエラーを種類に畳む(エラー文は捨てる。宛先を含みうる)。
+fn http_error(e: &ureq::Error) -> LinkError {
+    match e {
+        ureq::Error::Timeout(_) | ureq::Error::BodyStalled => LinkError::Timeout,
+        // 200 以外の応答・リダイレクト・大きすぎる本文・ヘッダの不正は、応答の形の不正として扱う
+        ureq::Error::StatusCode(_)
+        | ureq::Error::TooManyRedirects
+        | ureq::Error::RedirectFailed
+        | ureq::Error::BodyExceedsLimit(_)
+        | ureq::Error::LargeResponseHeader(..)
+        | ureq::Error::Protocol(_) => LinkError::BadResponse,
+        ureq::Error::Io(io) if is_timeout(io) => LinkError::Timeout,
+        // つながらない・名前が引けない・その他
+        _ => LinkError::Unreachable,
+    }
+}
+
+/// 設定の host を IPv4 に解決する(1 周期に 1 回)。IPv6 は使わない。
+fn resolve_ipv4(host: &str) -> Result<Ipv4Addr, LinkError> {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Ok(ip);
+    }
+    (host, 0u16)
+        .to_socket_addrs()
+        .map_err(|_| LinkError::Unreachable)?
+        .find_map(|a| match a {
+            SocketAddr::V4(v4) => Some(*v4.ip()),
+            SocketAddr::V6(_) => None,
+        })
+        .ok_or(LinkError::Unreachable)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ack {
+    ConnAck,
+    SubAck,
+}
+
+/// worker の取得の本体。外界への口(`Wiring`)・ureq の Agent・待ちの状態を持つ。
+pub struct Worker {
+    host: String,
+    wiring: Wiring,
+    agent: ureq::Agent,
+    backoff: Backoff,
+    stop: Arc<AtomicBool>,
+}
+
+impl Worker {
+    pub fn new(host: String, wiring: Wiring, stop: Arc<AtomicBool>) -> Self {
+        let backoff = Backoff::new(wiring.timings.backoff_start, wiring.timings.backoff_max);
+        Self {
+            host,
+            wiring,
+            agent: handshake::http_agent(),
+            backoff,
+            stop,
+        }
+    }
+
+    fn check_stop(&self) -> Result<(), LinkError> {
+        if self.stop.load(Ordering::Relaxed) {
+            Err(LinkError::Internal)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 接続の 1 回分。必ず切れて(`Err` で)終わるので、切れた理由を返す。
+    pub fn attempt(
+        &mut self,
+        col: &mut Collector,
+        obs: &mut dyn FnMut(Event, &Collector),
+    ) -> LinkError {
+        let result = self.session(col, obs);
+        // 認証情報(伏せる値の一覧)は、接続が終わったら捨てる
+        col.end_session();
+        match result {
+            Ok(never) => match never {},
+            Err(e) => e,
+        }
+    }
+
+    fn http(&self, url: &str, post: bool) -> Result<Vec<u8>, LinkError> {
+        let result = if post {
+            self.agent.post(url).send_empty()
+        } else {
+            self.agent.get(url).call()
+        };
+        let mut resp = result.map_err(|e| http_error(&e))?;
+        // 200 以外は失敗(リダイレクトは追わない設定なので、3xx もここか上のエラーになる)
+        if resp.status().as_u16() != 200 {
+            return Err(LinkError::BadResponse);
+        }
+        resp.body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|e| http_error(&e))
+    }
+
+    /// 探索 → 署名つきの制御 → 復号。
+    fn handshake(
+        &self,
+        ip: Ipv4Addr,
+    ) -> Result<(Discovery, handshake::BrokerCredentials), LinkError> {
+        let ports = self.wiring.ports;
+        let body = self.http(&Discovery::info_url_at(ip, ports.discovery), false)?;
+        let disc = Discovery::parse_with_ports(&body, ip, ports)?;
+        let nonce = handshake::random_string(handshake::NONCE_ALPHABET, handshake::NONCE_LEN)?;
+        let did = handshake::random_string(handshake::DID_ALPHABET, handshake::DID_LEN)?;
+        let url = disc.signed_ctrl_url(handshake::now_ms()?, &nonce, &did)?;
+        let body = self.http(&url, true)?;
+        let creds = disc.decode_credentials(&body)?;
+        Ok((disc, creds))
+    }
+
+    fn query(&self, wire: &mut Wire, ids: &TopicIds, kind: QueryKind) -> Result<(), LinkError> {
+        let meta = CommandMeta {
+            timestamp_ms: 0,
+            msgid: "",
+        };
+        wire.send(&encode_outgoing(&Outgoing::Query(kind), ids, &meta)?)
+    }
+
+    /// CONNACK か SUBACK を待つ。確認の前の PUBLISH などは捨てる。別の種類の確認が来たら不正。
+    fn await_ack(
+        &self,
+        wire: &mut Wire,
+        want: Ack,
+        wait: Duration,
+        col: &Collector,
+        obs: &mut dyn FnMut(Event, &Collector),
+    ) -> Result<(), LinkError> {
+        let deadline = Instant::now() + wait;
+        loop {
+            while let Some(p) = wire.queue.pop_front() {
+                match (decode_incoming(&p)?, want) {
+                    (Incoming::ConnAck, Ack::ConnAck) | (Incoming::SubAck, Ack::SubAck) => {
+                        return Ok(());
+                    }
+                    (Incoming::Publish { .. } | Incoming::Ignored | Incoming::PingResp, _) => {}
+                    _ => return Err(LinkError::Mqtt),
+                }
+            }
+            self.check_stop()?;
+            if Instant::now() >= deadline {
+                return Err(LinkError::Timeout);
+            }
+            if wire.fill()? {
+                obs(Event::Tick, col);
+            }
+        }
+    }
+
+    fn session(
+        &mut self,
+        col: &mut Collector,
+        obs: &mut dyn FnMut(Event, &Collector),
+    ) -> Result<Infallible, LinkError> {
+        let t = self.wiring.timings.clone();
+        // 1 周期に 1 回だけ解決し、この周期の口は全部この IP につなぐ
+        let ip = resolve_ipv4(&self.host)?;
+        self.check_stop()?;
+        let (disc, creds) = self.handshake(ip)?;
+        let ids = TopicIds::new(disc.model_id(), &creds.device_id)?;
+        col.begin_session(Redactor::new(handshake::known_secrets(&disc, &creds, ip)));
+        let conn = self
+            .wiring
+            .connector
+            .connect(ip, self.wiring.ports.broker, &t)?;
+        let mut wire = Wire::new(conn);
+        let client_id = format!("miharashi-{}", handshake::random_string(b"0123456789", 12)?);
+        wire.send(&mqtt::connect(
+            &client_id,
+            &creds.username,
+            &creds.password,
+            t.keepalive_secs,
+        )?)?;
+        self.await_ack(&mut wire, Ack::ConnAck, t.connack_wait, col, obs)?;
+        wire.send(&mqtt::subscribe(&ids.subscribe_filter())?)?;
+        self.await_ack(&mut wire, Ack::SubAck, t.suback_wait, col, obs)?;
+        obs(Event::Subscribed, col);
+        // つながった直後だけ peripherie(カメラの有無)も問い合わせる
+        for kind in [
+            QueryKind::Info,
+            QueryKind::Tempature,
+            QueryKind::MultiColorBox,
+            QueryKind::Peripherie,
+        ] {
+            self.query(&mut wire, &ids, kind)?;
+        }
+        let started = Instant::now();
+        let mut last_valid_info = started;
+        let mut last_ping = started;
+        let mut next_poll = started + t.poll_every;
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                // 終わるときは DISCONNECT を送る(失敗しても構わない)
+                let _ = wire.send(&mqtt::disconnect());
+                return Err(LinkError::Internal);
+            }
+            wire.fill()?;
+            let now = Instant::now();
+            while let Some(p) = wire.queue.pop_front() {
+                match decode_incoming(&p)? {
+                    Incoming::Publish { topic, payload } => {
+                        // 購読の下ではないトピックは捨てる
+                        if ids.is_under_subscription(&topic) {
+                            let r = col.apply(&payload, now, SystemTime::now());
+                            if r.valid_info {
+                                last_valid_info = now;
+                                // 5 秒に戻すのは、有効な info を受けたときだけ
+                                self.backoff.reset();
+                            }
+                            if r.changed {
+                                obs(
+                                    Event::Changed {
+                                        valid_info: r.valid_info,
+                                    },
+                                    col,
+                                );
+                            }
+                        }
+                    }
+                    // ack と PINGRESP は、生きているとはみなさない(info の期限を延ばさない)
+                    Incoming::PingResp | Incoming::Ignored => {}
+                    Incoming::ConnAck | Incoming::SubAck => return Err(LinkError::Mqtt),
+                }
+            }
+            if now.saturating_duration_since(last_valid_info) >= t.info_dead {
+                return Err(LinkError::Timeout);
+            }
+            if now >= next_poll {
+                for kind in [
+                    QueryKind::Info,
+                    QueryKind::Tempature,
+                    QueryKind::MultiColorBox,
+                ] {
+                    self.query(&mut wire, &ids, kind)?;
+                }
+                next_poll = now + t.poll_every;
+            }
+            if now.saturating_duration_since(last_ping) >= t.ping_every {
+                wire.send(&mqtt::pingreq())?;
+                last_ping = now;
+            }
+            // カメラのコマンド(Outgoing::CameraStart / CameraStop)の送信は、ここに足す(T7)
+            obs(Event::Tick, col);
+        }
+    }
+
+    /// `attempt` を `catch_unwind` で包む。panic したら `Internal` を返し、状態を最後に公開した値へ戻す。
+    pub fn attempt_guarded(&mut self, col: &mut Collector, publisher: &mut Publisher) -> LinkError {
+        publisher.reached_subscribe = false;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.attempt(col, &mut |ev, c| publisher.on_event(ev, c))
+        }));
+        match result {
+            Ok(reason) => reason,
+            Err(_) => {
+                col.restore_from(&publisher.last);
+                LinkError::Internal
+            }
+        }
+    }
+}
+
+/// worker の本体のループ。`stop` が立つまで、つなぐ → 切れる → 待つ、を繰り返す。
+pub fn run(host: String, stale_secs: u64, wiring: Wiring, shared: Shared, stop: Arc<AtomicBool>) {
+    let mut publisher = Publisher::new(
+        shared,
+        wiring.log.clone(),
+        stale_secs,
+        wiring.timings.temp_every,
+    );
+    let mut col = Collector::new(Arc::new(AtomicU64::new(0)));
+    let mut worker = Worker::new(host, wiring, stop.clone());
+    while !stop.load(Ordering::Relaxed) {
+        let reason = worker.attempt_guarded(&mut col, &mut publisher);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        col.mark_unconfirmed();
+        publisher.set_offline(reason, &col);
+        let wait = worker.backoff.take();
+        (worker.wiring.sleep)(wait);
+    }
+}
+
+/// 接続を 1 回だけ試す(`printer-check` 用。待ちも再試行もしない)。切れた理由を `publisher` に出して終わる。
+pub fn run_once(
+    host: String,
+    stale_secs: u64,
+    wiring: Wiring,
+    shared: Shared,
+    stop: Arc<AtomicBool>,
+) {
+    let mut publisher = Publisher::new(
+        shared,
+        wiring.log.clone(),
+        stale_secs,
+        wiring.timings.temp_every,
+    );
+    let mut col = Collector::new(Arc::new(AtomicU64::new(0)));
+    let mut worker = Worker::new(host, wiring, stop);
+    let reason = worker.attempt_guarded(&mut col, &mut publisher);
+    col.mark_unconfirmed();
+    publisher.set_offline(reason, &col);
+}
+
+/// worker のスレッドを起動する(名前は `printer`。panic の hook がこの名前を見る)。
+pub fn spawn(
+    cfg: &ConfigPrinter,
+    wiring: Wiring,
+    shared: Shared,
+    stop: Arc<AtomicBool>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    let host = cfg.host.clone();
+    let stale_secs = cfg.stale_secs;
+    std::thread::Builder::new()
+        .name("printer".into())
+        .spawn(move || run(host, stale_secs, wiring, shared, stop))
+}
+
+// ---- panic の hook ----
+
+/// panic の 1 行(スレッド名と場所だけ。メッセージ(`payload`)は受け取らない)。
+pub fn panic_line(thread: &str, location: Option<&std::panic::Location<'_>>) -> String {
+    match location {
+        Some(l) => format!("printer: panic({thread}) {}:{}", l.file(), l.line()),
+        None => format!("printer: panic({thread})"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) static HOOK_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn emit_panic_line(line: &str) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    if let Ok(mut v) = HOOK_LINES.lock() {
+        v.push(line.to_string());
+    }
+}
+
+/// 名前が `printer` で始まるスレッドの panic は、場所だけを出してメッセージを捨てる hook を入れる(元の hook を
+/// 包み、ほかのスレッドは今のまま)。入れるのは 1 回だけ。
+pub fn install_panic_hook() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            match thread.name() {
+                // 実際のスレッド名は `printer`・`printer-check`・`printer-model`・`printer-camera`。
+                // (試験のスレッドの名前は `printer::…` なので、`printer-` で区切って、試験の失敗の文を捨てない)
+                Some(name) if name == "printer" || name.starts_with("printer-") => {
+                    emit_panic_line(&panic_line(name, info.location()));
+                }
+                _ => previous(info),
+            }
+        }));
+    });
+}
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;
