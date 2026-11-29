@@ -1173,6 +1173,42 @@ fn a_print_error_is_closed_only_by_a_print_report_with_a_code() {
     assert!(c.state.errors.is_empty() && c.unconfirmed.is_empty());
 }
 
+/// つなぎ直した直後の `print` の 10401(`用户发起`)は、確かめ直しも解消の根拠にもしない。切断前の 10107 や、
+/// 別のコードで開いていた print のエラーは未確認のまま元の発生番号を残し、同じ 10107 が届けば同じ番号で確かめられる
+/// (10401 で閉じて、次の 10107 を新しい発生番号で開き直さない)。
+#[test]
+fn a_print_user_pause_after_reconnecting_does_not_settle_an_unconfirmed_print_error() {
+    for code in [10107, 9] {
+        let mut c = collector_with_secrets();
+        apply(
+            &mut c,
+            json!({"type": "print", "action": "pause", "code": code, "msg": "Filament is runout"}),
+        );
+        let occ = c.state.errors[0].occurrence;
+        c.mark_unconfirmed();
+        c.begin_session(Redactor::without_secrets());
+        assert!(c.unconfirmed.contains(&occ));
+        // つなぎ直した直後の 10401: 届いたことは数えるが、閉じない・確かめたことにしない
+        for _ in 0..2 {
+            apply(
+                &mut c,
+                json!({"type": "print", "action": "pause", "code": 10401, "msg": "用户发起"}),
+            );
+            assert_eq!(c.state.errors.len(), 1, "code={code}");
+            assert_eq!(c.state.errors[0].occurrence, occ, "code={code}");
+            assert!(c.unconfirmed.contains(&occ), "未確認のまま code={code}");
+        }
+        // 同じコードが届けば、同じ発生番号のまま確かめられる(開き直さない)
+        apply(
+            &mut c,
+            json!({"type": "print", "action": "pause", "code": code, "msg": "Filament is runout"}),
+        );
+        assert_eq!(c.state.errors.len(), 1);
+        assert_eq!(c.state.errors[0].occurrence, occ, "code={code}");
+        assert!(c.unconfirmed.is_empty());
+    }
+}
+
 /// ジョブの失敗は、`project` を読めた `info` で確かめる・閉じる。`project` の無い `info` や `project: {}` では動かさない。
 #[test]
 fn a_failed_job_is_settled_only_by_an_info_whose_project_is_readable() {

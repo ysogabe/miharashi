@@ -619,6 +619,10 @@ impl ScreenManager {
     pub fn set_display_on(&mut self, on: bool, now: Instant) {
         if self.display_on != on {
             self.display_on = on;
+            // 点いたまま `tick` で枠に入った発生が、描かれる前に runtime に消灯されることがある(`PrinterAlerts` が戻す)
+            if let Some(p) = self.printer_alerts.as_mut() {
+                p.set_display_on(on);
+            }
             // 消灯・復帰をはさむと、GPU 側の重ね絵が最後に転送したものか分からない(描かずに戻ったフレームがある)
             self.top_valid = false;
             self.update_presentation(now);
@@ -789,6 +793,13 @@ impl ScreenManager {
         // プリンタの枠(地震・災害の枠が閉じたこの周期の値で決める)。見えるアラートが前の周期と違えば、
         // 描き直しと GPU の重ね絵の作り直しを求める。画面の `set_presentation` はそのあと(覆われがこの周期の値)
         self.update_printer_alerts(now);
+        // 焼き付き対策の演出中は描画が演出に回り、アラートが描かれない(キーやパネルのラベルは「閉じる」になり、見えない
+        // うちにキーで消せてしまう)。プリンタの枠が見えるようになった周期で演出を打ち切り、同じ周期にアラートを描く。
+        // 地震・災害の枠が出ているときの動きは変えない
+        if self.refreshing.is_some() && self.alert.is_none() && self.visible_alert().is_some() {
+            self.reset_refresh(now);
+            redraw = true;
+        }
         if self.visible_alert() != self.last_visible.as_ref() {
             self.last_visible = self.visible_alert().cloned();
             redraw = true;
@@ -842,6 +853,7 @@ impl ScreenManager {
             ..
         } = self;
         let visible = pick_visible(alert, printer_alerts);
+        mark_printer_drawn(alert, printer_alerts, visible);
         let mut ctx = RenderContext {
             canvas,
             text,
@@ -886,6 +898,7 @@ impl ScreenManager {
             ..
         } = self;
         let visible = pick_visible(alert, printer_alerts);
+        mark_printer_drawn(alert, printer_alerts, visible);
         let covered = visible.is_some() || menu.is_some();
         if !covered {
             *top = None;
@@ -1015,6 +1028,20 @@ fn pick_visible<'a>(
         .as_ref()
         .map(|(v, _)| v)
         .or_else(|| printer.as_ref().and_then(|p| p.visible()))
+}
+
+/// 見えるアラートがプリンタの枠なら、描いたことを帳簿に伝える(描く前に消灯・切断した発生を戻すため)。
+fn mark_printer_drawn(
+    alert: &Option<(AlertView, Instant)>,
+    printer: &Option<PrinterAlerts>,
+    visible: Option<&AlertView>,
+) {
+    if alert.is_none()
+        && visible.is_some()
+        && let Some(p) = printer
+    {
+        p.mark_drawn();
+    }
 }
 
 impl App for ScreenManager {

@@ -12,13 +12,13 @@ use crate::printer::report::{
     ApplyCtx, ErrorContext, ErrorSource, Outcome, PrinterError, PrinterState, Redactor, ReportKind,
     apply_report,
 };
-use crate::printer::view::{FILAMENT_RUNOUT_GUIDE, alert_view};
+use crate::printer::view::{Clock, FILAMENT_RUNOUT_GUIDE, alert_view, view_of};
 use crate::printer::{Link, LinkError, PrinterProvider, PrinterSnapshot, Shared};
 use crate::scene_check::{BASE_COLOR, Base, CheckScreen, Probe};
 use crate::screen::{App, Composite, GlScene, KeyPress, RenderContext, Screen, ScreenId, Top};
 use miharashi_render::alert::{self, AlertView};
 use miharashi_render::canvas::rgba;
-use miharashi_render::printer::PrinterAlertKind;
+use miharashi_render::printer::{CenterView, Phase, PrinterAlertKind};
 use miharashi_render::{Canvas, TextEngine};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -106,6 +106,15 @@ struct H {
 
 impl H {
     fn new(alert_len_secs: u64) -> Self {
+        Self::build(alert_len_secs, None)
+    }
+
+    /// 焼き付き対策(`cover` 画面を `every` ごとに演出)つき。
+    fn with_refresh(alert_len_secs: u64, every: Duration) -> Self {
+        Self::build(alert_len_secs, Some(every))
+    }
+
+    fn build(alert_len_secs: u64, refresh: Option<Duration>) -> Self {
         let covered: Rc<RefCell<Vec<bool>>> = Default::default();
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Shared::new();
@@ -124,6 +133,10 @@ impl H {
         .with_alerts(Some(rx))
         .with_early_provider(Box::new(PrinterProvider::new(shared.clone())))
         .with_printer_alerts(STALE_SECS);
+        let mgr = match refresh {
+            Some(every) => mgr.with_refresh(every, vec!["cover".to_string()]),
+            None => mgr,
+        };
         let mut h = Self {
             mgr,
             shared,
@@ -760,10 +773,10 @@ fn a_resolved_alert_goes_away_and_the_newest_pending_one_takes_its_place() {
 
 // ---- AC8: 切断 ----
 
-/// 切断したら全画面のアラートは消え、つながり直して確かめられたら続きとして扱う(同じ発生番号、回数は 2 度数えない)。
-/// 閉じたもの・抑えたものは、つなぎ直しても出ない。
+/// 切断したら全画面のアラートは消え、つながり直して確かめられたら続きとして扱う(同じ発生番号のまま。一度全画面に
+/// 描いたものは出し直さず、期限も延ばさない。回数も 2 度数えない)。閉じたもの・抑えたものも出ない。
 #[test]
-fn a_disconnect_clears_the_alert_and_the_same_occurrence_continues_after_reconnecting() {
+fn a_disconnect_clears_the_alert_and_the_same_occurrence_continues_without_reshowing() {
     let mut h = H::new(30 * 60);
     h.open(1, TEMP, 12011, "エラー");
     h.open(2, INFO, 7, "閉じるほう");
@@ -781,8 +794,8 @@ fn a_disconnect_clears_the_alert_and_the_same_occurrence_continues_after_reconne
     assert_eq!(h.visible(), None, "切断したら全画面のアラートは消える");
     assert_eq!(
         h.state_of(1),
-        Some(OccState::Pending),
-        "Pending に戻す(捨てない)"
+        Some(OccState::Dismissed),
+        "一度描いたものは同じ番号のまま持ち、全画面には戻さない"
     );
     assert_eq!(h.state_of(2), Some(OccState::Dismissed));
     assert!(!h.is_covered());
@@ -798,14 +811,46 @@ fn a_disconnect_clears_the_alert_and_the_same_occurrence_continues_after_reconne
     h.unconfirmed = [1, 2].into_iter().collect();
     h.tick_at(h.secs + 10);
     assert_eq!(h.visible(), None);
-    // 確かめられた → 同じ発生番号で続き。閉じたものは出さない
+    // 確かめられた → 同じ発生番号の続き。全画面は出し直さない(画面の中のカードだけ)
     h.unconfirmed.clear();
     h.tick_at(h.secs + 10);
-    assert_eq!(h.showing(), Some(1));
-    let want = h.printer_view(1);
-    h.assert_frames(Some(&want), true);
+    assert_eq!(h.visible(), None, "つなぎ直して確かめられても出し直さない");
+    assert!(!h.is_covered());
+    h.assert_frames(None, false);
+    assert_eq!(h.state_of(1), Some(OccState::Dismissed));
     assert_eq!(h.state_of(2), Some(OccState::Dismissed));
     assert_eq!(h.shown_len(), 2, "出し直しを 2 度数えない");
+    // 何分たっても出ない(期限も延びない)。続きのエラーが解消すれば覚えを捨てる
+    h.advance(3600);
+    assert_eq!(h.visible(), None);
+    h.close(1);
+    h.tick_at(h.secs + 10);
+    assert_eq!(h.state_of(1), None);
+}
+
+/// 一度も全画面に描いていない発生(地震・災害に隠れていた)は、切断のあと確かめられたら出せる。
+#[test]
+fn an_occurrence_that_was_never_drawn_is_shown_after_reconnecting() {
+    let mut h = H::new(30 * 60);
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(10);
+    // 地震に隠れて、描かれないうちに切断する(`Showing` のまま、枠は地震の下)
+    h.send_quake();
+    h.tick_at(20);
+    let quake = h.quake();
+    h.assert_frames(Some(&quake), true);
+    assert_eq!(h.showing(), Some(1));
+    h.mode = Mode::Offline;
+    h.tick_at(30);
+    assert_eq!(h.state_of(1), Some(OccState::Pending), "見られていない");
+    assert_eq!(h.shown_len(), 0, "回数も戻す");
+    // 地震を閉じ、つなぎ直して確かめられたら出る
+    assert!(h.key());
+    h.mode = Mode::Live;
+    h.tick_at(40);
+    let want = h.printer_view(1);
+    h.assert_frames(Some(&want), true);
+    assert_eq!(h.shown_len(), 1);
 }
 
 /// 切断のあと、つなぎ直しで確かめられなかった(閉じた)エラーは出ない。
@@ -845,14 +890,333 @@ fn stale_keeps_the_visible_alert_and_starts_nothing_new() {
     assert_eq!(h.visible().as_ref(), Some(&want));
     assert_eq!(
         h.state_of(2),
-        None,
-        "STALE の間は新しい発生を見つけない(確かめられていない)"
+        Some(OccState::Pending),
+        "STALE の間も新しい発生は見つけて覚える(出すのは鮮度が戻ってから)"
     );
-    // 受信が戻ると、新しいものは Pending になり、表示中が閉じたら出る
+    assert_eq!(
+        h.visible().as_ref(),
+        Some(&want),
+        "STALE の間は新しくは出さない"
+    );
+    // 受信が戻っても、表示中のものが続く。閉じたら新しいものが出る
     h.mode = Mode::Live;
     h.tick_at(h.secs + 10);
     assert_eq!(h.state_of(2), Some(OccState::Pending));
     assert_eq!(h.showing(), Some(1));
+}
+
+// ---- 上限の再判定・STALE・窓の境目 ----
+
+/// すでに 5 回出した状態で、別々の元から同じ周期に 2 件開くと、6 回目のあと、残りは枠に入れる直前の再判定で
+/// 上限に当たって抑えられる(7 回目にならない)。
+#[test]
+fn two_occurrences_opened_together_cannot_pass_the_hourly_limit() {
+    let mut h = H::new(30 * 60);
+    for (i, source) in [INFO, TEMP, BOX, PRINT, ACE].iter().enumerate() {
+        h.open(i as u64 + 1, *source, 10 + i as i64, "エラー");
+        h.tick_at(h.secs + 10);
+        assert_eq!(h.showing(), Some(i as u64 + 1));
+        assert!(h.key());
+        h.advance(50);
+    }
+    assert_eq!(h.shown_len(), 5);
+    // 同じ元の 5 分の規則を避けて、別々の元(INFO・TEMP)が同じ周期に開く。見つけた時点ではどちらも 5 回の中
+    h.advance(300);
+    h.open(6, INFO, 99, "6 回目になるほう");
+    h.open(7, TEMP, 98, "7 回目になりかけるほう");
+    h.tick_at(h.secs + 10);
+    assert_eq!(h.showing(), Some(7), "新しいほうが 6 回目");
+    assert_eq!(h.state_of(6), Some(OccState::Pending));
+    assert!(h.key());
+    h.tick_at(h.secs + 10);
+    assert_eq!(h.visible(), None, "残りは上限(6 回)を超えるので出さない");
+    assert_eq!(h.state_of(6), Some(OccState::Suppressed));
+    assert_eq!(h.shown_len(), 6);
+    h.advance(600);
+    assert_eq!(h.visible(), None);
+}
+
+/// STALE の間に起き直した同じ(元・コード)は、鮮度が戻ってから判定するのではなく、初めて見た時点で抑える。
+/// 終わりの記録は 5 分で消えるので、前の発生の終わりから 4 分 59 秒で起き、5 分 1 秒で `info` が戻っても出ない。
+#[test]
+fn a_restart_seen_during_stale_is_suppressed_when_it_is_first_seen() {
+    let mut h = H::new(30 * 60);
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(10);
+    assert!(h.key());
+    h.advance(590);
+    h.close(1);
+    h.tick_at(610);
+    assert_eq!(h.mgr.printer_alerts().map(|p| p.ends_len()), Some(1));
+    // 受信が止まる(最後の info は 610 秒)。終わり(610)から 299 秒後に同じ元・コードが開く
+    h.mode = Mode::Stale;
+    h.advance(289);
+    h.open(2, TEMP, 12011, "エラー");
+    h.advance(10);
+    assert_eq!(h.secs, 909);
+    assert_eq!(h.visible(), None, "STALE の間は新しくは出さない");
+    assert_eq!(
+        h.state_of(2),
+        Some(OccState::Suppressed),
+        "初めて見た時点で抑えを判定して覚える"
+    );
+    // 終わりから 301 秒で info が戻る(終わりの記録はもう無い)。それでも出ない
+    h.mode = Mode::Live;
+    h.tick_at(911);
+    assert_eq!(h.mgr.printer_alerts().map(|p| p.ends_len()), Some(0));
+    assert_eq!(h.visible(), None);
+    assert_eq!(h.state_of(2), Some(OccState::Suppressed));
+    h.advance(600);
+    assert_eq!(h.visible(), None);
+    assert_eq!(h.shown_len(), 1);
+
+    // 抑えに当たらない起き直しは、STALE の間 `Pending` で待ち、鮮度が戻ったら出る
+    let mut h = H::new(30 * 60);
+    h.mode = Mode::Stale;
+    h.advance(120);
+    h.open(1, TEMP, 12011, "エラー");
+    h.advance(10);
+    assert_eq!(h.visible(), None);
+    assert_eq!(h.state_of(1), Some(OccState::Pending));
+    h.mode = Mode::Live;
+    h.tick_at(h.secs + 10);
+    assert_eq!(h.showing(), Some(1));
+}
+
+/// 窓の境目ちょうど: 前の発生の終わり・同じ元の表示からの 5 分、全体の 1 時間は、ちょうどで明ける(手前は抑える)。
+#[test]
+fn the_five_minute_and_one_hour_windows_open_exactly_at_the_boundary() {
+    // 前の発生の終わりから 5 分(同じ元・コード)
+    for (gap, suppressed) in [(299, true), (300, false)] {
+        let mut h = H::new(30 * 60);
+        h.open(1, TEMP, 12011, "エラー");
+        h.tick_at(10);
+        assert!(h.key());
+        h.close(1);
+        h.tick_at(20);
+        h.open(2, TEMP, 12011, "エラー");
+        h.tick_at(20 + gap);
+        let want = if suppressed {
+            OccState::Suppressed
+        } else {
+            OccState::Showing { since: h.now() }
+        };
+        assert_eq!(h.state_of(2), Some(want), "終わりから {gap} 秒");
+    }
+    // 同じ元の表示から 5 分(コードは違う)
+    for (gap, suppressed) in [(299, true), (300, false)] {
+        let mut h = H::new(30 * 60);
+        h.open(1, PRINT, 100, "エラー");
+        h.tick_at(10);
+        assert!(h.key());
+        h.open(2, PRINT, 200, "別のコード");
+        h.tick_at(10 + gap);
+        let want = if suppressed {
+            OccState::Suppressed
+        } else {
+            OccState::Showing { since: h.now() }
+        };
+        assert_eq!(h.state_of(2), Some(want), "表示から {gap} 秒");
+    }
+    // 全体の 1 時間(最初の表示は 10 秒。6 回を 10 秒おきに出し、7 回目を最初の表示から 1 時間の手前・ちょうどに)
+    for (at, suppressed) in [(3609, true), (3610, false)] {
+        let mut h = H::new(30 * 60);
+        for (i, source) in [INFO, TEMP, BOX, PRINT, ACE, JOB].iter().enumerate() {
+            h.open(i as u64 + 1, *source, 10 + i as i64, "エラー");
+            h.tick_at(10 * (i as u64 + 1));
+            assert_eq!(h.showing(), Some(i as u64 + 1));
+            assert!(h.key());
+        }
+        assert_eq!(h.shown_len(), 6);
+        h.open(7, INFO, 99, "7 回目");
+        h.tick_at(at);
+        let want = if suppressed {
+            OccState::Suppressed
+        } else {
+            OccState::Showing { since: h.now() }
+        };
+        assert_eq!(h.state_of(7), Some(want), "最初の表示から {} 秒", at - 10);
+    }
+}
+
+// ---- 描く前の消灯 ----
+
+/// `app.tick` が点灯中として枠に入れた直後に、runtime が同じ周期で消灯することがある。一度も描かれていない枠は
+/// 見られていないので、未表示の `Pending`(回数も戻す)に戻り、点灯したら改めて出る。消灯中の枠は `visible_alert`
+/// から外れる。
+#[test]
+fn an_alert_turned_off_before_it_was_ever_drawn_returns_to_pending() {
+    let mut h = H::new(30 * 60);
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(10);
+    assert_eq!(h.showing(), Some(1), "tick は点灯中として枠に入れた");
+    assert_eq!(h.shown_len(), 1);
+    // 描く前に、runtime が消灯する
+    let now = h.now();
+    h.mgr.set_display_on(false, now);
+    assert_eq!(h.visible(), None, "消灯中の枠は見えるアラートから外す");
+    assert_eq!(h.state_of(1), Some(OccState::Pending));
+    assert_eq!(h.showing(), None);
+    assert_eq!(h.shown_len(), 0, "回数も戻す");
+    h.advance(3600);
+    assert_eq!(h.visible(), None, "消灯中は出さない(期限も進まない)");
+    assert_eq!(h.state_of(1), Some(OccState::Pending));
+    // 点灯したら出る(出し始めから数える)
+    let now = h.now();
+    h.mgr.set_display_on(true, now);
+    h.tick_at(h.secs + 10);
+    assert_eq!(h.state_of(1), Some(OccState::Showing { since: h.now() }));
+    let want = h.printer_view(1);
+    h.assert_frames(Some(&want), true);
+    assert_eq!(h.shown_len(), 1);
+}
+
+/// 一度描いたあとの消灯では、枠は残る(期限は進み、点灯で同じ枠が戻る)。消灯中は `visible_alert` から外れ、
+/// 見えない枠で巡回・キーのラベルが止まらない。
+#[test]
+fn an_alert_turned_off_after_it_was_drawn_is_kept_but_hidden_while_off() {
+    let mut h = H::new(30 * 60);
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(10);
+    let want = h.printer_view(1);
+    h.assert_frames(Some(&want), true);
+    let since = h.t0 + Duration::from_secs(10);
+    let now = h.now();
+    h.mgr.set_display_on(false, now);
+    assert_eq!(h.visible(), None);
+    assert_eq!(h.state_of(1), Some(OccState::Showing { since }));
+    // 消灯中のキーのラベルは「画面を点ける」で、アラートの「閉じる」ではない
+    let keys = App::panel_view(&h.mgr).expect("view").keys;
+    assert_eq!(keys.select, Some("画面を点ける"));
+    h.advance(120);
+    assert_eq!(h.state_of(1), Some(OccState::Showing { since }));
+    let now = h.now();
+    h.mgr.set_display_on(true, now);
+    h.tick_at(h.secs + 10);
+    assert_eq!(
+        h.state_of(1),
+        Some(OccState::Showing { since }),
+        "出し直さない"
+    );
+    h.assert_frames(Some(&want), true);
+}
+
+// ---- 焼き付き対策の演出 ----
+
+/// 焼き付き対策の演出中は描画が演出に回る。プリンタの枠が見えるようになった周期で演出を打ち切り、同じ周期にアラートを
+/// 描く(キーやパネルのラベルが「閉じる」になるのに、描かれていない、という状態を作らない)。地震・災害の演出中の
+/// 動きは変えない。
+#[test]
+fn a_printer_alert_ends_the_burn_in_effect_and_is_drawn_in_the_same_tick() {
+    let mut h = H::with_refresh(30 * 60, Duration::from_secs(60));
+    h.tick_at(70);
+    assert!(h.mgr.refreshing(), "演出が始まった");
+    h.open(1, TEMP, 12011, "エラー");
+    h.tick_at(71);
+    assert!(
+        !h.mgr.refreshing(),
+        "プリンタの枠が見えるようになった周期で打ち切る"
+    );
+    let want = h.printer_view(1);
+    assert_eq!(h.visible().as_ref(), Some(&want));
+    // 画面の下地は焼き付き対策で数 px ずれるので、縁を除いた内側が「下地 + アラート」と同じことを見る
+    let cpu = h.cpu();
+    let want_cpu = h.expect_cpu(Some(&want));
+    let margin = 40usize;
+    let (w, hh) = (SIZE.0 as usize, SIZE.1 as usize);
+    for y in margin..hh - margin {
+        let row = |d: &[u8]| d[(y * w + margin) * 4..(y * w + w - margin) * 4].to_vec();
+        assert!(
+            row(&cpu) == row(&want_cpu),
+            "同じ周期にアラートが描かれる(演出の絵ではない) y={y}"
+        );
+    }
+    let (kind, top) = h.gpu();
+    assert_eq!(kind, TopKind::Upload);
+    let want_top = h.expect_top(&want);
+    assert!(top.as_deref() == Some(&want_top[..]));
+    assert_eq!(h.state_of(1), Some(OccState::Showing { since: h.now() }));
+
+    // 地震・災害の演出中の動きは変えない(演出は続く。地震は演出が終わるまで描かれない、今までのまま)
+    let mut h = H::with_refresh(30 * 60, Duration::from_secs(60));
+    h.tick_at(70);
+    assert!(h.mgr.refreshing());
+    h.send_quake();
+    h.tick_at(71);
+    assert!(h.mgr.refreshing(), "地震では打ち切らない");
+}
+
+// ---- 実機の順番(POC-009 付録 B)の通し ----
+
+/// 付録 B の順(10107 → info pause = 1 → 10401 → resume 200 → info pause = 3 → resumed 200・start → pause = 0)を
+/// 通す。全画面は 10107 で 1 回出て、resume の 200 で閉じる。そのあと画面は「再開中」→「印刷中」に戻り、
+/// アラートはもう出ない。
+#[test]
+fn the_whole_filament_runout_sequence_ends_with_resuming_then_printing() {
+    let mut h = H::new(30 * 60);
+    let mut w = Wire::new();
+    let phase = |h: &H, w: &Wire| -> (bool, bool) {
+        let snap = PrinterSnapshot {
+            link: Link::Online,
+            last_info_at: Some(h.now()),
+            state: w.state.clone(),
+            ..PrinterSnapshot::initial()
+        };
+        let clock = Clock {
+            now: h.now(),
+            wall: chrono::Local::now(),
+        };
+        match view_of(&snap, &clock, STALE_SECS, CenterView::Plain, false).phase {
+            Phase::Printing(j) => (j.paused, j.resuming),
+            other => panic!("印刷中のはず: {other:?}"),
+        }
+    };
+    macro_rules! step {
+        ($h:expr, $w:expr, $v:expr) => {{
+            let a = $w.apply($v);
+            $h.state = $w.state.clone();
+            $h.tick_at($h.secs + 10);
+            a
+        }};
+    }
+    step!(h, w, project(0, "printing"));
+    step!(h, w, print_report("start", "printing", 200, "done"));
+    assert_eq!(h.visible(), None);
+    assert_eq!(phase(&h, &w), (false, false));
+    // 10107 → 全画面が出る
+    let a = step!(
+        h,
+        w,
+        print_report("pause", "paused", 10107, "Filament is runout")
+    );
+    let occurrence = a.opened[0];
+    let shown = h.visible().expect("フィラメント切れ");
+    h.assert_frames(Some(&shown), true);
+    step!(h, w, project(1, "paused"));
+    assert_eq!(phase(&h, &w), (true, false));
+    // 10401: 何も動かさない
+    step!(h, w, print_report("pause", "paused", 10401, "用户发起"));
+    assert_eq!(h.visible().as_ref(), Some(&shown));
+    assert_eq!(h.showing(), Some(occurrence));
+    // 再開(resume 200)→ 全画面が閉じる
+    let a = step!(h, w, print_report("resume", "resuming", 200, "done"));
+    assert_eq!(a.closed, [occurrence]);
+    h.assert_frames(None, true);
+    assert_eq!(h.state_of(occurrence), None);
+    // info pause = 3: 再開中。アラートは出ない
+    step!(h, w, project(3, "paused"));
+    assert_eq!(phase(&h, &w), (true, true), "再開中");
+    assert_eq!(h.visible(), None);
+    // resumed 200 → start → pause = 0: 印刷中
+    step!(h, w, print_report("resume", "resumed", 200, "done"));
+    step!(h, w, print_report("start", "printing", 200, "done"));
+    assert_eq!(h.visible(), None);
+    step!(h, w, project(0, "printing"));
+    assert_eq!(phase(&h, &w), (false, false), "印刷中に戻る");
+    assert!(w.state.errors.is_empty());
+    h.advance(600);
+    assert_eq!(h.visible(), None);
+    assert_eq!(h.shown_len(), 1, "全画面は 1 回だけ");
 }
 
 // ---- 実機のフィラメント切れ(POC-009 付録 B) ----

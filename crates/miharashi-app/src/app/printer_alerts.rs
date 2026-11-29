@@ -5,12 +5,17 @@
 //! エラーが続いていても、何分たっても同じ発生は出ない。枠(`slot`)に入るのは、確かめられている `Pending` の最新の
 //! 1 つ。地震・災害の枠とは別に持ち、どちらを見せるかは `ScreenManager::visible_alert` が決める。
 //!
+//! 切断・つなぎ直しでは、**一度全画面に描いた発生は出し直さない**(`Dismissed` にして同じ番号のまま持つ。画面の
+//! 中のカードだけが続く)。一度も描いていない発生(地震・災害に隠れていた・描く前に消灯した)は、確かめられたあとに
+//! 出せるよう `Pending` に戻し、回数の記録も戻す。
+//!
 //! 時計はこの帳簿の中で 1 つ(`update` に渡される周期の `now`)。キーで閉じたときの終わりの記録も、直近の周期の
 //! `now` で付ける(`Instant::now()` を混ぜると、5 分・1 時間の窓がずれる)。
 use crate::printer::PrinterSnapshot;
 use crate::printer::report::ErrorSource;
 use crate::printer::view::alert_view;
 use miharashi_render::alert::AlertView;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -39,8 +44,6 @@ struct Occ {
     state: OccState,
     source: ErrorSource,
     code: i64,
-    /// 回数(同じ元・全体)に数え済みか。切断で `Pending` に戻って出し直しても、2 度は数えない
-    counted: bool,
 }
 
 /// (元・コード)ごとの、前の発生の終わりの記録。
@@ -54,17 +57,21 @@ struct End {
 struct Slot {
     occurrence: u64,
     view: AlertView,
+    /// 一度でも画面に描かれたか(`mark_drawn`)。描く前に消灯・切断したら、見られていないので `Pending` に戻す
+    drawn: Cell<bool>,
 }
 
 pub struct PrinterAlerts {
     stale_secs: u64,
     occ: BTreeMap<u64, Occ>,
     ends: VecDeque<End>,
-    /// 全画面に出した時刻と元(1 時間分)
-    shown: VecDeque<(Instant, ErrorSource)>,
+    /// 全画面に出した時刻・元・発生(1 時間分)
+    shown: VecDeque<(Instant, ErrorSource, u64)>,
     slot: Option<Slot>,
     /// 直近の `update` の時刻
     now: Option<Instant>,
+    /// モニターが点いているか。消えている間、枠は `visible` から外す
+    display_on: bool,
 }
 
 impl PrinterAlerts {
@@ -76,12 +83,37 @@ impl PrinterAlerts {
             shown: VecDeque::new(),
             slot: None,
             now: None,
+            display_on: true,
         }
     }
 
-    /// いま全画面に出すプリンタのアラート(地震・災害との優先は呼び出し側)。
+    /// いま全画面に出すプリンタのアラート(地震・災害との優先は呼び出し側)。消灯中は見えないので出さない
+    /// (見えない枠で、巡回やキーのラベルが止まらないように)。
     pub fn visible(&self) -> Option<&AlertView> {
-        self.slot.as_ref().map(|s| &s.view)
+        self.slot
+            .as_ref()
+            .filter(|_| self.display_on)
+            .map(|s| &s.view)
+    }
+
+    /// 見えている枠を画面に描いた(CPU の `render`・GPU の `render_composite` が、見えるアラートがプリンタのときに呼ぶ)。
+    /// これ以降の切断・消灯では、その発生は「見られた」ものとして出し直さない。
+    pub fn mark_drawn(&self) {
+        if self.display_on
+            && let Some(slot) = &self.slot
+        {
+            slot.drawn.set(true);
+        }
+    }
+
+    /// モニターの点灯・消灯。`app.tick` が点灯中として枠に入れたあと、runtime が同じ周期のうちに消灯することがある。
+    /// 一度も描かれずに消灯した枠は、見られていないので `Pending`(回数も戻す)に戻し、点灯後に出し直す。
+    /// 描いたあとの消灯は枠を残す(期限は進む)。
+    pub fn set_display_on(&mut self, on: bool) {
+        self.display_on = on;
+        if !on {
+            self.release_undrawn();
+        }
     }
 
     /// 枠に入っている(表示中の)発生。
@@ -128,6 +160,34 @@ impl PrinterAlerts {
         }
     }
 
+    /// 枠を空ける。描いていなければ `Pending` に戻して全画面の回数も戻す(あとで出せる)。描いたあとなら `Dismissed`
+    /// (同じ番号のまま持ち、全画面には戻さない。終わりの記録は付けない: 閉じたのではなく、つながりが切れただけ)。
+    fn release_slot(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let Some(o) = self.occ.get_mut(&slot.occurrence) else {
+            return;
+        };
+        if !matches!(o.state, OccState::Showing { .. }) {
+            return;
+        }
+        if slot.drawn.get() {
+            o.state = OccState::Dismissed;
+        } else {
+            o.state = OccState::Pending;
+            let n = slot.occurrence;
+            self.shown.retain(|(_, _, shown)| *shown != n);
+        }
+    }
+
+    /// 描かれていない枠だけを空ける(消灯)。
+    fn release_undrawn(&mut self) {
+        if self.slot.as_ref().is_some_and(|s| !s.drawn.get()) {
+            self.release_slot();
+        }
+    }
+
     /// 終わりの記録は(元・コード)ごとに 1 つ。最大 32 件(古いものから捨てる)。
     fn record_end(&mut self, source: ErrorSource, code: i64, at: Instant) {
         self.ends
@@ -149,10 +209,11 @@ impl PrinterAlerts {
         alert_len: Duration,
     ) {
         self.now = Some(now);
+        self.display_on = display_on;
         self.ends
             .retain(|e| now.saturating_duration_since(e.at) < SAME_WINDOW);
         self.shown
-            .retain(|(t, _)| now.saturating_duration_since(*t) < GLOBAL_WINDOW);
+            .retain(|(t, _, _)| now.saturating_duration_since(*t) < GLOBAL_WINDOW);
         let Some(snap) = snap else {
             return;
         };
@@ -208,8 +269,33 @@ impl PrinterAlerts {
             }
         }
 
-        // 3. つながりと鮮度。STALE は何も動かさない(見えているものは残し、新しくは出さない)
+        // 3. 新しい発生(つながっていて、確かめ直し待ちでないもの)。**初めて見た時点**で、再発の抑えを判定して覚える。
+        //    STALE の間も見つける(終わりの記録は 5 分で消えるので、鮮度が戻るまで待つと抑えが外れる)。
+        //    全画面に出すのは、鮮度が戻って確かめられてから(下の 5)
         let online = matches!(snap.link, crate::printer::Link::Online);
+        if online {
+            for e in &snap.state.errors {
+                if self.occ.contains_key(&e.occurrence) || snap.unconfirmed.contains(&e.occurrence)
+                {
+                    continue;
+                }
+                let state = if self.suppressed(e.source, e.code, now) {
+                    OccState::Suppressed
+                } else {
+                    OccState::Pending
+                };
+                self.occ.insert(
+                    e.occurrence,
+                    Occ {
+                        state,
+                        source: e.source,
+                        code: e.code,
+                    },
+                );
+            }
+        }
+
+        // 4. つながりと鮮度。STALE は何も動かさない(見えているものは残し、新しくは出さない)
         if online && snap.is_stale(now, self.stale_secs) {
             return;
         }
@@ -219,57 +305,40 @@ impl PrinterAlerts {
             .map(|e| e.occurrence)
             .collect();
 
-        // 確かめられていない(切断・つなぎ直しの未確認)`Showing` は `Pending` に戻し、枠を空ける
-        for (n, o) in self.occ.iter_mut() {
-            if matches!(o.state, OccState::Showing { .. }) && !confirmed.contains(n) {
-                o.state = OccState::Pending;
-            }
-        }
+        // 確かめられていない(切断・つなぎ直しの未確認)枠は空ける。描いたものは `Dismissed` のまま持ち(つなぎ直して
+        // 確かめられても全画面には戻さない)、描いていないものは `Pending` に戻す
         if self
             .slot
             .as_ref()
             .is_some_and(|s| !confirmed.contains(&s.occurrence))
         {
-            self.slot = None;
+            self.release_slot();
         }
         if !online {
             return;
         }
 
-        // 4. 新しい発生(確かめられているものだけ)。抑えに当たれば `Suppressed`、そうでなければ `Pending`
-        for e in snap.confirmed_errors(now, self.stale_secs) {
-            if self.occ.contains_key(&e.occurrence) {
-                continue;
-            }
-            let state = if self.suppressed(e.source, e.code, now) {
-                OccState::Suppressed
-            } else {
-                OccState::Pending
-            };
-            self.occ.insert(
-                e.occurrence,
-                Occ {
-                    state,
-                    source: e.source,
-                    code: e.code,
-                    counted: false,
-                },
-            );
-        }
-
         // 5. 枠: 表示中の絵は原文の更新に追従する。空いていて、点灯中で、地震・災害の枠が無ければ、
-        //    確かめられている `Pending` の最新を入れる
+        //    確かめられている `Pending` の最新を入れる。入れる直前に、同じ元・全体の回数をもう一度確かめる
+        //    (同じ周期に 2 件開いたとき、片方を出したあとの回数で残りが上限を超えることがある)
         if self.slot.is_none() && display_on && !quake_active {
-            let next = self
+            while let Some((n, source)) = self
                 .occ
                 .iter()
                 .rev()
                 .find(|(n, o)| o.state == OccState::Pending && confirmed.contains(n))
-                .map(|(n, _)| *n);
-            if let Some(n) = next
-                && let Some(e) = open.get(&n)
+                .map(|(n, o)| (*n, o.source))
             {
-                self.show(e, now);
+                if self.over_limit(source, now) {
+                    if let Some(o) = self.occ.get_mut(&n) {
+                        o.state = OccState::Suppressed;
+                    }
+                    continue;
+                }
+                if let Some(e) = open.get(&n) {
+                    self.show(e, now);
+                }
+                break;
             }
         }
         if let Some(slot) = self.slot.as_mut()
@@ -288,13 +357,11 @@ impl PrinterAlerts {
             return;
         };
         o.state = OccState::Showing { since: now };
-        if !o.counted {
-            o.counted = true;
-            self.shown.push_back((now, o.source));
-        }
+        self.shown.push_back((now, o.source, occurrence));
         self.slot = Some(Slot {
             occurrence,
             view: AlertView::Printer(alert_view(e, true)),
+            drawn: Cell::new(false),
         });
     }
 
@@ -308,10 +375,16 @@ impl PrinterAlerts {
                 && e.code == code
                 && now.saturating_duration_since(e.at) < SAME_WINDOW
         });
+        recent_end || self.over_limit(source, now)
+    }
+
+    /// 全画面に出す回数の上限に当たるか(同じ元は 5 分に 1 回・全体で 1 時間に 6 回)。見つけたときと、枠に入れる
+    /// 直前の両方で確かめる。
+    fn over_limit(&self, source: ErrorSource, now: Instant) -> bool {
         let same_source = self
             .shown
             .iter()
-            .any(|(t, s)| *s == source && now.saturating_duration_since(*t) < SAME_WINDOW);
-        recent_end || same_source || self.shown.len() >= GLOBAL_MAX
+            .any(|(t, s, _)| *s == source && now.saturating_duration_since(*t) < SAME_WINDOW);
+        same_source || self.shown.len() >= GLOBAL_MAX
     }
 }

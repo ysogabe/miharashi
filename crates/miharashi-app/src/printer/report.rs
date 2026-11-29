@@ -731,7 +731,8 @@ pub struct Applied {
     /// このレポートで「いま開いている」と確かめられたエラーの発生番号(開いたものと、同じ元・同じコードの続き)。
     /// つなぎ直したあとの「未確認」を確かめるのに使う
     pub confirmed: Vec<u64>,
-    /// レポートの `code` が整数で読めた(エラーの開閉をその `code` で決められた)
+    /// レポートの `code` が整数で読めて、エラーの開閉をその `code` で決められた。`print` の 10401(`用户发起`)は
+    /// 開閉に使わないので、整数でも `false`(つなぎ直したあとの確かめ直し・解消の根拠にしない。受信の件数には数える)
     pub code_read: bool,
     /// `info` の `project` に、有効な `remain_time` があった(終了予定の基準の時刻を更新する)
     pub remain_read: bool,
@@ -1514,10 +1515,14 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
             // ジョブの正は `info.project` なので、エラーの `code` だけ見る。
             // 10401(`用户发起`)は一時停止の理由で、エラーではない(手で一時停止しても届く)。開かず、
             // 開いている 10107(フィラメント切れ)も閉じない・開き直さない(POC-009 付録 B)
+            let code = code.filter(|c| *c != PRINT_USER_PAUSE_CODE);
+            // 10401 は開閉の根拠にしない。`code_read` も立てず、`Collector::settle` が「print の code を読めた」として
+            // 切断前の 10107 や他の print のエラーを閉じないようにする
+            out.code_read = code.is_some();
             update_error(
                 state,
                 ErrorSource::Report(ReportKind::Print),
-                code.filter(|c| *c != PRINT_USER_PAUSE_CODE),
+                code,
                 &msg,
                 ctx,
                 &mut out,
@@ -3452,7 +3457,10 @@ mod tests {
         // 10401: 何も動かさない(開かない・閉じない・確かめたことにもしない)
         let a = applied(rig.apply(print_pause(10401, "用户发起")));
         assert!(a.opened.is_empty() && a.closed.is_empty() && a.confirmed.is_empty());
-        assert!(a.code_read, "コードは読めた(届いたことは数える)");
+        assert!(
+            !a.code_read,
+            "10401 は開閉の根拠にしない(確かめ直し・解消の根拠から外す)"
+        );
         assert_eq!(rig.state.errors, before, "発生番号・コード・原文はそのまま");
         // 再開の途中の info(pause = 3)でも動かさない
         let mut v = info_sample();
