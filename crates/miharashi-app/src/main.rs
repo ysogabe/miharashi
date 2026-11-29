@@ -19,9 +19,11 @@ mod home;
 mod notices;
 mod panel;
 mod photos;
+mod printer;
 mod quake;
 #[cfg(target_os = "linux")]
 mod runtime;
+mod safe_file;
 mod scene_check;
 mod screen;
 mod screen_power;
