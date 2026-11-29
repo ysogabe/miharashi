@@ -23,6 +23,7 @@
 | [操作パネルの設計](panel/DESIGN.md) | Echo Show 5 を手元の操作盤にする設計。接続方式の比較、API(§5.2)、段階 |
 | [管理ページの PRD](admin-web/prd.md) | ブラウザから画面の有効/無効と接続先を変え、キオスクを再起動する管理ページの要件と受け入れ条件([Issue #94](https://github.com/ysogabe/miharashi/issues/94)) |
 | [管理ページの設計書](admin-web/design.md) | 設定の上書き(`admin.toml`)、管理トークン、HTTP API、起動の印、`miharashi config-get`、安全面、テスト計画 |
+| [3D プリンタの印刷状況画面](printer/prd.md) | 3D プリンタ(Anycubic Kobra 3 + ACE Pro)の印刷状況を出す `printer` 画面の PRD と[設計書](printer/design.md)(つなぎ方、状態の型、エラーのアラート、3D、カメラ。[Issue #105](https://github.com/ysogabe/miharashi/issues/105))。つなぎ方の確認は [PoC-009](poc/POC-009.md) |
 | [LP 構成書](LP.md) | LP の役割、構成、載せる画像の約束、ローカルでの確認方法 |
 
 ## 検証記録

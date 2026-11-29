@@ -6,6 +6,8 @@
 
 パスはリポジトリの root から書く。`app/` は `crates/miharashi-app/src/`、`render/` は `crates/miharashi-render/src/` の略。
 
+2026-11-29: 実装(T1〜T7)と実機の確認(POC-009 付録 B)に合わせて直した。設計から変わったところは、該当の節に「実装で変えた」と添えてある。依存の表(「今の作り」)は調査した時点の値のまま残している。
+
 ## 今の作り(調査結果)
 
 | 項目 | 場所 | 要点 |
@@ -34,7 +36,7 @@
 | 取得の形 | daidai 型(worker → `Shared` → Provider → `World.printer`) | aircraft 型(画面が `Shared` を直接読む): アラートの判定に使う値も manager に渡したいので World に写すほうが揃う |
 | エラーの発生の判定 | worker がレポートを合成するときに、エラーごとに発生番号(`occurrence`)を付ける | Provider が周期ごとに集合を比べる: 周期の間の発生と、同じ元のコードの変化を見落とす |
 | エラーのアラート | manager に**プリンタ用の 2 つ目の枠**を足し、「いま見えるアラート」を 1 つの関数で決めて、描画・覆われ・巡回・キーのすべてがそれを見る。点灯の判断(`wants_screen`)だけは地震・災害の枠だけを見る | 地震と同じチャンネルに載せる: 1 枠・最新優先なので、地震を消したり消されたりし、点灯の判断にも入ってしまう |
-| 3D の読み込み | `zip`(deflate と無圧縮だけ)+ `roxmltree`(ノードの数の上限つき)。頂点は読み込みのスレッドで作っておく | 自前の ZIP 読み: 手間と穴が増える。quick-xml: ロックに無い |
+| 3D の読み込み | `zip`(deflate と無圧縮だけ)+ `quick-xml`(DOM を作らないイベントの読み方で、深さ・属性・要素の数を読みながら制限する)。ファイルはメモリの写しから読み、頂点は読み込みのスレッドで作っておく | 自前の ZIP 読み: 手間と穴が増える。roxmltree: 最初の案(DOM を作るので、確保量を読みながら抑えられない)。実装で quick-xml のストリームに変えた |
 | 3D の描画 | `needs_gl = false` の画面が、下地(サムネイルか元の案 2)を必ず描き、GL が使えるときだけ 3D を重ねる | cube の形(`needs_gl = true`): CPU の経路で巡回から外れ、GL の失敗で画面が空になる |
 | カメラ | `miharashi-video` に生の配信用の `LiveDecoder` を足す(形式を flv に固定、ホワイトリスト、寸法の上限、中断のコールバック、最後まで来たら終わる)。専用スレッドで読み、5 fps に間引いた RGBA を渡す。既定 `camera = "off"` | VA-API の `Decoder`: dmabuf は Canvas に載らない。既存の `CpuDecoder` をそのまま使う: 先頭に戻る・止められない・寸法の上限が無い |
 | 秘密 | 解析のときに捨てる。認証情報は worker の中だけ。エラー文は種類だけ | ログで伏せる: 漏れる経路が増える |
@@ -68,17 +70,23 @@ flowchart LR
 
 | ファイル | 中身 |
 |---|---|
-| `app/printer/mod.rs` | `start(cfg) -> Option<Started>`、worker の本体(`catch_unwind` で包む)、`PrinterProvider`、`PrinterSnapshot` |
+| `app/printer/mod.rs` | `start(cfg) -> Option<Started>`、`PrinterProvider`、`PrinterSnapshot`、`Shared`、`LinkError` |
+| `app/printer/worker.rs` | 取得の本体(つなぐ・待つ・やり直す。`catch_unwind` で包む)、`Wiring`(本番と試験の差し替え口)、panic の hook |
+| `app/printer/check.rs` | サブコマンド `printer-check`(同じ worker の部品を 1 回だけ回す) |
+| `app/printer/view.rs` | `PrinterSnapshot` から描画用の `PrinterView` を作る(時刻・「n 分前」・エラーのカードの内容)。秘密は元の状態に無いので、ここにも入らない |
+| `app/printer/sample.rs` | `png` の見本(偽のデータを本番と同じ `view_of` に通して描く) |
 | `app/printer/handshake.rs` | 探索の文書の検証(要る 4 つの鍵だけを持つ struct で受ける)、署名、AES-128-CBC の復号、宛先の照合、`BrokerCredentials`(`Debug` は伏せる) |
 | `app/printer/mqtt.rs` | MQTT 3.1.1 の符号化と、受けたバイトを溜めて 1 パケットずつ取り出す `Framer`。トピックは `Outgoing` から作る関数だけが組み立て、生の publish はこのモジュールの外から呼べない。rustls の接続(証明書は検証しない verifier はこのモジュールの中で非公開) |
 | `app/printer/report.rs` | レポートの解析(範囲の検査つき)と `PrinterState` への合成。エラーの開閉と発生番号 |
-| `app/printer/model3mf.rs` | .gcode.3mf の読み込み(上限つき)と、読み込みのスレッド |
+| `app/printer/model3mf.rs` | .gcode.3mf の読み込み(上限つき)と、読み込みのスレッド。照合用の名前 `ModelName` |
 | `app/printer/camera.rs` | カメラの希望の受け渡し、カメラのスレッドの起動・停止、最新のフレーム。`video` feature の無いビルドでは「使えない」を返すだけ |
-| `app/app/screens/printer.rs` | `PrinterScreen`、中央の候補(`CenterMode`)、`PrinterModelScene`(GlScene) |
+| `app/app/screens/printer.rs` | `PrinterScreen`、中央の候補(`CenterMode`) |
+| `app/app/screens/printer_model.rs` | `PrinterModelScene`(GlScene) |
+| `app/app/printer_alerts.rs` | manager のプリンタ用の枠(発生ごとの状態・抑え) |
 | `render/printer.rs` | `PrinterView`(描画に要る値だけ)、`printer_screen(c, t, &view)`、`printer_alert_card` |
 | `render/canvas.rs` | `stroke_arc`(弧)と `fill_round_rect`(角丸の塗り)を足す。daidai のクリップ用の角丸は今のまま残す |
 | `render/alert.rs` | `AlertView::Printer(PrinterAlertView)` を足し、`overlay` で振り分ける |
-| `crates/miharashi-video/src/lib.rs` | `LiveDecoder`(下の「カメラ」)と、ffmpeg のログを止める関数 |
+| `crates/miharashi-video/src/live.rs` | `LiveDecoder`(下の「カメラ」)と、ffmpeg のログを止める関数 `silence_logs` |
 | `app/token_file.rs` → `app/safe_file.rs` | `open_regular_nofollow` / `read_bounded` を、用途を問わない名前とエラーの型にして移す。`read_bounded` は上限を引数にする(token 側は今の 8192 を渡す)。token 側の `check_owner_and_mode` とエラーの文言(`TokenFileError::message`)は変えない |
 
 ### 取得の流れ(worker)
@@ -104,10 +112,17 @@ flowchart LR
 pub struct PrinterSnapshot {
     pub generation: u64,
     pub link: Link,                    // Connecting / Online / Offline { since, reason: LinkError }
+    pub disconnects: u64,              // 切断を公開した回数(manager が、切断をまたいだことを知る)
+    pub subscribed: bool,              // この接続で購読できた(「状態を待っています」の表示)
+    pub reached_subscribe: bool,       // 直近の試行が購読まで届いた(printer-check が出す)
     pub last_info_at: Option<Instant>, // STALE の判定に使う
+    pub first_info_at: Option<Instant>,// 最初の有効な info(printer-check の成否と経過時間)
+    pub remain_at: Option<Instant>,    // 残り時間を最後に更新した時刻(終了予定は「この時刻 + 残り」。描く時刻では動かさない)
     pub state: PrinterState,
+    pub unconfirmed: BTreeSet<u64>,    // つなぎ直したあと、まだ確かめられていないエラーの発生番号
     pub temps: TempHistory,            // worker が 10 秒ごとに残す 180 点(30 分)。つながらない間は残さない
     pub camera_present: bool,          // peripherie.camera == 1
+    pub report_counts: BTreeMap<ReportType, u32>, // 届いたレポートの種類ごとの数(printer-check が出す)
 }
 pub struct PrinterState {
     pub model_name: Option<String>, pub firmware: Option<String>,
@@ -116,8 +131,19 @@ pub struct PrinterState {
     pub nozzle: Temp, pub bed: Temp,   // 現在 / 目標
     pub ace: Vec<AceBox>,              // 箱は 4 つまで、id 順
     pub errors: Vec<PrinterError>,     // 開いているエラー(元ごとに 1 つ)
+    pub failed_job: Option<JobIdent>,  // 開いている JobFailed の元のジョブ(次のジョブの開始を確かめる)
 }
-pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrence: u64, opened_at: SystemTime }
+pub struct Job {
+    filename: Option<String>,          // 伏せたあと(表示用)
+    model_name: Option<ModelName>,     // 3D の照合専用(伏せる前に検証した最後の要素。Debug は伏せる。表示・ログ・stats に出さない)
+    state: Option<String>, state_kind: Option<JobState>, // 原文(掃除したもの)と、判定に使う種類
+    task_id: Option<i64>, print_status: Option<u8>, progress: Option<u8>,
+    curr_layer: Option<u32>, total_layers: Option<u32>, print_time_min: Option<u32>, remain_time_min: Option<u32>,
+    paused: bool, resuming: bool,      // resuming = info.project.pause が 3(再開の途中。paused も立てる)
+    end: Option<JobEnd>,               // None なら終わっていない
+}
+pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrence: u64, opened_at: SystemTime,
+                          at_open: ErrorContext } // at_open = 開いた時点のファイル名・進捗・層・温度(あとで変わっても、カードは発生時の値)
 ```
 
 - `LinkError` は種類だけ(`Unreachable` / `LanModeOff` / `Unsupported` / `Rejected` / `BadResponse` / `Tls` / `Mqtt` / `Timeout` / `Internal`)。宛先や受けた値を入れない(serde や ureq のエラー文も入れない)
@@ -128,6 +154,11 @@ pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrenc
   - FW は、欄全体が数字のかたまり 2〜3 個の版の形(`2.4`・`2.4.6`)のときだけ IPv4 の形の検査を外す。4 個以上(`2.4.6.7` など)は IPv4 と区別できないことがあるので検査を通し、当たれば「不明」(実機の Kobra 3 の `2.4.6.7` も「不明」になる)
 - 探索の文書、`info.urls`、`info.ip` は `PrinterState` に入れない
 - ジョブの終わりの判定(POC-009 §3.2): `state` が `finished` / `stopped` / `stoped` / `failed` / `canceled` / `cancelled`、または `print_status` が 2 / 3。`project = null` はジョブなし。`print_status` が 0 や不明なら前の値のまま
+- 実機で確かめたこと(POC-009 付録 B)
+  - 待機中は `info.state = "free"`、`info.project = null`(Kobra 3 で確かめた。待機中の `project` が `null` になるかという未決は、これで決まった)。印刷中は `busy`。印刷の終わりには `print`(`start`)の `state = "finished"` が届く
+  - `info.project.pause` は 0 / 1 のほかに **3**(再開の途中)をとる。3 は `Job::resuming` にして、一時停止に準じて出す(札だけ `RESUMING`)。2 は読まない
+  - ACE のスロットの `status`: 5 = 装填済み、**4 = 切れた**、**7 = 空**(抜いた直後は材質が空・色が 0,0,0)、2・1 = 給紙の途中(推測)。4 と 7 は画面で「切れ」「空」と出し、ほかは通常として材質・色を出す
+  - `status`(`workReport`)という種類のレポートが、問い合わせなしで届く(`state` の `free` / `busy`)。**読み捨てる**(`ReportType::Other` として件数だけ数え、状態には反映しない)。印刷中は `print` の `start`(`printing`、`code` 200)がおよそ 1 分ごとに届く
 - 3 つを分けて持つ: **つながり**(`Link`)、**値の鮮度**(最後の `info` からの時間)、**確かめられているエラー**(`Online` で STALE でない間に開いているもの)
 - **印刷中** = `Online` で STALE でなく、`job` があって終わっていない
 - 新しくつながり直したら、worker は開いているエラーを全部「未確認」にし、つながり直したあとのレポートで発生元ごとに確かめ直す。同じ元・同じコードで届けば、確かめられたエラーとして同じ発生番号のまま戻る。閉じる根拠は発生元ごとに決める
@@ -141,19 +172,23 @@ pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrenc
 |---|---|---|---|---|---|---|---|
 | 未取得(起動直後、まだ一度もつながっていない・初回の失敗を含む) | 接続中… | 「プリンタに接続しています」(失敗していれば「接続できません(種類)」) | 空 | — | true | なし | なし |
 | つながったが最初の `info` を待っている | 接続中… | 「状態を待っています」 | 空 | — | true | なし | なし |
-| 印刷中 | 進捗リング・残り・終了予定 | 候補の表示(R8) | ACE | 状態 | false | あり | あり |
+| 印刷中(一時停止・再開の途中を含む) | 進捗リング・残り・終了予定 | 候補の表示(R8) | ACE | PRINTING / PAUSED / RESUMING | false | あり | あり |
 | 待機中 | IDLE と前回の結果 | 前回のジョブ | ACE | IDLE | true | あり | なし |
-| 確かめられたエラーがある(印刷中・待機中のどちらでも) | その上にエラーのカード | | | ERROR | false | あり | カードを開いている間は 3D を止める |
-| STALE(`Online` のまま最後の `info` から `stale_secs`) | 最後の値を薄く | 最後の値を薄く(3D はサムネイルで止める) | 薄く | STALE・n 分前 | true | 新しくは出さない(見えているものは残す) | カメラは止める |
+| 確かめられたエラーがある(印刷中・待機中のどちらでも) | (そのまま) | 温度タイルの高さから下にエラーのカード(上のジョブ名のカードは見える) | (そのまま) | ERROR(畳むとヘッダ全体が赤い帯) | false | あり | カードを開いている間は 3D を止める |
+| STALE(`Online` のまま最後の `info` から `stale_secs`) | 最後の値を薄く | 最後の値を薄く(3D はサムネイルで止める) | 薄く | `STALE n 秒前`(1 分未満は秒、以上は `n 分前`) | true | 新しくは出さない(見えているものは残す) | カメラは止める |
 | 切断(一度取れたあと。STALE になっても同じ) | 最後の値を薄く | 「プリンタに接続できません(種類)」と最後に取れた時刻 | 薄く | OFFLINE | true | 消す(エラーは「未確認」としてカードを灰色で出す) | 止める |
 
 - 巡回: 起動時の最初の手順の選択でも `skip_if_empty && is_empty()` を見る(`manager.rs:294` の直し)。全部が飛ばす手順なら、巡回の状態を「まだ選んでいない」で作って今の画面のまま待ち、`tick_rotation` で後から巡回に入る(今は `return self` で巡回そのものを作らないので、そこを変える)。起動直後は World がまだ空なので、`aircraft`・`daidai` など取得に頼る画面も先頭なら飛ばされる。試験で押さえる
-- 1 周期の順番(`ScreenManager::tick`): (1) Provider の更新(`World.printer` を含む。今は画面の `tick` のあとなので、printer の Provider の取り込みと、プリンタのアラートの枠の更新を画面の `set_presentation` の前に行う)→ (2) アラートの枠の更新と `visible_alert` → (3) `set_presentation`(見えるアラートが替わったらこの周期で知らせる)→ (4) 巡回 → (5) 画面の `tick`。既存の写真フィードの Provider は今の位置(画面の `tick` のあと)のまま動かさない
+- 1 周期の順番(`ScreenManager::tick`。実装で、全画面の `observe` を足した): (1) early Provider の更新(`World.printer`。プリンタの Provider だけがここ。今は画面の `tick` のあとなので、printer の取り込みを周期の最初に移した)→ 各画面に GL の可否を渡し(`set_gl_ok`)、**全画面の `observe`**(`is_empty` と中央の候補を、この周期の `World` と `now` で決める。巡回の判定が 1 周期前の値を見ないように、巡回より前に行う)→ (2) 地震・災害の枠の更新と、プリンタのアラートの枠の更新・`visible_alert` → (3) `set_presentation`(見えるアラートが替わったらこの周期で知らせる)→ (4) 実測値と時計・巡回 → (5) 画面の `tick` → 残りの Provider(写真フィード・T3 Agent・だいだい。今の位置のまま動かさない)。`Screen::observe` は既定で何もしないので、ほかの画面の動きは変わらない
 
 ### エラーとアラート
 
 - エラーの元(`ErrorSource`): レポートの種類(`info` / `tempature` / `multiColorBox` / `print`)、ACE の `feed_status.code`、ジョブの `failed`
 - 開く: その元のレポートの `code` が整数で 0 / 200 以外。閉じる: 同じ元から 0 / 200 が届く(資料 Q4)。ジョブの `failed` は次のジョブが始まるか `project = null` で閉じる。真偽値や整数でない `code` は無いものとして扱う。同じ元でコードが変わったら、閉じて新しい発生として開く(発生番号が進む)
+- **実機のフィラメント切れ(POC-009 付録 B)**: 切れは ACE の `feed_status` ではなく、`print` の `code` **10107**(`Filament is runout`、`action = pause`)で届く(`feed_status.code` は 200 のまま)。ふつうの規則で開き(元は `print`)、見出しだけ専用にする(下の「アラートの絵」)。再開の `print` `resume`(`code` 200)が同じ元の 200 として届いて閉じる
+  - 10107 の 1 秒後に、`print` の `code` **10401**(`msg` が `用户发起` = 「ユーザーが行った」)が続く。**一時停止の理由**で、手で一時停止したときも届くはずなので、**エラーとして扱わない**: 開かず、開いている 10107 を閉じず(閉じると 10401 を開き直してしまう)、「`print` の `code` を読めた」ことにもしない(つなぎ直しの確かめ直しや解消の根拠に使わない)。10401 を除くのは `print` の元だけで、`info` の 10401 は普通のコードとして扱う
+  - スロットの `status` 4(切れた)・7(空)は、エラーではなく右カラムのスロットの表示で出す(「切れ」「空」)
+  - `info.project.pause` の 3(再開の途中)は、エラーではない。札だけ `RESUMING`
 - 発生番号は worker が 1 から振る(プロセスの中で単調増加、`catch_unwind` でも戻さない)。周期の間に開いて閉じたもの(Provider に一度も写らなかったもの)は出さない(画面に写る前に解消したものは知らせなくてよい、とする)
 - manager は、確かめられていて開いている発生ごとに状態を持つ: `printer_occ: BTreeMap<occurrence, OccState>`。`OccState` は `Pending`(まだ出していない)/ `Showing { since }` / `Dismissed`(キー・パネル・期限で閉じた)/ `Suppressed`(抑えたので出さない)。**その発生が開いている間は覚えておき**、閉じたら(`World.printer` から消えたら)捨てる。だから、キーで閉じたエラーが続いていても、何分たっても同じ発生は出ない
 - 新しい発生を見つけたら、次のどれかに当たれば `Suppressed`、そうでなければ `Pending` にする(抑えられた発生は、抑える期間が明けても出さない)
@@ -168,33 +203,41 @@ pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrenc
   - `wants_screen()` は地震・災害の枠だけを見る(今のまま)
   - 地震・災害が来てもプリンタの枠は消さない。地震・災害が閉じたとき、期限内でエラーが続いていればプリンタの枠が見えるようになる
   - 通常のキーは見えている枠だけを閉じ、操作パネルからの画面の選択は表示中の両方の枠(地震・災害とプリンタ)を閉じる
-- アラートの絵(`AlertView::Printer`): 暗幕 + 赤枠のカード。見出し(元ごとの日本語: 「プリンタのエラー」「ACE のエラー」「印刷に失敗しました」)、コード、プリンタの原文(`report.rs` で掃除して伏せたもの。描くときはさらに 120 文字で切る)、発生時刻、そのときのファイル名・進捗・レイヤー、ノズル・ベッドの温度
-- `printer` 画面の中: 確かめられたエラーが開いている間は同じカードを中央に重ね続ける(`printer_alert_card` を共有)。`5` キーで上端の赤い帯に畳む。新しい発生番号で開き直す。カードを開いている間は中央の 3D を止め(`Composite::Gl` を返さず下地だけ)、カードが 3D に隠れないようにする。映像はカードの下の下地に描くので、CPU と GPU のどちらでもカードが上になる
+- アラートの絵(`AlertView::Printer`): 暗幕 + 赤枠のカード。見出し(元ごとの日本語: 「プリンタのエラー」「ACE のエラー」「印刷に失敗しました」。`print` の `code` 10107 は専用の「フィラメント切れ」で、案内文「フィラメントが切れました。交換して再開してください」を付ける)、コード、プリンタの原文(`report.rs` で掃除して伏せたもの。描くときはさらに 120 文字で切る)、発生時刻、そのときのファイル名・進捗・レイヤー、ノズル・ベッドの温度
+- `printer` 画面の中: 確かめられたエラーが開いている間は同じカードを中央に重ね続ける(`printer_alert_card` を共有)。カードの位置は、温度タイルの高さから下(ジョブ名のカードの下から、カラムの下端まで。カードの後ろの四角は背景で塗って、下のタイルの縁が丸い角から覗かないようにする)。`5` キーで畳むと、**ヘッダ全体が暗い赤の帯になって**、見出し・コード・原文の 1 行と時計を出す(別の帯を足さない。畳めるのは確かめられたエラーだけで、切断中の「未確認」は灰色のカードのまま)。新しい発生番号で開き直す。カードを開いている間は中央の 3D を止め(`Composite::Gl` を返さず下地だけ)、カードが 3D に隠れないようにする。映像はカードの下の下地に描くので、CPU と GPU のどちらでもカードが上になる
 
 ### 画面(`PrinterScreen`)
 
 - 2560×1080 の配分: 左 24%(進捗リング)/ 中央 46% / 右 30%(ACE)。上 72px はヘッダ。高さは `photo_layout::scale(h)` で合わせ、幅は `c.width()` から割る。1920×1080 では中央の文字を縮め、ファイル名は末尾を「…」で切る。枠の計算は純粋な関数にして、両方の解像度で重ならないことを単体テストで確かめる
-- 中央の候補(`CenterMode`)は `fn candidates(&self) -> Vec<CenterMode>` の 1 か所で作り、描画・`5` キー・ラベル・`page()` が共有する。候補は前から `Camera`(`camera = "auto"`、`video` 付きのビルド、`camera_present`、印刷中、30 秒の失敗の待ちでない)、`Model`(3D かサムネイルが読めている、印刷中)、`Plain`(いつも)
-  - 選んでいるものが候補から消えたら、次の候補に移る。手で選んでいなければ、前の候補が戻ってきたときにそちらへ戻る。手で選んだあとは、そのジョブの間は手の選択を守る(候補から消えたときだけ移る)
-  - `Plain`: ジョブ名のカード → 温度 2 タイル → 30 分の温度グラフ(大、`line_chart_ex`)
-  - `Camera` / `Model`: 上 62% に映像か 3D、下にジョブ名と温度を 1 行に詰めた帯。映像の最初の 1 枚が届くまでは枠に「カメラに接続しています」
+- 中央の候補(`CenterMode`)は `fn candidates(&self) -> Vec<CenterMode>` の 1 か所で作り、描画・`5` キー・ラベル・`page()` が共有する。`observe` が毎周期作り直す。候補は前から `Camera`(`camera = "auto"`、`video` 付きのビルド、`camera_present`、印刷中、30 秒の失敗の待ちでない)、`Model`(3D かサムネイルが読めている、印刷中。**3D だけでサムネイルの無いモデルは、GL が使えないときは候補に入れない**)、`Plain`(いつも)
+  - GL の可否は `Screen::set_gl_ok`(manager が周期の最初と、可否が変わったときに渡す)で知る。最初は偽に倒してある(CPU で起動したとき、`Model` の候補が一瞬も立たない)。可否が変わったら、次の `observe` を待たずに候補を作り直す(キー入力は `tick` より先に届くので、`page()`・ラベル・`5` キーに古い候補を残さない)
+  - 選んでいるものが候補から消えたら、次の候補に移る。手で選んでいなければ、前の候補が戻ってきたときにそちらへ戻る。手で選んだあとは、そのジョブの間は手の選択を守る(候補から消えたときだけ移る。切断・STALE は同じジョブのまま)
+  - STALE のときは印刷中ではないが、直前に `Model` を出していてサムネイルがあれば、サムネイルで止めた `Model` を 1 つだけ候補に残す(切替は出ない)。カメラは止める。サムネイルが無ければ `Plain`
+  - `Plain`: ジョブ名のカード(高さ 172)→ 温度 2 タイル(高さ 160)→ 温度グラフ(残りの高さ)。グラフは `chart::timed_chart` で、横軸が **30 分の時間**(右端が今、左端が 30 分前。worker の点の間が 40 秒を超えて空いたら、そこで線を切る)、ノズルとベッドの 2 本。点は worker が 10 秒ごとに残した 180 点
+  - `Camera` / `Model`: 上 62% に映像か 3D(枠の隅に「カメラ」「3D」「サムネイル」)、下にジョブ名と温度を 1 行に詰めた帯(高さ 100)、**その下に小さな温度グラフ**(`Plain` と同じ `timed_chart`。残りの高さが小さければ描かない)。映像の最初の 1 枚が届くまでは枠に「カメラに接続しています」
+  - 右カラム(ACE): 表示するのは **1 箱**(給紙中のスロットがある箱、無ければ最初の箱)の 4 スロットで、箱の温度と乾燥中の残り時間を添える。スロットの `status` 4 は「切れ」(赤)、7 は「空」。乾燥中の判定は `drying.status != 0` で、値の意味は資料に無い推測
 - `5` キーの優先順: (1) 全画面のアラートが見えていれば、どのキーも閉じる(manager の今の動き) (2) 画面の中のエラーのカードを開いていれば、畳む(ラベル「たたむ」) (3) 候補が 2 つ以上なら次の候補へ(ラベル「切替」) (4) それ以外はラベルなし・何もしない
-- `tick` は 1 秒ごとに描き直し(数字と時計)。3D は 10 fps、映像は 5 fps の `frame_interval`。見えていない・覆われている・消灯中は 3D と映像を止める
-- `stats`(journal の stats 行): `printer_link`(種類だけ)と `printer_center`。管理ページには出さない
+- 出すものが無いか(`is_empty`)は `observe` が決める。見えていないときも毎周期決め(STALE は時間で変わるので、世代が同じでも)、巡回の判定がこの周期の値を見る
+- `tick` は 1 秒ごとに描き直し(数字と時計)。値を作り直すのは 1 秒ごとと、状態・キーですぐ知らせる変化のとき(鮮度・つながり・エラーの開閉・ジョブの替わり・一時停止・中央の候補・モデルの読み込み・映像の新しい 1 枚)で、前に描いたものと違うときだけ再描画を求める。3D は 10 fps、映像は 5 fps の `frame_interval`。見えていない・覆われている・消灯中は 3D と映像を止める
+- `stats`(journal の stats 行): `printer_link`(種類だけ)と `printer_center`。`Screen::stats` ではなく **`Screen::stats_tail`**(行の末尾)に出す。`tools/soak_summary.py` は `photo`・`aircraft`・`feed`・`cpu` の並びを前提にするので、位置に入れると並びが崩れるため。管理ページには出さない
+- `page()` は、ほかの画面(`OVERVIEW` / `DETAILS`)と同じ大文字(`CAMERA` / `MODEL` / `PLAIN`)で返す。操作パネルにはそのまま出て、journal の stats 行の `page=` には manager が小文字にして出す
 
 ### 3D(`model3mf.rs` と `PrinterModelScene`)
 
-- 探す: `job.filename` の最後の `/` より後ろだけを使う。空・NUL を含む・先頭が `.`・`..` を含む・255 バイトを超える・`[A-Za-z0-9 ._()+-]` と日本語(ひらがな・カタカナ・CJK 統合漢字・全角の英数と記号の Unicode の範囲)以外の文字を含むなら探さない。`model_dir` の直下(下の階層は見ない)で同じ名前、無ければ拡張子を `.gcode.3mf` / `.3mf` に替えた名前を探す
+- 探す(`candidate_names`): `job.filename` の最後の `/` より後ろだけを使う。空・NUL を含む・先頭が `.`・`..` を含む・255 バイトを超える・`[A-Za-z0-9 ._()+-]` と日本語(ひらがな・カタカナ・CJK 統合漢字・全角の英数と記号の Unicode の範囲)以外の文字を含むなら探さない。`model_dir` の直下(下の階層は見ない)で、次の順に探す
+  - **候補名の規則(実装で変えた)**: 報告された名前が `.gcode.3mf` / `.3mf`(大文字小文字を区別しない)なら、**同じ名前を先に**、もう 1 つの 3MF の名前を後に。`.gcode`(や拡張子なし)なら、**`.gcode` そのものは開かず**、`.gcode.3mf` → `.3mf` の順(`.gcode` が並んで置かれていても、テキストの `.gcode` を ZIP として読まない)
+  - **照合用の名前 `ModelName`(実装で変えた)**: 表示・ログ用の `filename` は `report.rs` で `***` に伏せるので、長い実機の名前の照合には使えない。そこで、伏せる前の `filename` から、上の規則を通した最後の要素だけを `ModelName` として `Job::model_name` に残す。`Debug` は中身を出さず、`Display`・`Serialize` を持たず、取り出すのは `ModelLink::request` だけ。表示・ログ・stats・パネルには出ない
 - 開く: `safe_file::open_regular_nofollow`(リンクをたどらない・FIFO で止まらない・通常のファイルだけ)で開き、同じ FD から読む。`fstat` の大きさで 200 MiB までを先に確かめる
-- ZIP の上限: 項目の数 1 万まで(zip crate に渡す前に、ファイルの末尾の EOCD の件数で確かめる)。読むのは無圧縮と deflate だけ(暗号化された項目は読まない)。展開後の大きさは**実際に読んだバイト**で数える(XML の項目 1 つ 64 MiB、合計 256 MiB、PNG 8 MiB)。zip crate の版は固定し、`cargo audit` を通すことを PR に書く
-- XML: roxmltree を `ParsingOptions { allow_dtd: false, nodes_limit: 2_000_000 }` で使う。読むのは `3D/3dmodel.model` の `<build><item>`(`transform`)と、`<components>` が指す `3D/Objects/*.model` の `<mesh>`。`.model` は 1 つずつパースし、頂点と三角形を取り出したら Document を捨てる。`p:path` は ZIP の中の名前として照合するだけ。components の深さは 4 まで、たどったものを集合で持って循環を拒否する。頂点の番号は頂点の数の範囲内、座標と行列は有限の値だけ
-- 三角形の上限は、参照を展開した**あとの数**で 30 万まで(位置と法線で約 22 MB)。読んでいる途中でも `<triangle>` の数が上限を超えたら打ち切る。超えたら 3D はあきらめる(サムネイルがあればサムネイル、無ければ元の案 2)
-- 1 回の読み込みのメモリの見積もり: XML の項目のバイト列 64 MiB + roxmltree の Document(ノード 200 万で数百 MB を超えないよう、上限で打ち切る)+ 頂点 22 MB + サムネイル 16 MB。読み込みは 1 本だけなので、同時に 2 つは持たない
-- 読めなかったときの戻り先: ファイルが無い・名前が規則に合わない・開けない・ZIP が壊れている・項目の数の上限超え → 元の案 2。3MF の XML だけ読めない・三角形の上限超え・循環・範囲外の番号・NaN → サムネイルが読めればサムネイル、無ければ元の案 2。サムネイルだけ壊れている → 3D だけ(GL が無ければ元の案 2)
+- **メモリの写し(実装で変えた)**: その大きさだけを、同じ FD から**1 回で**メモリに読む(確保は大きさちょうど。途中で大きさが変わっていたら拒否)。EOCD・中央ディレクトリの検査も、zip crate への入力(`Cursor<&[u8]>`)も、そのバイト列だけを使う。ファイルはその後読まないので、同じ inode への書き込みで、検査と読み取りの間がずれない
+- ZIP の上限: 項目の数 1 万まで(末尾の EOCD を自分で検証して、中央ディレクトリの実際のレコードを数え、件数と一致させる。ZIP64 は拒否。検証した 1 つのディレクトリだけを zip crate に渡す)。ローカルヘッダと中央ディレクトリの整合(名前・方式・大きさ・重複)も確かめる。読むのは無圧縮と deflate だけ(暗号化された項目は読まない)。展開後の大きさは**実際に読んだバイト**で数える(XML の項目 1 つ 64 MiB、合計 256 MiB、PNG 8 MiB)。zip crate の版は固定し(`=9.9.0`)、`cargo audit` を通すことを PR に書く
+- **XML は quick-xml のストリーム(実装で変えた。roxmltree はやめた)**: DOM を作らず、イベントを 1 つずつ読む。DOCTYPE は拒否する。深さ(32)・要素の数(合計 200 万)・属性の数(1 つの要素 64、全体 800 万)・読む属性値の長さ(4096。実体と数値文字参照を解決する前と後の両方)・頂点の数(合計 100 万)・参照の数(2 万)を、読みながら制限する。読むのは `3D/3dmodel.model` の `<build><item>`(`transform` は 12 個の数と、余分の有無だけ)と、`<components>` が指す `3D/Objects/*.model` の `<mesh>`。`.model` は 1 つずつ読み、頂点と三角形だけを残して捨てる。`p:path` は ZIP の中の名前として照合するだけ。components の深さは 4 まで、たどったものを集合で持って循環を拒否する。頂点の番号は頂点の数の範囲内、座標と行列は有限の値だけ
+- 三角形の上限は、参照を展開した**あとの数**で 30 万まで(位置と法線で約 22 MB)。三角形ごとに必要な頂点だけを変換する(使わない頂点は触らない)。読んでいる途中でも `<triangle>` の数が上限を超えたら打ち切る。超えたら 3D はあきらめる(サムネイルがあればサムネイル、無ければ元の案 2)
+- **1 回の読み込みのメモリの見積もり(実装で変えた)**: 約 **300〜350 MiB**。内訳は、ファイルのメモリの写し 200 MiB(上限いっぱいのとき)+ XML の項目 1 つ 64 MiB + 頂点 約 22 MB + サムネイルのデコード(デコーダの確保は 32 MiB まで)と、中央の枠の大きさに縮めたもの(約 16 MB)。XML は DOM を持たないので、roxmltree の Document の分(ノード 200 万で数百 MB になりうる)は無い。読み込みは 1 本だけなので、同時に 2 つは持たない。実測ではなく見積もり。写しは読み終えたら捨てるので、画面に残るのは頂点とサムネイルだけ
+- 読めなかったときの戻り先: ファイルが無い・名前が規則に合わない・開けない・ZIP が壊れている・項目の数の上限超え → 元の案 2。3MF の XML だけ読めない・三角形の上限超え・循環・範囲外の番号・NaN → サムネイルが読めればサムネイル、無ければ元の案 2。サムネイルだけ壊れている → 3D だけ(GL が無ければ元の案 2)。STALE のときは、3D を止めてサムネイルだけを出す(サムネイルが無ければ元の案 2)
 - サムネイル: `Metadata/plate_1.png`(無ければ `Metadata/thumbnail.png`)。PNG の IHDR を先に読んで、幅・高さ 2048 以下を確かめてからデコードし、中央の枠の大きさに縮めておく
 - 読むのは `printer-model` スレッド 1 本。ファイル名が変わったときに要求を置き、待っている要求は最新の 1 件だけ残す。1 回の読み込みは `catch_unwind` で包み、panic したらその回を「読めない」にしてスレッドは続ける。結果は `Arc<ModelData { vertices: Vec<f32>(位置 + 面の法線), bbox, thumbnail: Option<Pixmap>, id }>`
 - 描画: 画面が `PrinterModelScene` を 1 つ持ち、`gl_scene()` から返す。cube と同じ形のシェーダ(位置と法線、陰影つき)。ゆっくり回す(1 周 60 秒)。`cut_z = min_z + 高さ × clamp(curr_layer / total_layers, 0, 1)`(`total_layers = 0` なら全部を薄く)。`cut_z` より下は給紙中のスロットの色、上は半透明の灰色
-- GL の資源: `ModelData.id` が変わったら、次の `draw` で古いバッファを消してから新しいものを転送する。ジョブが終わってモデルが無くなると `Composite::Gl` を返さなくなり `draw` は呼ばれないので、古いバッファ(最大で約 22 MB)は次のモデルの転送の前か、画面の `release`(終了時)で消す、という契約にする。GL が失敗したら manager がその画面の GL を止める(`manager.rs:234`)ので、下地(サムネイル)だけが残る
+- GL の資源: `ModelData.id` が変わったら、次の `draw` で古いバッファを消してから新しいものを転送する。ジョブが終わってモデルが無くなると `Composite::Gl` を返さなくなり `draw` は呼ばれないので、古いバッファ(最大で約 22 MB)は次のモデルの転送の前か、画面の `release`(終了時)で消す、という契約にする。GL が失敗したら manager がその画面の GL を止める(`manager.rs:234`)ので、下地(サムネイル)だけが残る。manager は GL の可否を `Screen::set_gl_ok` で画面に知らせ、画面は 3D だけのモデル(サムネイルなし)を候補に残すかの判断に使う(描き分け・巡回・重ね絵は今までどおり manager が決める。[Screen Plugin v2 §6.1](../DESIGN-screen-plugin-v2.md))
 - 下地: `render_composite` は、いつも下地(サムネイルがあればそれ、無ければ Plain と同じ中身)を描いた Canvas を `base` にして、GL が使えるときだけ `Composite::Gl` で 3D を中央の枠に重ねる。CPU の経路では下地だけ
 
 ### カメラ(`camera.rs` と `LiveDecoder`)
@@ -203,16 +246,17 @@ pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrenc
 - `camera = "auto"` で、候補 `Camera` を選んでいて、`visible && display_on && !covered` のとき、画面は毎周期 `CameraWant { on: true, at: Instant }` を置く(最新の希望 1 つだけを持つ共有値。描画のスレッドは待たない)。条件が崩れたら `on: false`。`at` から 3 秒更新が無ければ `off` とみなす(画面が描かれなくなった場合)
 - 映像の読み取りと MQTT のコマンドは別々の状態で持つ(worker が両方を持つ)
   - **映像**: `Idle` → `Running { session }` → `Stopping { session }` → `Idle`。希望が `off` になったら、すぐに止める印を立て(中断のコールバックで読み取りが戻る)、最新のフレームを捨てる。生きている映像のスレッドは最大 1 本で、前のスレッドが終わった(`is_finished`)のを見てから次を起こす。`join` はしない。セッションの番号で、古いスレッドが渡したフレームは捨てる
-  - **コマンド**: 最後に送ったもの(`Start` / `Stop` / なし)と時刻を持つ。希望が `on` のまま 2 秒続き、最後に送ったものが `Start` でなければ `CameraStart` を送り、映像を起こす。希望が `off` になり、最後に送ったものが `Start` なら `CameraStop` を送る。コマンドの間は 10 秒以上あけ、間に希望が変わったら最後のものだけ送る(映像の停止は待たずにすぐ行う)
+  - **コマンド**: 最後に送ったもの(`Nothing` / `Start` / `Stop` / `Unknown`)と時刻を持つ。**`camera_present`(`peripherie.camera == 1`)のときだけ**、そして購読できているときだけ送る(カメラの無いプリンタには、何があってもコマンドを送らない)。希望が `on` のまま 2 秒続き、最後に送ったものが `Start` でなければ `CameraStart` を送り、映像を起こす。希望が `off` になり、最後に送ったものが `Start`(か `Unknown`)なら `CameraStop` を送る。コマンドの間は 10 秒以上あけ、間に希望が変わったら最後のものだけ送る(映像の停止は待たずにすぐ行う)
   - 映像が失敗したら(下)、映像は `Idle`、候補から 30 秒外し、`CameraStop` を送る(上の間隔の決まりに従う)
-  - MQTT が切れたら、映像を止め、コマンドの状態を「わからない」にする。つながり直した直後に希望が `on` でなければ `CameraStop` を 1 回送る(プリンタが配信を続けていた場合の後始末)。`on` なら 2 秒のためから始める
+  - MQTT が切れたら、映像を止める。**`Start` を送ったままで切れたときだけ**、コマンドの状態を「わからない」(`Unknown`)にする(`Nothing` や `Stop` 済みなら、そのまま。カメラの無い・使っていないプリンタに、つなぎ直すたびにコマンドを送らない)。つなぎ直した直後に希望が `on` でなければ、`Unknown` のときだけ `CameraStop` を 1 回送る(プリンタが配信を続けていた場合の後始末)。`on` なら 2 秒のためから始める
 - 開始のコマンド: `{"type":"video","action":"startCapture","timestamp":<ms>,"msgid":<uuid>,"data":{}}` を `…/web/printer/<modelId>/<deviceId>/video` へ。停止は `stopCapture`。**この形は公開資料に無く、実機で確かめていない**。応答に URL が入っていても使わない
-- `LiveDecoder::open(url, opts)`: URL は `http://<その周期の IP>:18088/flv` に固定(`rtspUrl` は使わない)
+- `LiveDecoder::open(ip, port, stop, opts)`(実装で変えた。呼び出し側は URL を作らない): 宛先は `(Ipv4Addr, port)` だけを受け、中で `http://<その周期の IP>:<port>/flv`(本番の port は 18088)に組む(`rtspUrl` は使わない)。止める印(`Arc<AtomicBool>`)も渡す
   - 入力の形式を `av_find_input_format("flv")` で固定する。`protocol_whitelist=http,tcp` と `format_whitelist=flv` は `AVFormatContext` の欄に直接入れる
-  - http のオプション: `max_redirects=0`(FFmpeg 7.1 にある。リダイレクトを返されたら開けない)、`http_proxy=""`(環境変数のプロキシを使わない)、`rw_timeout` 5 秒、`probesize`・`analyzeduration` の上限
+  - http のオプション: `max_redirects=0`(FFmpeg 7.1 にある。リダイレクトを返されたら開けない)、`http_proxy=""`(環境変数のプロキシを使わない)、`rw_timeout` 5 秒、`probesize` 1 MiB・`analyzeduration` 1 秒(実装で決めた。寸法・画素形式は先頭のパケットの設定で分かるので長く探査しない。探査の間は映像が出ない)
   - `avformat_open_input` が返した辞書に、使われなかったオプションが 1 つでも残っていたら失敗にする(綴りの誤りや版の違いで、制限が黙って効かなくなるのを防ぐ)。失敗したら候補に出さない
   - デコーダは `avcodec_find_decoder_by_name("h264")` で名前で選ぶ(ほかのコーデックの映像は読まない)。`max_pixels`(1920×1080)は `avformat_find_stream_info` の各ストリームの辞書と `avcodec_open2` の辞書の両方に渡す。映像以外のストリームは `discard = AVDISCARD_ALL`
-  - 中断のコールバック(`AVIOInterruptCB`)は、止める印と期限(フレームが 5 秒来ない、`open` と `find_stream_info` は合わせて 10 秒)の両方を見る。コールバックに渡す共有値は `LiveDecoder` が `Arc` で最後まで持つ
+  - 中断のコールバック(`AVIOInterruptCB`)は、止める印と期限(フレームが 5 秒来ない、`open` と `find_stream_info` は合わせて 10 秒)の両方を見る。コールバックに渡す共有値は `LiveDecoder` が `Arc` で最後まで持つ。コールバックの中は atomic と時刻の比較だけ(`extern "C"` の中の panic は abort になる)
+  - **開けないときのやり直し(実装で変えた)**: 開始のコマンドの直後は、プリンタが配信を始めるまで少しかかる。映像のスレッドは、`open` が開けない・期限・映像が無い・読み取りの失敗で戻ったら、**全体で 10 秒の予算の中で、1 秒おきにやり直す**(止める印が立ったらすぐ戻る)。予算を使い切ってから、失敗として扱う(下の 30 秒の待ち)。形式・寸法の上限・オプションの不一致は、やり直さずに失敗にする
   - 最後まで来たら先頭に戻らず終わる。エラー文は種類だけで URL を含めない
   - 映像のスレッドの 1 回の読み取りは `catch_unwind` で包み、panic したら失敗として扱う
 - ffmpeg のログ: `av_log_set_callback` で捨てる(プロセス全体に効くので、だいだいの動画のログも出なくなる。だいだいはエラーを自分の文で出しているので困らない)。ログを戻す手段は作らない(カメラの URL の IP が journal に出るため)
@@ -241,17 +285,17 @@ camera = "off"           # off = 映像を出さない(既定)/ auto = プリン
 
 ### サブコマンド `printer-check`
 
-`miharashi printer-check [--config FILE] [--seconds N]`: 設定の host につなぎ、受けたレポートの要約を出す**短い疎通確認**(長く見張るものではない)。`--seconds N` は**受信の期限**で最長の待ち(既定 40、`info` の無応答の判定 30 秒より長い)で、次のどれかが早く来たら終わる: 最初の有効な `info` のあと `tempature`・`multiColorBox`・`peripherie` の最初の返事がそろった / 最初の有効な `info` から 3 秒たった / 接続の 1 回が失敗した(再試行も待ちもしない)。成功は**期限までに有効な `info` を受けたこと**(購読できただけでは成功にしない)。成否と経過時間は、worker が記録した最初の有効な `info` の受信時刻で決め、期限の判定と出力は同じスナップショットで行う。期限の検出に最大約 50 ms、そのあと受信済みの処理(合成と公開)の終わりを最大 2 秒待つので、終了は `--seconds` の期限から最大 2 秒強あとになる(上限に達したら、待たずにその時点で公開済みのスナップショットで判定する。期限の確定のあとに受けたものは捨て、そのために接続が終わっても切れた理由は公開しない)。出すのは、つながったかどうか・かかった時間・機種・FW・状態・進捗・温度・ACE の材質と色(どれも `report.rs` で掃除した値)・届いたレポートの種類と数・開いているエラーの元とコード(原文は出さない)。期限内に `info` が来なければ `Timeout`、つながらなければ `LinkError` の種類を出して 1 で終わる。秘密・識別子・IP・ファイル名は出さない(ファイル名は長さだけ)。カメラのコマンドは送らない。出力は公開の Issue に貼られる前提で決める
+`miharashi printer-check [--config FILE] [--seconds N]`: 設定の host につなぎ、受けたレポートの要約を出す**短い疎通確認**(長く見張るものではない)。`[printer] enabled = false` のままでも使える(有効のときだけの検査は行う)。終了コードは、成功 0、つながらない・`info` が来ない 1、引数(`--seconds` は 1〜3600)・設定の誤り 2。`--seconds N` は**受信の期限**で最長の待ち(既定 40、`info` の無応答の判定 30 秒より長い)で、次のどれかが早く来たら終わる: 最初の有効な `info` のあと `tempature`・`multiColorBox`・`peripherie` の最初の返事がそろった / 最初の有効な `info` から 3 秒たった / 接続の 1 回が失敗した(再試行も待ちもしない)。成功は**期限までに有効な `info` を受けたこと**(購読できただけでは成功にしない)。成否と経過時間は、worker が記録した最初の有効な `info` の受信時刻で決め、期限の判定と出力は同じスナップショットで行う。期限の検出に最大約 50 ms、そのあと受信済みの処理(合成と公開)の終わりを最大 2 秒待つので、終了は `--seconds` の期限から最大 2 秒強あとになる(上限に達したら、待たずにその時点で公開済みのスナップショットで判定する。期限の確定のあとに受けたものは捨て、そのために接続が終わっても切れた理由は公開しない)。出すのは、つながったかどうか・かかった時間・機種・FW・状態・進捗・温度・ACE の材質と色(どれも `report.rs` で掃除した値)・届いたレポートの種類と数・開いているエラーの元とコード(原文は出さない)。期限内に `info` が来なければ `Timeout`、つながらなければ `LinkError` の種類を出して 1 で終わる。秘密・識別子・IP・ファイル名は出さない(ファイル名は長さだけ)。カメラのコマンドは送らない。出力は公開の Issue に貼られる前提で決める
 
 ### 操作パネル
 
-- 画面一覧には登録順で `printer` が出る(既存の仕組み)。`page()` は中央の表示(`camera` / `model` / `plain`)。キーのラベルは「たたむ」「切替」
+- 画面一覧には登録順で `printer` が出る(既存の仕組み)。`page()` は中央の表示(`CAMERA` / `MODEL` / `PLAIN`。大文字)。キーのラベルは「たたむ」「切替」
 - プリンタの値で出すのは状態と表示の種類だけ
 
 ## データ
 
 - 保存するものは無い(認証情報・状態・温度の履歴はメモリだけ。認証情報はつなぎ直すたびに作り直して捨てる)
-- 依存の追加(`miharashi-app`): `aes` 0.8、`cbc` 0.1、`md-5` 0.10(cipher 0.4 / digest 0.10 の世代。sha2 0.11 とは別の世代だが共有するものは無い。`cargo tree -d` で重複を確かめて PR に書く)、`base64` 0.23(ureq と同じ版)、`rustls` 0.23(`default-features = false`、`ring`・`std`・`tls12`。ureq と同じもの)、`zip`(deflate だけ読める最小の features)、`roxmltree` 0.20(ロックにある版)
+- 依存の追加(`miharashi-app`): `aes` 0.8、`cbc` 0.1、`md-5` 0.10(cipher 0.4 / digest 0.10 の世代。sha2 0.11 とは別の世代だが共有するものは無い。`cargo tree -d` で重複を確かめて PR に書く)、`base64` 0.23(ureq と同じ版)、`rustls` 0.23(`default-features = false`、`ring`・`std`・`tls12`。ureq と同じもの)、`zip` `=9.9.0`(`default-features = false`、`deflate-flate2` だけ)、`quick-xml` `=0.42.0`(既定の機能なし。XML のストリームの読み。当初案の roxmltree 0.20 はやめた)、`png` `=0.18.1`(既定の機能なし。サムネイルのデコード。寸法は先にヘッダで確かめる)
 
 ## 安全面
 
