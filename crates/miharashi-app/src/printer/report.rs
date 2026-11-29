@@ -115,15 +115,23 @@ impl Redactor {
     /// 形と秘密の一致の範囲を全部集め、重なる範囲をまとめて一度に伏せてから、長さで切る(先に置き換えて、
     /// あとの形の検出が崩れることがない)。範囲は、受信した文字列(制御文字を含む)と、制御文字を除いた文字列の
     /// 両方で探す。除いた文字が区切りになって見えていた形(`error\nAA:BB:…` の MAC)も、除いたあとにつながって
-    /// 見える形(`ab\u{200B}cd…` の長い英数字)も外さない。受信側の範囲は、除いたあとの文字位置に写して結合する。
+    /// 見える形(`ab\u{200B}cd…` の長い英数字)も外さない。除いたあとの文字列で探すときは、除いた文字があった位置を
+    /// 語の境界として扱う(直前が英数字でも、そこに除いた文字があれば語の始まり。`x\nAA:\u{200B}BB:…` のように
+    /// 手前と内部の両方に除いた文字があっても外さない)。受信側の範囲は、除いたあとの文字位置に写して結合する。
     fn clean_inner(&self, s: &str, max_chars: usize, ipv4_shape: bool) -> String {
         let orig: Vec<char> = s.chars().collect();
         // `to_kept[i]`: 受信の `i` 文字目より前に残る文字の数(= 除いたあとの文字位置)
         let mut to_kept: Vec<usize> = Vec::with_capacity(orig.len() + 1);
         let mut chars: Vec<char> = Vec::with_capacity(orig.len());
+        // `cuts[k]`: 除いたあとの `k` 文字目の手前(`k == chars.len()` は末尾)に、除いた文字があった
+        let mut cuts: Vec<bool> = vec![false; orig.len() + 1];
         for &c in &orig {
             to_kept.push(chars.len());
-            if !is_stripped(c) {
+            if is_stripped(c) {
+                if let Some(cut) = cuts.get_mut(chars.len()) {
+                    *cut = true;
+                }
+            } else {
                 chars.push(c);
             }
         }
@@ -131,11 +139,12 @@ impl Redactor {
 
         let mut ranges: Vec<Range> = Vec::new();
         self.secret_ranges(&chars, &mut ranges);
-        shape_ranges(&chars, ipv4_shape, &mut ranges);
+        shape_ranges(&chars, &cuts, ipv4_shape, &mut ranges);
         if chars.len() != orig.len() {
             let mut raw: Vec<Range> = Vec::new();
             self.secret_ranges(&orig, &mut raw);
-            shape_ranges(&orig, ipv4_shape, &mut raw);
+            // 受信の文字列には、除く前の文字が全部ある(境界にする除去はない)
+            shape_ranges(&orig, &[], ipv4_shape, &mut raw);
             for (a, b) in raw {
                 if let (Some(&a), Some(&b)) = (to_kept.get(a), to_kept.get(b))
                     && a < b
@@ -151,8 +160,10 @@ impl Redactor {
         out
     }
 
-    /// 知っている秘密の一致。開始位置ごとに、いちばん遠い終わりだけを持つ(一時メモリは本文の長さに比例し、
-    /// 比較は本文の長さ × 秘密の数まで)。隣り合う・重なる一致は 1 つの範囲にまとめて出す。
+    /// 知っている秘密の一致。開始位置ごとに、いちばん遠い終わりだけを持つ(一時メモリは本文の長さに比例する)。
+    /// 比較の最悪時間は「本文の長さ × 秘密の長さの合計」(各位置で秘密ごとに先頭から最大その長さ分比べる。
+    /// 秘密は数個で、本文は上限があるので、実用上の問題にならない)。隣り合う・重なる一致は 1 つの範囲に
+    /// まとめて出す。
     fn secret_ranges(&self, chars: &[char], out: &mut Vec<Range>) {
         // `farthest[i]`: `i` から始まる一致の終わりのうち最大(0 は一致なし)
         let mut farthest: Vec<usize> = vec![0; chars.len()];
@@ -198,8 +209,9 @@ impl Redactor {
         self.identifier_inner(s, max_chars, false)
     }
 
-    /// ファームウェアの版。欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜5 個、例 `2.4.6.7`)のときだけ、
-    /// IPv4 の形での一致を使わない。そのときも、知っている秘密(IP を含む)との一致・ほかの形・文字の制限は
+    /// ファームウェアの版。受信した欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜5 個)で、数字のかたまりが
+    /// 4 つ以外(`2.4.6`・`2.4.6.7.1`)のときだけ、IPv4 の形での一致を使わない。4 つ(`2.4.6.7`)は IPv4 と
+    /// 区別できないので「不明」にする。そのときも、知っている秘密(IP を含む)との一致・ほかの形・文字の制限は
     /// 同じに効く。
     pub fn firmware(&self, s: &str) -> Option<String> {
         self.identifier_inner(s, MAX_TEXT_CHARS, true)
@@ -212,7 +224,9 @@ impl Redactor {
         if stripped.trim().is_empty() || !stripped.bytes().all(is_identifier_byte) {
             return None;
         }
-        let ipv4_shape = !(firmware && is_version_shape(stripped.trim()));
+        // 版の形かどうかは、受信した値そのもの(制御文字を除く前)で見る。除くと版の形になる値
+        // (`2.4\n192.168.0.5`)に例外を使わない
+        let ipv4_shape = !(firmware && is_version_shape_without_ipv4(s.trim()));
         let cleaned = self.clean_inner(s, max_chars, ipv4_shape);
         let t = cleaned.trim();
         let ok = !t.is_empty() && t.bytes().all(is_identifier_byte);
@@ -224,10 +238,11 @@ fn is_identifier_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'+' | b'-')
 }
 
-/// `^\d{1,4}(\.\d{1,4}){1,4}$`
-fn is_version_shape(s: &str) -> bool {
+/// `^\d{1,4}(\.\d{1,4}){1,4}$` で、数字のかたまりが 4 つではないもの(4 つは IPv4 と区別できない)。
+fn is_version_shape_without_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
     (2..=5).contains(&parts.len())
+        && parts.len() != 4
         && parts
             .iter()
             .all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
@@ -271,14 +286,20 @@ fn apply_ranges(chars: &[char], mut ranges: Vec<Range>, max_chars: usize) -> Str
 }
 
 /// 形での一致の範囲: `://` を含む語 → MAC → IPv6 → IPv4 → 英数字が 16 文字以上続く部分。
-fn shape_ranges(c: &[char], ipv4: bool, out: &mut Vec<Range>) {
+/// `cuts[k]` が真なら、`c` の `k` 文字目の手前に、除いた文字があった。その位置は語の境界として扱う
+/// (直前・直後が英数字や数字でも、そこで語が切れている形も検出する)。除去のない文字列には空でよい。
+fn shape_ranges(c: &[char], cuts: &[bool], ipv4: bool, out: &mut Vec<Range>) {
     url_word_ranges(c, out);
-    mac_ranges(c, out);
+    mac_ranges(c, cuts, out);
     ipv6_ranges(c, out);
     if ipv4 {
-        ipv4_ranges(c, out);
+        ipv4_ranges(c, cuts, out);
     }
     long_alnum_ranges(c, out);
+}
+
+fn is_cut(cuts: &[bool], i: usize) -> bool {
+    cuts.get(i).copied().unwrap_or(false)
 }
 
 fn url_word_ranges(c: &[char], out: &mut Vec<Range>) {
@@ -303,8 +324,8 @@ fn is_hex2(c: &[char], i: usize) -> bool {
 }
 
 /// `i` から始まる MAC(`aa:bb:cc:dd:ee:ff`・`aa-bb-…`・`aabb.ccdd.eeff`)の長さ。前後が英数字なら MAC とみなさない。
-fn mac_len_at(c: &[char], i: usize) -> Option<usize> {
-    if i > 0 && c.get(i - 1).is_some_and(char::is_ascii_alphanumeric) {
+fn mac_len_at(c: &[char], cuts: &[bool], i: usize) -> Option<usize> {
+    if i > 0 && !is_cut(cuts, i) && c.get(i - 1).is_some_and(char::is_ascii_alphanumeric) {
         return None;
     }
     let len = if let Some(&sep) = c.get(i + 2).filter(|s| matches!(**s, ':' | '-')) {
@@ -320,16 +341,16 @@ fn mac_len_at(c: &[char], i: usize) -> Option<usize> {
             && hex4(i + 10);
         ok.then_some(14)
     }?;
-    if c.get(i + len).is_some_and(char::is_ascii_alphanumeric) {
+    if !is_cut(cuts, i + len) && c.get(i + len).is_some_and(char::is_ascii_alphanumeric) {
         return None;
     }
     Some(len)
 }
 
-fn mac_ranges(c: &[char], out: &mut Vec<Range>) {
+fn mac_ranges(c: &[char], cuts: &[bool], out: &mut Vec<Range>) {
     let mut i = 0;
     while i < c.len() {
-        if let Some(n) = mac_len_at(c, i) {
+        if let Some(n) = mac_len_at(c, cuts, i) {
             out.push((i, i + n));
             i += n;
         } else {
@@ -365,38 +386,40 @@ fn ipv6_ranges(c: &[char], out: &mut Vec<Range>) {
     }
 }
 
-/// `i` から始まる IPv4 の形(1〜3 桁の数字 4 つを `.` でつないだもの)の長さ。直前が数字なら始めない。
-fn ipv4_len_at(c: &[char], i: usize) -> Option<usize> {
-    if i > 0 && c.get(i - 1).is_some_and(char::is_ascii_digit) {
+/// `i` から始まる IPv4 の形(1〜3 桁の数字 4 つを `.` でつないだもの)の長さ。直前が数字なら始めない
+/// (ただし、そこに除いた文字があれば始められる)。最後の数字の並びは、直後が数字でない位置か、除いた文字の
+/// ある位置で終えられる(いちばん長いもの)。
+fn ipv4_len_at(c: &[char], cuts: &[bool], i: usize) -> Option<usize> {
+    if i > 0 && !is_cut(cuts, i) && c.get(i - 1).is_some_and(char::is_ascii_digit) {
         return None;
     }
     let mut p = i;
-    for g in 0..4 {
+    for _ in 0..3 {
         let start = p;
         while c.get(p).is_some_and(char::is_ascii_digit) && p - start < 3 {
             p += 1;
         }
-        if p == start {
+        if p == start || c.get(p) != Some(&'.') {
             return None;
         }
-        if g < 3 {
-            if c.get(p) != Some(&'.') {
-                return None;
-            }
-            p += 1;
+        p += 1;
+    }
+    let start = p;
+    let mut end = None;
+    while c.get(p).is_some_and(char::is_ascii_digit) && p - start < 3 {
+        p += 1;
+        if is_cut(cuts, p) || !c.get(p).is_some_and(char::is_ascii_digit) {
+            end = Some(p);
         }
     }
-    if c.get(p).is_some_and(char::is_ascii_digit) {
-        return None;
-    }
-    Some(p - i)
+    end.map(|e| e - i)
 }
 
-fn ipv4_ranges(c: &[char], out: &mut Vec<Range>) {
+fn ipv4_ranges(c: &[char], cuts: &[bool], out: &mut Vec<Range>) {
     let mut i = 0;
     while i < c.len() {
         if c[i].is_ascii_digit()
-            && let Some(n) = ipv4_len_at(c, i)
+            && let Some(n) = ipv4_len_at(c, cuts, i)
         {
             out.push((i, i + n));
             i += n;
@@ -775,9 +798,15 @@ fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
     let known = int_in(o.get("print_status"), 1, 9)
         .filter(|n| *n != 8)
         .and_then(|n| u8::try_from(n).ok());
+    let task_id = o.get("task_id").and_then(strict_int);
+    // 前のジョブと今回の `task_id` が両方わかっていて違えば、別のジョブ(同名でも引き継がない)
     let print_status = known.or_else(|| {
-        prev.filter(|p| p.end.is_none() && p.filename == filename)
-            .and_then(|p| p.print_status)
+        prev.filter(|p| {
+            p.end.is_none()
+                && p.filename == filename
+                && !matches!((p.task_id, task_id), (Some(a), Some(b)) if a != b)
+        })
+        .and_then(|p| p.print_status)
     });
     let pause = int_in(o.get("pause"), 0, 1);
     let paused = pause == Some(1) || state_kind == Some(JobState::Paused);
@@ -786,7 +815,7 @@ fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
         filename,
         state,
         state_kind,
-        task_id: o.get("task_id").and_then(strict_int),
+        task_id,
         print_status,
         progress: num_in(o.get("progress"), 0, 100).and_then(|n| u8::try_from(n).ok()),
         curr_layer: u32_in(o.get("curr_layer"), 1_000_000),
@@ -796,9 +825,12 @@ fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
         paused,
         end,
     };
-    // 前の値の持ち越し(`print_status`)は数えない。このレポートの値で読めたものだけ
+    // 前の値の持ち越し(`print_status`)は数えない。このレポートの値で読めたものだけ。`state` は、伏せたあとの
+    // 文字列(表示用)ではなく、受信した値(制御文字と前後の空白を除いたもの)で見る
+    let state_read =
+        matches!(o.get("state"), Some(Value::String(s)) if !strip(s).trim().is_empty());
     let read_any = job.filename.is_some()
-        || job.state.as_ref().is_some_and(|t| !t.trim().is_empty())
+        || state_read
         || job.task_id.is_some()
         || known.is_some()
         || job.progress.is_some()
@@ -856,9 +888,14 @@ fn merge_info(state: &mut PrinterState, d: &Map<String, Value>, r: &Redactor) ->
     {
         state.firmware = Some(fw);
     }
-    if let Some(s) = text(d.get("state"), r, MAX_TEXT_CHARS) {
-        state.printer_state = Some(s);
+    // 有効かどうかは受信した値で決める(伏せた結果が空になっても、読めたことは変わらない)
+    if let Some(Value::String(raw)) = d.get("state")
+        && !strip(raw).is_empty()
+    {
         valid = true;
+        if let Some(s) = text(d.get("state"), r, MAX_TEXT_CHARS) {
+            state.printer_state = Some(s);
+        }
     }
     if let Some(Value::Object(t)) = d.get("temp") {
         valid |= merge_temps(state, t);
@@ -1133,12 +1170,13 @@ fn close_job_failed(state: &mut PrinterState, ctx: &ApplyCtx<'_>, out: &mut Appl
 }
 
 /// 本文を JSON として読む。読めなかったときだけ、`f64` に収まらない数(`1e400` など。serde_json はこれで
-/// 全体の読み取りに失敗する)の字句を `null` に置き換えてもう一度読む。該当の鍵だけが捨てられ(`null` は
-/// 数として読まれない)、残りの温度・進捗などは失われない。
+/// 全体の読み取りに失敗する)の字句を `false` に置き換えてもう一度読む。該当の鍵だけが捨てられ(`false` は
+/// 数・文字列・オブジェクト・配列のどれとしても読まれず、`project: null`・`id: null` のような「無い」の意味も
+/// 持たない)、残りの温度・進捗などは失われない。この読み取りは真偽値を受け付ける欄を持たない。
 fn parse_payload(payload: &[u8]) -> Option<Value> {
     serde_json::from_slice::<Value>(payload)
         .ok()
-        .or_else(|| serde_json::from_slice::<Value>(&null_out_of_range_numbers(payload)?).ok())
+        .or_else(|| serde_json::from_slice::<Value>(&replace_out_of_range_numbers(payload)?).ok())
 }
 
 /// JSON の数の字句が、文法どおりで `f64` に収まらない(無限大になる)か。
@@ -1181,9 +1219,9 @@ fn is_out_of_range_number(lexeme: &str) -> bool {
     i == b.len() && lexeme.parse::<f64>().is_ok_and(f64::is_infinite)
 }
 
-/// 範囲外の数の字句だけを `null` に置き換えた本文。文字列の中(エスケープも)は触らない。置き換えるものが
-/// 無ければ `None`。
-fn null_out_of_range_numbers(payload: &[u8]) -> Option<Vec<u8>> {
+/// 範囲外の数の字句だけを `false` に置き換えた本文(`null` にはしない。`null` は `project`・`last_project`・
+/// ACE の `id` で別の意味を持つ)。文字列の中(エスケープも)は触らない。置き換えるものが無ければ `None`。
+fn replace_out_of_range_numbers(payload: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(payload.len());
     let mut replaced = false;
     let mut i = 0;
@@ -1215,7 +1253,7 @@ fn null_out_of_range_numbers(payload: &[u8]) -> Option<Vec<u8>> {
             }
             let lexeme = payload.get(start..i).unwrap_or(&[]);
             if std::str::from_utf8(lexeme).is_ok_and(is_out_of_range_number) {
-                out.extend_from_slice(b"null");
+                out.extend_from_slice(b"false");
                 replaced = true;
             } else {
                 out.extend_from_slice(lexeme);
@@ -1470,8 +1508,8 @@ mod tests {
         assert_eq!(last.end, Some(JobEnd::Finished));
         assert_eq!(last.filename.as_deref(), Some("example-previous.gcode.3mf"));
         assert_eq!(s.model_name.as_deref(), Some("Anycubic Kobra 3"));
-        // 4 つの数字の版(IPv4 の形)も、ファームウェアでは残る
-        assert_eq!(s.firmware.as_deref(), Some("2.4.6.7"));
+        // 4 つの数字の版は IPv4 と区別できないので、ファームウェアも「不明」(PoC の実機の版 `2.4.6.7` も)
+        assert_eq!(s.firmware, None);
         assert_eq!(s.printer_state.as_deref(), Some("busy"));
         assert_eq!(
             s.nozzle,
@@ -2737,8 +2775,14 @@ mod tests {
             r.identifier("a very long material name", 16).as_deref(),
             Some("a very long mate")
         );
-        // ファームウェア: IPv4 の形の版は残す。知っている IP と一致すれば None
-        assert_eq!(r.firmware("2.4.6.7").as_deref(), Some("2.4.6.7"));
+        // ファームウェア: 数字のかたまりが 4 つの版は IPv4 と区別できないので「不明」。それ以外は残す。
+        // 知っている IP と一致すれば None
+        assert_eq!(r.firmware("2.4.6.7"), None);
+        assert_eq!(r.firmware("2.4.6").as_deref(), Some("2.4.6"));
+        assert_eq!(r.firmware("2.4.6.7.1").as_deref(), Some("2.4.6.7.1"));
+        assert_eq!(r.firmware("2.4").as_deref(), Some("2.4"));
+        assert_eq!(r.firmware("2.4\n192.168.0.5"), None); // 改行を除くと版の形になっても、除く前の値で見る
+        assert_eq!(r.firmware("2.4\u{200b}.6.7"), None);
         assert_eq!(
             r.firmware("V3.1.4+build-5").as_deref(),
             Some("V3.1.4+build-5")
@@ -2750,9 +2794,10 @@ mod tests {
         assert_eq!(r.firmware("ver abcdefghijklmnopq"), None);
         assert_eq!(r.firmware("1.0/x"), None);
         assert_eq!(r.firmware("aa:bb:cc:dd:ee:ff"), None);
-        // IPv4 の例外は、欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜5 個)のときだけ
+        // IPv4 の例外は、欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜5 個で、4 個ではない)のときだけ
         assert_eq!(r.firmware("1.2.3.4.5").as_deref(), Some("1.2.3.4.5"));
-        assert_eq!(r.firmware(" 1.2.3.4 ").as_deref(), Some("1.2.3.4"));
+        assert_eq!(r.firmware(" 1.2.3.4 "), None);
+        assert_eq!(r.firmware(" 1.2.3 ").as_deref(), Some("1.2.3"));
         assert_eq!(r.firmware("1234.5.6.7").as_deref(), Some("1234.5.6.7"));
         assert_eq!(r.firmware("1.2.3.4.5.6"), None); // 6 個は版の形ではない
         assert_eq!(r.firmware("12345.1.2.3.4"), None);
@@ -2761,8 +2806,8 @@ mod tests {
         assert_eq!(r.firmware("2.4.6.7-rc1"), None);
         // 版の形でも、知っている秘密(IP を含む)との一致は伏せる
         assert_eq!(r.firmware("192.0.2.10"), None);
-        assert_eq!(Redactor::new(["6.7"]).firmware("2.4.6.7"), None);
-        assert_eq!(Redactor::new(["4"]).firmware("2.4.6.7"), None);
+        assert_eq!(Redactor::new(["6.7"]).firmware("2.4.6.7.1"), None);
+        assert_eq!(Redactor::new(["4"]).firmware("2.4.6"), None);
         // 文字種の検査は、長さで切る前の値に対して行う(上限より後ろの禁止文字も見逃さない)
         assert_eq!(r.identifier(&format!("{}<", "a ".repeat(20)), 16), None);
         assert_eq!(r.identifier(&format!("{}/x", "a ".repeat(40)), 64), None);
@@ -2885,9 +2930,11 @@ mod tests {
 
     #[test]
     fn secret_matches_stay_linear_for_short_secrets() {
-        // 短い秘密で一致が本文の全位置に出ても、結果は 1 つの伏せ字(上限の 256 KiB でも一時メモリは本文の長さ程度)
-        let body = "a".repeat(256 * 1024);
-        let r = Redactor::new(["a", "aa", "aaa"]);
+        // 短い秘密で一致が本文の全位置に出ても、結果は 1 つの伏せ字(上限の 256 KiB でも一時メモリは本文の長さ程度)。
+        // 本文は、形の検査では伏せられない `_` の連続にして、秘密の一致だけで伏せられることを確かめる
+        let body = "_".repeat(256 * 1024);
+        let r = Redactor::new(["_", "__"]);
+        assert_eq!(Redactor::without_secrets().clean(&body, 200).len(), 200);
         assert_eq!(r.clean(&body, 200), "***");
         assert_eq!(r.clean(&format!("{body} b"), 200), "*** b");
         // 重なる一致は、開始位置ごとにいちばん遠い終わりでまとまる
@@ -2965,12 +3012,182 @@ mod tests {
         }
         // 置き換えるものが無ければ何もしない。文字列の中は触らない
         assert_eq!(
-            null_out_of_range_numbers(br#"{"a":"1e400","b":1.5e3}"#),
+            replace_out_of_range_numbers(br#"{"a":"1e400","b":1.5e3}"#),
             None
         );
         assert_eq!(
-            null_out_of_range_numbers(br#"{"a":"1e400","b":-1e400,"c":[2e999,3]}"#).as_deref(),
-            Some(&br#"{"a":"1e400","b":null,"c":[null,3]}"#[..])
+            replace_out_of_range_numbers(br#"{"a":"1e400","b":-1e400,"c":[2e999,3]}"#).as_deref(),
+            Some(&br#"{"a":"1e400","b":false,"c":[false,3]}"#[..])
         );
+    }
+
+    // ---- 3 回目の再レビューの指摘 ----
+
+    #[test]
+    fn out_of_range_numbers_are_not_read_as_null() {
+        let info = |data: &str| format!(r#"{{"type":"info","code":200,"data":{data}}}"#);
+        // `project: 1e400` は「ジョブなし」(null)ではない。ジョブも失敗のアラートも残り、有効な info にも数えない
+        let mut rig = Rig::new();
+        let mut v = job_report("failed", 1, "a.gcode.3mf");
+        v["data"]["last_project"] = json!({"filename": "b.gcode.3mf", "state": "finished"});
+        rig.apply(v);
+        assert_eq!(rig.state.errors.len(), 1);
+        assert!(rig.state.job.is_some() && rig.state.last_job.is_some());
+        let before = rig.state.clone();
+        let a = applied(rig.apply_bytes(info(r#"{"project":1e400}"#).as_bytes()));
+        assert!(!a.valid_info && a.closed.is_empty() && a.opened.is_empty());
+        assert_eq!(rig.state, before);
+        // `last_project: 1e400` でも、前回のジョブは残る(null は消す)
+        let a = applied(rig.apply_bytes(info(r#"{"last_project":-1e400}"#).as_bytes()));
+        assert!(!a.valid_info);
+        assert_eq!(rig.state, before);
+        // 比べ: null なら消える
+        rig.apply_bytes(info(r#"{"last_project":null}"#).as_bytes());
+        assert_eq!(rig.state.last_job, None);
+        // ACE の箱の `id: 1e400` は、`id: null`(= 既知の 1 つの箱への更新)ではない
+        let mut rig = Rig::new();
+        rig.apply(box_sample());
+        let before = rig.state.clone();
+        let boxes = |id: &str| {
+            format!(
+                r#"{{"type":"multiColorBox","code":200,"data":{{"multi_color_box":[{{"id":{id},"temp":99,"loaded_slot":3}}]}}}}"#
+            )
+        };
+        rig.apply_bytes(boxes("1e400").as_bytes());
+        assert_eq!(rig.state, before);
+        rig.apply_bytes(boxes("-1E999").as_bytes());
+        assert_eq!(rig.state, before);
+        // 比べ: null なら、既知の 1 つの箱への更新
+        rig.apply_bytes(boxes("null").as_bytes());
+        assert_eq!(rig.state.ace[0].temp, Some(99));
+        // 温度・進捗の欄だけ捨てる動きは変わらない
+        let mut rig = Rig::new();
+        let a = applied(rig.apply_bytes(
+            info(r#"{"temp":{"curr_nozzle_temp":1e400,"curr_hotbed_temp":60},"project":{"progress":5e999,"curr_layer":3}}"#)
+                .as_bytes(),
+        ));
+        assert!(a.valid_info);
+        assert_eq!(rig.state.nozzle.current, None);
+        assert_eq!(rig.state.bed.current, Some(60));
+        let j = rig.state.job.as_ref().unwrap();
+        assert_eq!((j.progress, j.curr_layer), (None, Some(3)));
+    }
+
+    #[test]
+    fn shapes_with_removed_characters_on_both_the_boundary_and_the_inside_are_masked() {
+        let r = Redactor::without_secrets();
+        let c = |s: &str| r.clean(s, 200);
+        // MAC: 手前に除く文字があり、内部にもある(手前だけ・内部だけでは外れなかった)
+        assert_eq!(c("x\nAA:\u{200B}BB:CC:DD:EE:FF"), "x***");
+        assert_eq!(c("x\u{200b}aa-bb-\tcc-dd-ee-ff"), "x***");
+        assert_eq!(c("x\nAABB.\u{200B}CCDD.EEFF"), "x***");
+        // 後ろ側と、両側
+        assert_eq!(c("AA:\u{200B}BB:CC:DD:EE:FF\nxyz"), "***xyz");
+        assert_eq!(c("x\nAA:BB:CC:\u{200B}DD:EE:FF\ty"), "x***y");
+        // 除く文字が無ければ、英数字につながった形は MAC ではない(誤検出の増加なし)
+        assert_eq!(c("xAA:BB:CC:DD:EE:FF"), "xAA:BB:CC:DD:EE:FF");
+        // IPv4: 手前が数字で、内部にも除く文字がある
+        assert_eq!(c("x1\n192.\u{200B}168.0.1"), "x1***");
+        assert_eq!(c("7\u{200b}203.0.1\t13.9"), "7***");
+        // 後ろが数字でも、そこに除く文字があれば形は終わる
+        assert_eq!(c("192.1\u{200b}68.0.1\n555"), "***555");
+        assert_eq!(c("x1\n192.1\u{200b}68.0.1\n555"), "x1***555");
+        assert_eq!(c("192.168.0.1555"), "192.168.0.1555");
+        // URL: 手前と内部
+        let u = c("x\nhtt\u{200B}p://h.example/p");
+        assert!(!u.contains("h.example") && !u.contains("p://"), "{u}");
+        let u = c("a\u{200b}ht\ttps://\u{200b}h.example/p\nz");
+        assert!(!u.contains("h.example"), "{u}");
+        // 長い英数字: 手前と内部
+        assert_eq!(c("x\nabcdefgh\u{200B}ijklmnopq"), "***");
+        assert_eq!(c("abcdefgh\u{200B}ijklmnopq\ty"), "***");
+        // 識別子も同じ
+        assert_eq!(r.identifier("K\n192.\u{200b}168.0.5", 64), None);
+        // 状態に入った値にも残らない
+        let mut rig = Rig::new();
+        rig.apply(json!({"type": "info", "code": 200, "data": {"project": {
+            "filename": "x\nAA:\u{200B}BB:CC:DD:EE:FF", "state": "e1\n203.\u{200b}0.113.9"
+        }}}));
+        let t = all_text(&rig.state);
+        for leaked in ["AA:", "203.0", "EE:FF", "113.9"] {
+            assert!(!t.contains(leaked), "{leaked} が残った: {t}");
+        }
+    }
+
+    #[test]
+    fn print_status_is_not_carried_over_to_a_different_task_id() {
+        let mut rig = Rig::new();
+        let mut v = job_report("failed", 1, "a.gcode.3mf");
+        v["data"]["project"]["task_id"] = json!(5);
+        rig.apply(v);
+        assert_eq!(rig.state.errors.len(), 1);
+        // 同じ ID から `print_status: 1` だけが届く(状態なし)
+        rig.apply(info_project(
+            json!({"filename": "a.gcode.3mf", "task_id": 5, "print_status": 1}),
+        ));
+        assert_eq!(rig.state.job.as_ref().unwrap().print_status, Some(1));
+        // 比べ: 同じ ID なら持ち越す
+        rig.apply(info_project(
+            json!({"filename": "a.gcode.3mf", "task_id": 5}),
+        ));
+        assert_eq!(rig.state.job.as_ref().unwrap().print_status, Some(1));
+        // 別の ID(同名)が状態もステータスもなく届いても、ID 5 のステータスで開始とみなさない
+        let a = applied(rig.apply(info_project(
+            json!({"filename": "a.gcode.3mf", "task_id": 6}),
+        )));
+        assert!(a.closed.is_empty());
+        let j = rig.state.job.as_ref().unwrap();
+        assert_eq!((j.task_id, j.print_status), (Some(6), None));
+        assert_eq!(rig.state.errors.len(), 1);
+        assert!(rig.state.failed_job.is_some());
+        // 片方の ID がわからなければ、これまでどおり持ち越す(同名の続き)
+        let mut rig = Rig::new();
+        rig.apply(info_project(
+            json!({"filename": "a.gcode.3mf", "state": "printing", "print_status": 4}),
+        ));
+        rig.apply(info_project(
+            json!({"filename": "a.gcode.3mf", "task_id": 9}),
+        ));
+        assert_eq!(rig.state.job.as_ref().unwrap().print_status, Some(4));
+    }
+
+    #[test]
+    fn state_validity_and_kind_come_from_the_received_value_not_the_masked_text() {
+        // 認証情報に `failed` と `*` がある: `failed` は伏せて `***` になり、`*` を含むので欄ごと捨てられる
+        let mut rig = Rig::new();
+        rig.redactor = Redactor::new(["failed", "*"]);
+        let a = applied(rig.apply(info_project(json!({"state": "failed"}))));
+        assert!(a.valid_info);
+        let j = rig.state.job.as_ref().unwrap();
+        assert_eq!(j.state, None);
+        assert_eq!(
+            (j.state_kind, j.end),
+            (Some(JobState::Failed), Some(JobEnd::Failed))
+        );
+        assert_eq!(rig.state.errors.len(), 1);
+        assert_eq!(rig.state.errors[0].source, ErrorSource::JobFailed);
+        // 続く更新(state だけ)も、ジョブとして読まれる
+        let a = applied(rig.apply(info_project(json!({"state": " Printing\n"}))));
+        assert!(a.valid_info);
+        assert_eq!(
+            rig.state.job.as_ref().unwrap().state_kind,
+            Some(JobState::Printing)
+        );
+        // 受信した値が空白・制御文字だけなら、読めた項目に数えない
+        let mut rig = Rig::new();
+        rig.redactor = Redactor::new(["failed", "*"]);
+        for state in ["", " ", "\n\t", "\u{200b}", " \u{200b}\r"] {
+            let a = applied(rig.apply(info_project(json!({"state": state}))));
+            assert!(!a.valid_info, "{state:?}");
+            assert_eq!(rig.state.job, None, "{state:?}");
+        }
+        // 全体の `state` も、受信した値で有効かを決める(表示の値は捨てられても、読めたことは変わらない)
+        let mut rig = Rig::new();
+        rig.redactor = Redactor::new(["busy", "*"]);
+        let a = applied(rig.apply(json!({"type": "info", "code": 200, "data": {"state": "busy"}})));
+        assert!(a.valid_info);
+        assert_eq!(rig.state.printer_state, None);
+        let a = applied(rig.apply(json!({"type": "info", "code": 200, "data": {"state": "\n"}})));
+        assert!(!a.valid_info);
     }
 }
