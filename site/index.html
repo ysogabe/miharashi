@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#07131c">
-  <meta name="description" content="Miharashi は、Linux マシンのそばに置く Rust 製のキオスク・ダッシュボード。サーバーの状態、写真、室内環境と天気、航空機、T3 Agent をひとつのモニターに映し、地震や災害の情報を重ねて知らせる。テンキーか、手元の Echo Show 5 で操作する。">
+  <meta name="description" content="Miharashi は、Linux マシンのそばに置く Rust 製のキオスク・ダッシュボード。サーバーの状態、写真、室内環境と天気、航空機、T3 Agent、3D プリンタの印刷状況をひとつのモニターに映し、地震や災害の情報を重ねて知らせる。テンキーか、手元の Echo Show 5 で操作する。">
   <title>Miharashi — サーバーの今を、ひとつの画面に。</title>
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="shots.css">
@@ -31,7 +31,7 @@
         <div class="note-item"><span class="note-index">01</span><div><strong>専用の全画面表示</strong><p>X11 も Wayland も使わず、DRM/KMS へ直接描く</p></div></div>
         <div class="note-item"><span class="note-index">02</span><div><strong>テンキーか、手元のパネルで</strong><p>4 / 6 で画面切替、8 / 2 / 5 で画面内を操作</p></div></div>
         <div class="note-item"><span class="note-index">03</span><div><strong>留守のあいだは消える</strong><p>Home Assistant の在宅判定でモニターを消灯</p></div></div>
-        <p class="note-disclaimer">下の静止画のうち、状況と写真は実機から出力。ほかの 3 画面と紹介動画は仮データの見本です。表示先と解像度は設定で選べます。</p>
+        <p class="note-disclaimer">下の静止画のうち、状況と写真は実機から出力。ほかの 4 画面と紹介動画は仮データの見本です。表示先と解像度は設定で選べます。</p>
       </aside>
     </section>
 
@@ -46,7 +46,7 @@
     </section>
 
     <section class="shell section-block" id="screens" aria-labelledby="screens-title">
-      <div class="section-heading"><div><p class="eyebrow">01 / Screens</p><h2 id="screens-title">家とサーバーを、<br class="mobile-only">5 つの画面で見渡す。</h2></div><p class="section-aside">4 / 6 で画面を切替、<br>8 / 2 / 5 で画面内を操作。</p></div>
+      <div class="section-heading"><div><p class="eyebrow">01 / Screens</p><h2 id="screens-title">家とサーバーを、<br class="mobile-only">6 つの画面で見渡す。</h2></div><p class="section-aside">4 / 6 で画面を切替、<br>8 / 2 / 5 で画面内を操作。</p></div>
       <figure class="shot shot-main">
         <img src="images/status.jpg" width="1600" height="675" alt="SERVER STATUS の OVERVIEW。CPU・GPU・メモリ・SSD 温度・ファンの現在値と、使用率・GPU ごとの VRAM 使用率・電力のグラフ、今日の電力量">
         <figcaption><span><strong>STATUS / OVERVIEW</strong> CPU と 2 枚の GPU の使用率・温度・電力、メモリ、SSD 温度。下に使用率、GPU ごとの VRAM 使用率、電力のグラフ、今日の電力量と最高温度。</span><span>実機の値</span></figcaption>
@@ -61,7 +61,7 @@
           <figcaption><span><strong>PHOTO FRAME</strong> 写真を巡回し、ぼかした背景の上に大きな時刻と日付。旅や季節の区切りには地図のカード。</span></figcaption>
         </figure>
       </div>
-      <p class="shot-note">写真は公開用に用意した風景画像です。実機では <a href="https://ysogabe.github.io/geoframe/">GEOFRAME</a>(写真サーバー)の写真を表示します。以下の 3 画面は、位置や個人のデータを公開せずに表示内容を伝えるため、実装済みの描画処理に仮データを渡した見本です。実際の観測値・予報・作業状況ではありません。</p>
+      <p class="shot-note">写真は公開用に用意した風景画像です。実機では <a href="https://ysogabe.github.io/geoframe/">GEOFRAME</a>(写真サーバー)の写真を表示します。以下の 4 画面は、位置や個人のデータを公開せずに表示内容を伝えるため、実装済みの描画処理に仮データを渡した見本です。実際の観測値・予報・作業状況ではありません。</p>
       <div class="shot-grid screen-samples">
         <figure class="shot">
           <img src="images/room-demo.png" width="2560" height="1080" loading="lazy" alt="仮データの ROOM &amp; WEATHER。室内センサーの値と履歴、東京地方の今日・明日・週間予報、千代田区の警報・注意報の表示例">
@@ -74,6 +74,10 @@
         <figure class="shot">
           <img src="images/agents-demo.png" width="2560" height="1080" loading="lazy" alt="仮データの T3 AGENTS。プロジェクトごとに実行中・待機・応答完了のスレッドを並べ、親の下に子を線でつないだカードボード。承認待ちの子がある組は枠をアンバーにしている">
           <figcaption><span><strong>T3 AGENTS</strong> プロジェクトごとのスレッドと状態を一覧に。サブエージェントは親の下にまとめ、承認待ちの組は枠で目立たせます。新着や変更は中央に表示。</span><span>仮データ</span></figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="images/printer-demo.png" width="2560" height="1080" loading="lazy" alt="仮データの PRINTER。左に進捗 42% の円弧と残り時間、中央にジョブ名・ノズルとベッドの温度・30 分の温度グラフ、右に ACE Pro の 4 スロットを並べた表示例">
+          <figcaption><span><strong>PRINTER</strong> 印刷の進み具合、ノズルとベッドの温度(30 分のグラフ)、ACE Pro の 4 スロットを 3 カラムで。エラーは全画面でも知らせます。</span><span>仮データ</span></figcaption>
         </figure>
       </div>
       <section class="agents-video" id="agents-video" aria-labelledby="agents-video-title">
@@ -110,13 +114,14 @@
         <article class="feature"><span class="micro-label">AIRCRAFT</span><h3>上空を飛ぶ航空機</h3><p>ADS-B 受信機(readsb)の情報から、近くを飛ぶ機体を近い順に並べ、機種・登録記号・運航会社・経路を表示します。独立したレーダー画面で表示し、8 / 2 で注目する機体を選べます。</p></article>
         <article class="feature"><span class="micro-label">ROOM &amp; WEATHER</span><h3>部屋の空気と、これからの天気</h3><p>Home Assistant の温度・湿度・CO₂ などと過去 24 時間の推移を表示。気象庁の今日・明日・週間の予報と、自宅の市町村の警報・注意報をまとめます。</p></article>
         <article class="feature"><span class="micro-label">T3 AGENTS</span><h3>AI エージェントの動きを眺める</h3><p>T3 Code のプロジェクトとスレッドをカードで並べ、状態の変わったものを中央に表示します。サブエージェントは親の下に線でつないで並べ、承認待ちがあれば枠で知らせます。会話本文は取得せず、読み取りだけで動きます。連携は設定で有効にします。</p></article>
+        <article class="feature"><span class="micro-label">PRINTER</span><h3>3D プリンタの印刷状況を、離れた所から</h3><p>LAN の Anycubic Kobra 3 と ACE Pro に直接つなぎ、状態を読むだけで、印刷の開始や停止は送りません。予熱中・自動レベリング中・印刷中などの状態、進み具合と残り時間、ノズルとベッドの温度(30 分のグラフ)、ACE Pro の 4 スロットを表示します。印刷中のファイルと同じ名前の .gcode.3mf を指定のフォルダに置くと、中央に 3D モデル(GPU 描画のとき)かサムネイルを出します。フィラメント切れなどのエラーは、どの画面を見ていても全画面で知らせます(地震・災害が優先で、消灯中は点けません)。連携は設定の [printer] で有効にします。</p></article>
         <article class="feature"><span class="micro-label">ROTATION</span><h3>触らなければ、画面が巡回</h3><p>設定した順番と時間で画面を切り替えます。操作すると既定で 5 分休み、そのあと巡回に戻ります。API から巡回を止めたままにすることも、再開することもできます。</p></article>
         <article class="feature"><span class="micro-label">SCREEN POWER</span><h3>留守ならモニターを消す</h3><p>Home Assistant の在宅判定で、不在が続けば消灯し、帰れば点灯します。アラートは消灯中でも点けて見せます。手動の「常に点灯 / 常に消灯」も切り替えられます。</p></article>
         <article class="feature"><span class="micro-label">REMOTE</span><h3>手元の Echo Show 5 から操作</h3><p>Android 化した Echo Show 5 が、専用の操作盤になります。画面内の操作やメニューからの直接選択、モニターの消灯・点灯・自動に対応。操作ラベルと、今の画面や巡回の状態も手元で分かります。</p></article>
         <article class="feature"><span class="micro-label">LIGHTWEIGHT</span><h3>内蔵 GPU で描いて、CPU を空ける</h3><p>GPU 描画を設定で選ぶと、写真の拡大・ぼかし・重ね合わせを内蔵 GPU(OpenGL ES 3.2)で行います(既定は CPU 描画)。作者の実機で写真画面の CPU 使用率の中央値は約 0.8%(1 コア = 100%)でした。測定条件は <a href="https://github.com/ysogabe/miharashi/blob/main/docs/poc/POC-005.md">GPU 描画の検証記録</a>にあります。</p></article>
         <article class="feature"><span class="micro-label">DISPLAY REFRESH</span><h3>固定表示の焼き付きを抑える</h3><p>航空機の画面では、既定で 5 分ごとに短いグリッチと暗転を挟み、表示位置を数 px ずらします。間隔や対象画面は設定で変更できます。T3 Agent 画面はこの演出に未対応です。</p></article>
       </div>
-      <p class="shot-note">5 画面すべてが初期設定で出るわけではありません。室内環境と天気には Home Assistant または予報地域、航空機には readsb の接続先が必要です。T3 Agent・自動巡回・操作パネル API は既定で無効のため、設定で有効にします。モニターの在宅連動には Home Assistant の設定が必要です。手順は <a href="https://github.com/ysogabe/miharashi/blob/main/docs/USAGE.md">使い方</a>にあります。</p>
+      <p class="shot-note">6 画面すべてが初期設定で出るわけではありません。室内環境と天気には Home Assistant または予報地域、航空機には readsb の接続先が必要です。T3 Agent・3D プリンタ・自動巡回・操作パネル API は既定で無効のため、設定で有効にします。3D プリンタには、LAN の Anycubic Kobra 3 のアドレスも設定します。モニターの在宅連動には Home Assistant の設定が必要です。手順は <a href="https://github.com/ysogabe/miharashi/blob/main/docs/USAGE.md">使い方</a>にあります。</p>
     </section>
 
     <section class="operation-section" id="panel" aria-labelledby="panel-title">
