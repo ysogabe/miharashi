@@ -2384,15 +2384,15 @@ fn printer_check_waits_for_the_processing_of_an_info_received_before_the_limit()
     let mut wiring = rig.wiring(&h);
     wiring.timings.info_dead = Duration::from_secs(20);
     wiring.timings.connack_wait = Duration::from_secs(20);
-    // 受けてから合成・公開するまで 900ms かかる。check の期限(600ms)はその途中に来る
-    wiring.gate.apply_delay_ms.store(900, Ordering::Relaxed);
+    // 受けてから合成・公開するまで 1500ms かかる。check の期限(900ms)はその途中に来る(受信 + 遅れが期限 + 2 秒の内側)
+    wiring.gate.apply_delay_ms.store(1500, Ordering::Relaxed);
     let started = Instant::now();
     let out = check::run_with(
         LOCAL.into(),
         60,
         wiring,
         h.stop.clone(),
-        Duration::from_millis(600),
+        Duration::from_millis(900),
     );
     assert_eq!(out.code, 0, "{}", out.text);
     assert!(out.text.starts_with("printer-check: ok"), "{}", out.text);
@@ -2405,7 +2405,7 @@ fn printer_check_waits_for_the_processing_of_an_info_received_before_the_limit()
         .and_then(|s| s.parse().ok())
         .expect("elapsed_ms");
     assert!(
-        (250..=600).contains(&ms),
+        (250..=900).contains(&ms),
         "経過時間は受けた時刻(処理の遅れを含まない): {ms}ms"
     );
     assert!(
