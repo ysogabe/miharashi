@@ -24,6 +24,8 @@ struct Fake {
     alive: AtomicUsize,
     max_alive: AtomicUsize,
     release: AtomicBool,
+    /// 止めたあとに渡したフレームが受け取られてしまった(あってはならない)
+    late_push_accepted: AtomicBool,
     ips: Mutex<Vec<Ipv4Addr>>,
 }
 
@@ -35,6 +37,7 @@ impl Fake {
             alive: AtomicUsize::new(0),
             max_alive: AtomicUsize::new(0),
             release: AtomicBool::new(false),
+            late_push_accepted: AtomicBool::new(false),
             ips: Mutex::new(Vec::new()),
         })
     }
@@ -75,8 +78,10 @@ impl VideoSource for Fake {
                 while !(ctl.stopped() && self.release.load(Ordering::SeqCst)) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                // 止めたあとで渡したフレームは捨てられる
-                assert!(!ctl.push(picture()));
+                // 止めたあとで渡したフレームは捨てられる(結果は試験が見る。スレッドの中の assert は握りつぶされる)
+                if ctl.push(picture()) {
+                    self.late_push_accepted.store(true, Ordering::SeqCst);
+                }
                 Ok(())
             }
         };
@@ -423,6 +428,10 @@ fn the_next_thread_waits_until_the_previous_one_has_finished() {
     }
     assert_eq!(r.fake.starts(), 2, "終わったあとに次のスレッドが起きる");
     assert_eq!(r.fake.max_alive.load(Ordering::SeqCst), 1, "重ならない");
+    assert!(
+        !r.fake.late_push_accepted.load(Ordering::SeqCst),
+        "止めたあとのフレームは捨てられる"
+    );
     // Start は重ねて送っていない
     assert_eq!(r.sent, [(2000, Outgoing::CameraStart)]);
 }

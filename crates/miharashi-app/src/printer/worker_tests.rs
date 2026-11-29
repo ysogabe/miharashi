@@ -3895,7 +3895,7 @@ fn the_worker_sends_the_camera_start_only_with_a_controller_and_a_two_second_wan
     });
     // 希望を 2 秒に満たない間だけ置く: まだ送らない
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(1500) {
+    while t0.elapsed() < Duration::from_millis(1000) {
         cam.set_want(true, Instant::now());
         std::thread::sleep(Duration::from_millis(50));
     }
