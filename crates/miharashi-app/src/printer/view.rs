@@ -2,14 +2,19 @@
 //!
 //! `PrinterView` には、`report.rs` で掃除して伏せた値と、ここで整えた表示用の文字列(時刻・n 分前)だけが入る。
 //! 探索の文書・認証情報・IP・deviceId は元の状態にも無い。
-use super::report::{AceBox, ErrorSource, Job, JobEnd, PrinterError, Temp};
+use super::report::{
+    AceBox, ErrorSource, Job, JobEnd, PRINT_FILAMENT_RUNOUT_CODE, PrinterError, ReportKind, Temp,
+};
 use super::{Link, PrinterSnapshot, TempHistory, TempSample};
 use chrono::{DateTime, Datelike, Local, TimeDelta};
 use miharashi_render::printer::{
     AceView, CenterView, ErrorView, Freshness, JobResult, JobView, Phase, PrinterAlertKind,
-    PrinterAlertView, PrinterView, SlotView, TempPoint, TempSeries, TempView,
+    PrinterAlertView, PrinterView, SlotState, SlotView, TempPoint, TempSeries, TempView,
 };
 use std::time::{Duration, Instant};
+
+/// フィラメント切れ(`print` の code 10107)の案内文。
+pub const FILAMENT_RUNOUT_GUIDE: &str = "フィラメントが切れました。交換して再開してください";
 
 /// 表示に使う時刻の元(`Instant` と壁時計の対)。試験と見本の PNG が固定できるよう、引数で受ける。
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +76,7 @@ fn job_view(j: &Job, remain_at: Option<Instant>, clock: &Clock) -> JobView {
         elapsed_min: j.print_time_min,
         eta,
         paused: j.paused,
+        resuming: j.resuming,
         result: j.end.map(|e| match e {
             JobEnd::Finished => JobResult::Finished,
             JobEnd::Stopped => JobResult::Stopped,
@@ -133,6 +139,11 @@ fn ace_view(boxes: &[AceBox]) -> Option<AceView> {
                 material: s.and_then(|s| s.material.clone()),
                 color: s.and_then(|s| s.color),
                 loaded: b.loaded_slot == Some(i),
+                state: match s.and_then(|s| s.status) {
+                    Some(4) => SlotState::Runout,
+                    Some(7) => SlotState::Empty,
+                    _ => SlotState::Normal,
+                },
             }
         })
         .collect();
@@ -156,14 +167,22 @@ fn ace_view(boxes: &[AceBox]) -> Option<AceView> {
 /// 同じ発生時の値を出す。
 pub fn alert_view(e: &PrinterError, confirmed: bool) -> PrinterAlertView {
     let at = &e.at_open;
+    let runout =
+        e.source == ErrorSource::Report(ReportKind::Print) && e.code == PRINT_FILAMENT_RUNOUT_CODE;
     PrinterAlertView {
         kind: match e.source {
+            _ if runout => PrinterAlertKind::FilamentRunout,
             ErrorSource::Report(_) => PrinterAlertKind::Printer,
             ErrorSource::AceFeed => PrinterAlertKind::Ace,
             ErrorSource::JobFailed => PrinterAlertKind::JobFailed,
         },
         code: e.code,
-        message: e.msg.clone(),
+        // フィラメント切れは、プリンタの英語の原文(`Filament is runout`)の代わりに案内文を出す
+        message: if runout {
+            FILAMENT_RUNOUT_GUIDE.to_string()
+        } else {
+            e.msg.clone()
+        },
         time: DateTime::<Local>::from(e.opened_at)
             .format("%H:%M")
             .to_string(),
@@ -315,6 +334,7 @@ mod tests {
             print_time_min: Some(30),
             remain_time_min: Some(90),
             paused: false,
+            resuming: false,
             end: None,
         }
     }
@@ -817,5 +837,85 @@ mod tests {
     #[test]
     fn clock_text_has_the_weekday() {
         assert_eq!(clock_text(&wall()), "2026/01/01 (木)  12:00");
+    }
+
+    fn print_error(code: i64) -> PrinterError {
+        PrinterError {
+            source: ErrorSource::Report(ReportKind::Print),
+            code,
+            msg: "Filament is runout".to_string(),
+            occurrence: 1,
+            opened_at: SystemTime::UNIX_EPOCH,
+            at_open: ErrorContext::default(),
+        }
+    }
+
+    /// フィラメント切れ(`print` の 10107)は専用の見出しと案内文。原文の英語は出さない。ほかのコードは今までどおり。
+    #[test]
+    fn filament_runout_has_its_own_heading_and_guide() {
+        let v = alert_view(&print_error(PRINT_FILAMENT_RUNOUT_CODE), true);
+        assert_eq!(v.kind, PrinterAlertKind::FilamentRunout);
+        assert_eq!(v.kind.heading(), "フィラメント切れ");
+        assert_eq!(v.message, FILAMENT_RUNOUT_GUIDE);
+        assert_eq!(v.code, 10107);
+        let other = alert_view(&print_error(12345), true);
+        assert_eq!(other.kind, PrinterAlertKind::Printer);
+        assert_eq!(other.message, "Filament is runout");
+        // 同じコードでも、元が違えば(info など)ふつうのエラー
+        let mut e = print_error(PRINT_FILAMENT_RUNOUT_CODE);
+        e.source = ErrorSource::Report(ReportKind::Info);
+        assert_eq!(alert_view(&e, true).kind, PrinterAlertKind::Printer);
+    }
+
+    /// スロットの `status` 4(切れた)・7(空)は、材質・色より先に出す(抜いた直後は材質が空・色 0,0,0)。
+    #[test]
+    fn slot_status_runout_and_empty_are_shown_before_material_and_color() {
+        let slot = |index: u8, material: Option<&str>, color: [u8; 3], status: u8| AceSlot {
+            index,
+            material: material.map(str::to_string),
+            color: Some(color),
+            status: Some(status),
+        };
+        let b = AceBox {
+            id: 0,
+            feed_code: None,
+            loaded_slot: None,
+            temp: None,
+            drying: Drying::default(),
+            slots: vec![
+                slot(0, Some("PETG"), [255, 255, 255], 4),
+                slot(1, None, [0, 0, 0], 7),
+                slot(2, Some("PLA"), [10, 20, 30], 7),
+                slot(3, Some("PLA"), [10, 20, 30], 5),
+            ],
+        };
+        let v = ace_view(&[b]).expect("箱");
+        let states: Vec<_> = v.slots.iter().map(|s| s.state).collect();
+        assert_eq!(
+            states,
+            [
+                SlotState::Runout,
+                SlotState::Empty,
+                SlotState::Empty,
+                SlotState::Normal
+            ]
+        );
+        // 材質・色は持ったまま(出し分けは描く側)
+        assert_eq!(v.slots[0].material.as_deref(), Some("PETG"));
+    }
+
+    /// 再開の途中(`pause` = 3)は、一時停止に準じて「再開中」。
+    #[test]
+    fn resuming_job_is_shown_as_paused_with_the_resuming_label() {
+        let c = clock();
+        let mut job = printing_job();
+        job.paused = true;
+        job.resuming = true;
+        let s = online(&c, Some(job));
+        let v = view_of(&s, &c, 60, CenterView::Plain, false);
+        let Phase::Printing(j) = v.phase else {
+            panic!("印刷中");
+        };
+        assert!(j.paused && j.resuming);
     }
 }

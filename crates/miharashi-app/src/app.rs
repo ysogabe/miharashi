@@ -1,6 +1,7 @@
 //! 画面ロジック。`ScreenManager`(manager.rs)が登録した画面(screens/)を切り替え、runtime からは `App` として見える。
 //! 画面を足すときは `kiosk` の登録に足す(docs/DESIGN-screen-interface.md)。
 pub mod manager;
+mod printer_alerts;
 pub mod screens {
     pub mod agents;
     pub mod aircraft;
@@ -274,9 +275,11 @@ fn kiosk_with_printer(
     }
     // 3D プリンタの取り込みは、画面の `set_presentation` より前(周期の最初)に行う(docs/printer/design.md「1 周期の順番」)
     if let Some(p) = printer {
-        m = m.with_early_provider(Box::new(crate::printer::PrinterProvider::with_stop(
-            p.shared, p.stop,
-        )));
+        m = m
+            .with_early_provider(Box::new(crate::printer::PrinterProvider::with_stop(
+                p.shared, p.stop,
+            )))
+            .with_printer_alerts(cfg.printer.stale_secs);
     }
     m = m.with_admin(|a| {
         a.geoframe = admin_geoframe;
@@ -306,6 +309,8 @@ use screens::agents::AgentScreen;
 
 #[cfg(test)]
 mod cube_tests;
+#[cfg(test)]
+mod printer_alert_tests;
 #[cfg(test)]
 mod scene_tests;
 #[cfg(test)]
@@ -1112,6 +1117,7 @@ mod tests {
             print_time_min: Some(1),
             remain_time_min: Some(10),
             paused: false,
+            resuming: false,
             end,
         };
         let build = |steps: &[crate::config::RotationStep]| {
@@ -1203,6 +1209,7 @@ mod tests {
             print_time_min: Some(1),
             remain_time_min: Some(10),
             paused: false,
+            resuming: false,
             end,
         };
         // `secs` は blank・printer(空なら飛ばす)・status の順に回る

@@ -478,6 +478,7 @@ mod tests {
             print_time_min: Some(30),
             remain_time_min: Some(90),
             paused: false,
+            resuming: false,
             end,
         }
     }

@@ -369,6 +369,7 @@ mod tests {
             print_time_min: None,
             remain_time_min: None,
             paused: false,
+            resuming: false,
             end,
         };
         s.state.job = Some(job(None));

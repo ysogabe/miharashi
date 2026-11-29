@@ -519,6 +519,8 @@ pub struct Job {
     pub print_time_min: Option<u32>,
     pub remain_time_min: Option<u32>,
     pub paused: bool,
+    /// 再開の途中(`info.project.pause` = 3。`paused` も立てて、表示は一時停止に準じる)
+    pub resuming: bool,
     /// `None` なら終わっていない
     pub end: Option<JobEnd>,
 }
@@ -860,8 +862,10 @@ fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
         })
         .and_then(|p| p.print_status)
     });
-    let pause = int_in(o.get("pause"), 0, 1);
-    let paused = pause == Some(1) || state_kind == Some(JobState::Paused);
+    // 0 = 動作中、1 = 一時停止、3 = 再開の途中(実機、POC-009 付録 B)。2 などほかの値は意味が分からないので捨てる
+    let pause = int_in(o.get("pause"), 0, 3).filter(|n| *n != 2);
+    let resuming = pause == Some(3);
+    let paused = matches!(pause, Some(1 | 3)) || state_kind == Some(JobState::Paused);
     let end = job_end(state_kind, print_status);
     let job = Job {
         filename,
@@ -875,6 +879,7 @@ fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
         print_time_min: minutes(o.get("print_time")),
         remain_time_min: minutes(o.get("remain_time")),
         paused,
+        resuming,
         end,
     };
     // 前の値の持ち越し(`print_status`)は数えない。このレポートの値で読めたものだけ。`state` は、伏せたあとの
@@ -1205,6 +1210,11 @@ fn settle_ace_feed(state: &mut PrinterState, ctx: &ApplyCtx<'_>, out: &mut Appli
 
 // エラーの開閉
 
+/// `print` の `code` 10401(`用户发起`。一時停止の理由)。エラーとして扱わない。
+pub const PRINT_USER_PAUSE_CODE: i64 = 10401;
+/// `print` の `code` 10107(`Filament is runout`。フィラメント切れ)。
+pub const PRINT_FILAMENT_RUNOUT_CODE: i64 = 10107;
+
 /// 発生番号を 1 つ進めて返す。`u64::MAX` に達したら新しく振らない(`None`)。
 /// (`fetch_update` はこのツールチェーンで `try_update` に名前が変わった)
 fn next_occurrence(counter: &AtomicU64) -> Option<u64> {
@@ -1501,11 +1511,13 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
             settle_ace_feed(state, ctx, &mut out);
         }
         ReportType::Print => {
-            // 中身と届く条件は実機で見ていない。ジョブの正は `info.project` なので、エラーの `code` だけ見る
+            // ジョブの正は `info.project` なので、エラーの `code` だけ見る。
+            // 10401(`用户发起`)は一時停止の理由で、エラーではない(手で一時停止しても届く)。開かず、
+            // 開いている 10107(フィラメント切れ)も閉じない・開き直さない(POC-009 付録 B)
             update_error(
                 state,
                 ErrorSource::Report(ReportKind::Print),
-                code,
+                code.filter(|c| *c != PRINT_USER_PAUSE_CODE),
                 &msg,
                 ctx,
                 &mut out,
@@ -3074,6 +3086,7 @@ mod tests {
             print_time_min: None,
             remain_time_min: Some(u32::MAX),
             paused: false,
+            resuming: false,
             end: None,
         };
         // 範囲外の値は読み込みで落ちるが、型として大きな値を渡されても panic しない
@@ -3417,5 +3430,75 @@ mod tests {
         assert_eq!(rig.state.printer_state, None);
         let a = applied(rig.apply(json!({"type": "info", "code": 200, "data": {"state": "\n"}})));
         assert!(!a.valid_info);
+    }
+
+    // ---- 実機のフィラメント切れ(POC-009 付録 B) ----
+
+    fn print_pause(code: i64, msg: &str) -> Value {
+        json!({"type": "print", "action": "pause", "state": "paused", "code": code, "msg": msg,
+               "data": {"progress": 38}})
+    }
+
+    /// 10107 のあとの 10401(`用户发起`)は、エラーとして開かず、開いている 10107 も閉じない・開き直さない。
+    /// 再開の `print` `resume` の 200 で 10107 が閉じる。
+    #[test]
+    fn filament_runout_survives_the_user_pause_code_and_closes_on_resume() {
+        let mut rig = Rig::new();
+        rig.apply(info_sample());
+        let a = applied(rig.apply(print_pause(10107, "Filament is runout")));
+        assert_eq!(a.opened, [1]);
+        assert_eq!(rig.state.errors[0].code, PRINT_FILAMENT_RUNOUT_CODE);
+        let before = rig.state.errors.clone();
+        // 10401: 何も動かさない(開かない・閉じない・確かめたことにもしない)
+        let a = applied(rig.apply(print_pause(10401, "用户发起")));
+        assert!(a.opened.is_empty() && a.closed.is_empty() && a.confirmed.is_empty());
+        assert!(a.code_read, "コードは読めた(届いたことは数える)");
+        assert_eq!(rig.state.errors, before, "発生番号・コード・原文はそのまま");
+        // 再開の途中の info(pause = 3)でも動かさない
+        let mut v = info_sample();
+        v["data"]["project"]["pause"] = json!(3);
+        rig.apply(v);
+        assert_eq!(rig.state.errors, before);
+        // 再開: print resume の 200 で閉じる
+        let a = applied(rig.apply(
+            json!({"type": "print", "action": "resume", "state": "resuming", "code": 200, "msg": "done"}),
+        ));
+        assert_eq!(a.closed, [1]);
+        assert!(rig.state.errors.is_empty());
+        // 10401 だけ(手の一時停止)ではエラーが無い
+        let mut rig = Rig::new();
+        rig.apply(info_sample());
+        let a = applied(rig.apply(print_pause(10401, "用户发起")));
+        assert!(a.opened.is_empty() && a.closed.is_empty());
+        assert!(rig.state.errors.is_empty());
+        // 10401 は printer 以外の元では普通のコード(info の 10401 はエラー)
+        let a = applied(rig.apply(json!({"type": "info", "code": 10401, "msg": "x"})));
+        assert_eq!(a.opened.len(), 1);
+    }
+
+    /// `info.project.pause` = 3 は再開の途中(一時停止に準じて、`resuming` も立てる)。0・1 はこれまでどおりで、
+    /// 3 以外の範囲外(2・7)は捨てる。
+    #[test]
+    fn pause_three_means_resuming_and_is_not_discarded() {
+        let pause = |n: i64| {
+            let mut rig = Rig::new();
+            let mut v = info_sample();
+            v["data"]["project"]["pause"] = json!(n);
+            rig.apply(v);
+            let j = rig.state.job.unwrap();
+            (j.paused, j.resuming)
+        };
+        assert_eq!(pause(0), (false, false));
+        assert_eq!(pause(1), (true, false));
+        assert_eq!(pause(3), (true, true));
+        assert_eq!(pause(2), (false, false), "意味が分からない値は捨てる");
+        assert_eq!(pause(7), (false, false));
+        // pause だけの project も、有効な項目として読める
+        let mut rig = Rig::new();
+        let a = applied(
+            rig.apply(json!({"type": "info", "code": 200, "data": {"project": {"pause": 3}}})),
+        );
+        assert!(a.valid_info);
+        assert!(rig.state.job.unwrap().resuming);
     }
 }

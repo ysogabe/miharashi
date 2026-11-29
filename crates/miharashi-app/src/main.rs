@@ -502,7 +502,7 @@ fn png_with(cli: Cli, open: &OpenGles) -> Result<(), String> {
         vrm_gles_fixtures(check, &cfg, &cli, size, &out, fixture_wall())?;
     }
     println!(
-        "wrote {}/{{status,status-details,menu,photo,alert-quake,alert-disaster,trip-card,everyday-card,aircraft,aircraft-trail-short,aircraft-trail-long,aircraft-focus,aircraft-empty,room,room-offline,room-empty,refresh-glitch,refresh-return,scene-notice,agents-overview,agents-busy,agents-new-*,agents-changed-*,agents-stale,agents-empty,agents-multi-two,agents-multi-stale,agents-multi-four,daidai,daidai-working,daidai-milestone,daidai-making,daidai-empty,printer*,alert-printer}}.png ({}x{})",
+        "wrote {}/{{status,status-details,menu,photo,alert-quake,alert-disaster,trip-card,everyday-card,aircraft,aircraft-trail-short,aircraft-trail-long,aircraft-focus,aircraft-empty,room,room-offline,room-empty,refresh-glitch,refresh-return,scene-notice,agents-overview,agents-busy,agents-new-*,agents-changed-*,agents-stale,agents-empty,agents-multi-two,agents-multi-stale,agents-multi-four,daidai,daidai-working,daidai-milestone,daidai-making,daidai-empty,printer*,alert-printer*}}.png ({}x{})",
         out.display(),
         size.0,
         size.1

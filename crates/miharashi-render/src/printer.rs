@@ -79,6 +79,8 @@ pub struct JobView {
     /// 終了予定の時刻("14:32")。呼び出し側が壁時計から作る
     pub eta: Option<String>,
     pub paused: bool,
+    /// 再開の途中(`paused` も立てる。表示は一時停止に準じ、文言だけ「再開中」)
+    pub resuming: bool,
     /// 終わっているジョブだけ
     pub result: Option<JobResult>,
 }
@@ -133,6 +135,17 @@ pub struct TempSeries {
     pub bed: Vec<TempPoint>,
 }
 
+/// スロットの状態(実機の `status`: 4 = 切れた、7 = 空(抜いた)。ほかは通常として材質・色を出す)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SlotState {
+    #[default]
+    Normal,
+    /// フィラメントが切れた(`status` 4)
+    Runout,
+    /// 空(`status` 7。抜いた直後は材質が空・色が 0,0,0 で届く)
+    Empty,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlotView {
     /// 表示用の番号(1 始まり)
@@ -141,6 +154,8 @@ pub struct SlotView {
     pub color: Option<[u8; 3]>,
     /// 給紙中
     pub loaded: bool,
+    /// 切れた・空は、材質・色より先に出す
+    pub state: SlotState,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -158,6 +173,8 @@ pub enum PrinterAlertKind {
     Printer,
     Ace,
     JobFailed,
+    /// `print` の code 10107(実機のフィラメント切れ)
+    FilamentRunout,
 }
 
 impl PrinterAlertKind {
@@ -166,6 +183,7 @@ impl PrinterAlertKind {
             Self::Printer => "プリンタのエラー",
             Self::Ace => "ACE のエラー",
             Self::JobFailed => "印刷に失敗しました",
+            Self::FilamentRunout => "フィラメント切れ",
         }
     }
 }
@@ -623,6 +641,7 @@ fn badge_of(v: &PrinterView) -> Option<(String, [u8; 4])> {
         Freshness::Stale { secs } => (format!("STALE {}前", fmt_age(*secs)), WARN),
         Freshness::Live => match (&v.error, &v.phase) {
             (Some(e), _) if e.card.confirmed => ("ERROR".to_string(), CRIT),
+            (_, Phase::Printing(j)) if j.resuming => ("RESUMING".to_string(), WARN),
             (_, Phase::Printing(j)) if j.paused => ("PAUSED".to_string(), WARN),
             (_, Phase::Printing(_)) => ("PRINTING".to_string(), ACCENT),
             _ => ("IDLE".to_string(), GREY),
@@ -814,7 +833,9 @@ fn left_column(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, v: &Printe
             }
             let pct = j.progress.map_or("--%".to_string(), |p| format!("{p}%"));
             draw_center(c, t, &pct, cx, cy - r * 0.38, r * 0.8, inner, FG);
-            let state = if j.paused {
+            let state = if j.resuming {
+                "再開中"
+            } else if j.paused {
                 "一時停止中"
             } else {
                 "印刷中"
@@ -1197,6 +1218,7 @@ fn ace_column(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, ace: Option
                     material: None,
                     color: None,
                     loaded: false,
+                    state: SlotState::Normal,
                 },
             ),
         }
@@ -1253,10 +1275,12 @@ fn slot_row(c: &mut Canvas, t: &mut TextEngine, k: f32, rs: f32, r: Rect, _i: us
         );
         text_w = (px - 16.0 * k - tx).max(0.0);
     }
-    let (name, color) = match &s.material {
-        Some(m) => (m.as_str(), FG),
-        None if s.color.is_some() => ("不明", DIM),
-        None => ("空", DIM),
+    let (name, color) = match (&s.state, &s.material) {
+        (SlotState::Runout, _) => ("切れ", CRIT),
+        (SlotState::Empty, _) => ("空", DIM),
+        (_, Some(m)) => (m.as_str(), FG),
+        (_, None) if s.color.is_some() => ("不明", DIM),
+        (_, None) => ("空", DIM),
     };
     fit_left(
         c,
@@ -1938,6 +1962,7 @@ mod tests {
             elapsed_min: Some(61),
             eta: Some("13:23".to_string()),
             paused: false,
+            resuming: false,
             result: None,
         }
     }
@@ -1996,6 +2021,7 @@ mod tests {
                                 [i as usize],
                         ),
                         loaded: i == 1,
+                        state: SlotState::Normal,
                     })
                     .collect(),
                 temp: Some(32),
@@ -2230,5 +2256,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn render_bytes(v: &PrinterView) -> Vec<u8> {
+        let mut c = Canvas::new(2560, 1080);
+        printer_screen(&mut c, &mut text(), v);
+        c.pixmap.data().to_vec()
+    }
+
+    /// 切れた・空のスロットは、材質・色があっても通常とは違う絵になる(切れ と 空 も互いに違う)。
+    #[test]
+    fn runout_and_empty_slots_look_different_from_a_normal_slot() {
+        let with = |state: SlotState| {
+            let mut v = base(Phase::Printing(job("example.gcode")));
+            if let Some(ace) = v.ace.as_mut() {
+                ace.slots[0].state = state;
+                ace.slots[0].material = Some("PETG".to_string());
+            }
+            render_bytes(&v)
+        };
+        let (normal, runout, empty) = (
+            with(SlotState::Normal),
+            with(SlotState::Runout),
+            with(SlotState::Empty),
+        );
+        assert!(normal != runout && normal != empty && runout != empty);
+    }
+
+    /// 再開中は、一時停止中とは違う文言(同じ色)で描く。
+    #[test]
+    fn resuming_is_labelled_differently_from_paused() {
+        let with = |paused: bool, resuming: bool| {
+            let mut j = job("example.gcode");
+            j.paused = paused;
+            j.resuming = resuming;
+            render_bytes(&base(Phase::Printing(j)))
+        };
+        let (running, paused, resuming) = (with(false, false), with(true, false), with(true, true));
+        assert!(running != paused && paused != resuming && running != resuming);
+    }
+
+    #[test]
+    fn filament_runout_heading() {
+        assert_eq!(
+            PrinterAlertKind::FilamentRunout.heading(),
+            "フィラメント切れ"
+        );
     }
 }

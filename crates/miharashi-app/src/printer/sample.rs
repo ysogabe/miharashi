@@ -51,6 +51,7 @@ fn sample_job() -> Job {
         print_time_min: Some(61),
         remain_time_min: Some(83),
         paused: false,
+        resuming: false,
         end: None,
     }
 }
@@ -126,6 +127,47 @@ fn sample_error_with(wall: &DateTime<Local>, msg: &str, filename: &str) -> Print
 
 fn sample_error(wall: &DateTime<Local>) -> PrinterError {
     sample_error_with(wall, SAMPLE_MESSAGE, SAMPLE_NAME)
+}
+
+/// フィラメント切れの見本(実機の電文に似せた作り物): 一時停止中で、スロット 1 が切れ(status 4)、
+/// スロット 3 が空(status 7、抜いた直後なので材質が空・色 0,0,0)。`resuming` なら再開の途中(エラーは閉じている)。
+fn runout_snapshot(now: Instant, wall: &DateTime<Local>, resuming: bool) -> PrinterSnapshot {
+    let job = Job {
+        state: Some("paused".to_string()),
+        paused: true,
+        resuming,
+        ..sample_job()
+    };
+    let mut s = base_snapshot(now, Some(job));
+    if let Some(b) = s.state.ace.first_mut() {
+        b.loaded_slot = None;
+        if let Some(slot) = b.slots.get_mut(0) {
+            slot.status = Some(4);
+        }
+        if let Some(slot) = b.slots.get_mut(2) {
+            slot.material = None;
+            slot.color = Some([0, 0, 0]);
+            slot.status = Some(7);
+        }
+    }
+    if !resuming {
+        s.state.errors = vec![PrinterError {
+            source: ErrorSource::Report(ReportKind::Print),
+            code: 10107,
+            msg: "Filament is runout".to_string(),
+            occurrence: 1,
+            opened_at: SystemTime::from(*wall),
+            at_open: ErrorContext {
+                filename: Some(SAMPLE_NAME.to_string()),
+                progress: Some(42),
+                layer: Some(123),
+                total_layers: Some(456),
+                nozzle: Some(215),
+                bed: Some(60),
+            },
+        }];
+    }
+    s
 }
 
 fn base_snapshot(now: Instant, job: Option<Job>) -> PrinterSnapshot {
@@ -227,8 +269,15 @@ fn views(clock: &Clock) -> Vec<(&'static str, PrinterView)> {
         false,
     );
     let thumb = framed("3D", FrameContent::Image(fake_thumbnail()));
+    let runout = runout_snapshot(now, &wall, false);
+    let resuming = runout_snapshot(now, &wall, true);
     vec![
         ("printer", v(&printing, CenterView::Plain, false)),
+        (
+            "printer-filament-runout",
+            v(&runout, CenterView::Plain, false),
+        ),
+        ("printer-resuming", v(&resuming, CenterView::Plain, false)),
         ("printer-idle", v(&idle, CenterView::Plain, false)),
         ("printer-stale", stale_view),
         ("printer-offline", offline_view),
@@ -296,7 +345,15 @@ fn alert_sample(clock: &Clock) -> Option<PrinterAlertView> {
         .map(|e| e.card)
 }
 
-/// 見本の PNG を `out` に書く。名前は `printer*` と `alert-printer`。
+/// フィラメント切れの全画面のアラートの見本。
+fn runout_alert(clock: &Clock) -> Option<PrinterAlertView> {
+    let s = runout_snapshot(clock.now, &clock.wall, false);
+    view_of(&s, clock, STALE_SECS, CenterView::Plain, false)
+        .error
+        .map(|e| e.card)
+}
+
+/// 見本の PNG を `out` に書く。名前は `printer*` と `alert-printer*`。
 pub fn write_fixtures(
     out: &std::path::Path,
     size: (u32, u32),
@@ -325,6 +382,20 @@ pub fn write_fixtures(
         &miharashi_render::alert::AlertView::Printer(alert),
     );
     c.save_png(&out.join("alert-printer.png"))?;
+    // フィラメント切れ(実機の電文に似せた見本)の全画面のアラート。下の画面は、一時停止中・スロット 1 が切れ
+    let alert = runout_alert(&clock).ok_or("見本のフィラメント切れのカードを作れない")?;
+    let paused = runout_snapshot(clock.now, &clock.wall, true);
+    printer_screen(
+        &mut c,
+        text,
+        &view_of(&paused, &clock, STALE_SECS, CenterView::Plain, false),
+    );
+    miharashi_render::alert::overlay(
+        &mut c,
+        text,
+        &miharashi_render::alert::AlertView::Printer(alert),
+    );
+    c.save_png(&out.join("alert-printer-filament.png"))?;
     // 長いジョブ名・長い原文(1920×1080。カードと畳んだ帯に収まる)
     let mut c = Canvas::new(LONG_SIZE.0, LONG_SIZE.1);
     for (name, view) in long_views(&clock) {
@@ -365,10 +436,18 @@ mod tests {
             "printer-error",
             "printer-error-folded",
             "printer-3d-thumb",
+            "printer-filament-runout",
+            "printer-resuming",
         ] {
             assert!(names.contains(&want), "{want}");
         }
         assert!(alert_sample(&clock).is_some_and(|a| a.confirmed));
+        let runout = runout_alert(&clock).expect("フィラメント切れのカード");
+        assert_eq!(
+            runout.kind,
+            miharashi_render::printer::PrinterAlertKind::FilamentRunout
+        );
+        assert_eq!(runout.message, super::super::view::FILAMENT_RUNOUT_GUIDE);
     }
 
     /// 長いジョブ名は「…」で終わり、長い原文(120 文字超)はカード・全画面のアラート・畳んだ帯のどれでも

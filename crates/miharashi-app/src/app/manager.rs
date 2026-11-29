@@ -4,6 +4,7 @@
 //! そのたびに画面全体の位置を数 px ずらす。
 //! 自動巡回(§4.2)が有効なら、設定の順番と秒数で画面を回す。操作があればしばらく止め、時間がたったら次の手順から戻る。
 use super::DataSource;
+use super::printer_alerts::PrinterAlerts;
 use crate::config::RotationStep;
 use crate::screen::{
     App, Composite, GlScene, KeyPress, PanelKeys, PanelRotation, PanelView, Provider,
@@ -75,6 +76,11 @@ pub struct ScreenManager {
     /// 表示中のアラートと、閉じる時刻
     alert: Option<(AlertView, Instant)>,
     alert_len: Duration,
+    /// 3D プリンタのアラートの枠(`[printer]` が有効なときだけ)。地震・災害の枠(`alert`)とは別に持ち、
+    /// どちらを見せるかは `visible_alert` が決める
+    printer_alerts: Option<PrinterAlerts>,
+    /// 前の周期に見えていたアラート。替わったら再描画と GPU の重ね絵の作り直しを求める
+    last_visible: Option<AlertView>,
     /// runtime が知らせる出力の電源状態。Agent 演出は消灯中に止める。
     display_on: bool,
     /// モニターの手動オーバーライドが force_off か(消えているあいだのパネルのキーのラベルに使う)
@@ -146,6 +152,8 @@ impl ScreenManager {
             alerts: None,
             alert: None,
             alert_len,
+            printer_alerts: None,
+            last_visible: None,
             display_on: true,
             display_forced_off: false,
             refresh: None,
@@ -183,6 +191,12 @@ impl ScreenManager {
     pub fn with_early_provider(mut self, mut p: Box<dyn Provider>) -> Self {
         p.update(&mut self.world);
         self.early_providers.push(p);
+        self
+    }
+
+    /// 3D プリンタのアラートの枠を有効にする(`[printer]` が有効なとき)。`stale_secs` は `[printer] stale_secs`。
+    pub fn with_printer_alerts(mut self, stale_secs: u64) -> Self {
+        self.printer_alerts = Some(PrinterAlerts::new(stale_secs));
         self
     }
 
@@ -374,7 +388,7 @@ impl ScreenManager {
 
     /// 自動巡回を進める。戻り値: 画面を切り替えたか。
     fn tick_rotation(&mut self, now: Instant) -> bool {
-        let frozen = self.alert.is_some() || self.menu.is_some();
+        let frozen = self.visible_alert().is_some() || self.menu.is_some();
         let Self {
             rotation,
             screens,
@@ -464,7 +478,7 @@ impl ScreenManager {
             return true;
         }
         let eligible = ids.iter().any(|id| id == self.screen_id())
-            && self.alert.is_none()
+            && self.visible_alert().is_none()
             && self.menu.is_none();
         if !eligible {
             self.reset_refresh(now);
@@ -544,9 +558,44 @@ impl ScreenManager {
         &self.world.system
     }
 
-    /// アラートを表示中か(画面を消していても点ける)。
+    /// 地震・災害のアラートを表示中か(画面を消していても点ける)。プリンタのアラートは含めない
+    /// (消灯中にモニターを点けない)。
     pub fn alert_active(&self) -> bool {
         self.alert.is_some()
+    }
+
+    /// いま見えるアラート: 地震・災害の枠があればそれ、無ければ点灯中のプリンタの枠。描画(CPU の `layers` と
+    /// GPU の `top`)、画面の覆われ、巡回の停止、キー、操作パネルのキーの表示、焼き付き対策の打ち切りは、
+    /// すべてこれを見る。
+    pub fn visible_alert(&self) -> Option<&AlertView> {
+        pick_visible(&self.alert, &self.printer_alerts)
+    }
+
+    /// プリンタのアラートの帳簿(テスト用)。
+    #[cfg(test)]
+    pub(super) fn printer_alerts(&self) -> Option<&PrinterAlerts> {
+        self.printer_alerts.as_ref()
+    }
+
+    /// プリンタのアラートの枠を更新する(`World.printer` はこの周期の値)。
+    fn update_printer_alerts(&mut self, now: Instant) {
+        let quake = self.alert.is_some();
+        let Self {
+            printer_alerts,
+            world,
+            display_on,
+            alert_len,
+            ..
+        } = self;
+        if let Some(p) = printer_alerts {
+            p.update(
+                world.printer.as_deref(),
+                now,
+                *display_on,
+                quake,
+                *alert_len,
+            );
+        }
     }
 
     fn switch_to(&mut self, i: usize, now: Instant) {
@@ -561,7 +610,7 @@ impl ScreenManager {
     }
 
     fn update_presentation(&mut self, now: Instant) {
-        let covered = self.alert.is_some() || self.menu.is_some();
+        let covered = self.visible_alert().is_some() || self.menu.is_some();
         for (i, screen) in self.screens.iter_mut().enumerate() {
             screen.set_presentation(i == self.current, covered, self.display_on, now);
         }
@@ -595,7 +644,7 @@ impl ScreenManager {
                 menu: wake,
             };
         }
-        if self.alert.is_some() {
+        if self.visible_alert().is_some() {
             let close = Some("閉じる");
             return PanelKeys {
                 prev: close,
@@ -641,8 +690,16 @@ impl ScreenManager {
         self.pause_rotation(now);
         // 演出中のキーは演出を打ち切ってから、ふつうに扱う
         self.reset_refresh(now);
-        // アラート表示中のキーは閉じるだけにする
+        // アラート表示中のキーは、見えているものを閉じるだけにする(地震・災害が見えていれば、それだけ。
+        // プリンタの枠は残り、地震・災害が閉じたあと期限内なら見えるようになる)
         if self.alert.take().is_some() {
+            return true;
+        }
+        if self
+            .printer_alerts
+            .as_mut()
+            .is_some_and(|p| p.dismiss_visible())
+        {
             return true;
         }
         let n = self.screens.len();
@@ -689,6 +746,10 @@ impl ScreenManager {
         self.keys += 1;
         self.force_overlay = true;
         self.alert = None;
+        // 操作パネルの画面の選択は、プリンタの枠も閉じる(地震・災害に隠れていても)
+        if let Some(p) = self.printer_alerts.as_mut() {
+            p.dismiss_visible();
+        }
         self.menu = None;
         let now = Instant::now();
         self.pause_rotation(now);
@@ -711,7 +772,7 @@ impl ScreenManager {
         for s in &mut self.screens {
             s.observe(&self.world, now);
         }
-        // 新しいアラートは前のものを置き換え、表示時間も数え直す
+        // 地震・災害: 新しいアラートは前のものを置き換え、表示時間も数え直す
         let mut latest = None;
         while let Some(v) = self.alerts.as_ref().and_then(|rx| rx.try_recv().ok()) {
             latest = Some(v);
@@ -723,6 +784,13 @@ impl ScreenManager {
         // 表示時間が過ぎたら、ほかの入力が無くても必ず閉じる
         if self.alert.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.alert = None;
+            redraw = true;
+        }
+        // プリンタの枠(地震・災害の枠が閉じたこの周期の値で決める)。見えるアラートが前の周期と違えば、
+        // 描き直しと GPU の重ね絵の作り直しを求める。画面の `set_presentation` はそのあと(覆われがこの周期の値)
+        self.update_printer_alerts(now);
+        if self.visible_alert() != self.last_visible.as_ref() {
+            self.last_visible = self.visible_alert().cloned();
             redraw = true;
         }
         self.update_presentation(now);
@@ -769,26 +837,21 @@ impl ScreenManager {
             world,
             text,
             alert,
+            printer_alerts,
             menu,
             ..
         } = self;
+        let visible = pick_visible(alert, printer_alerts);
         let mut ctx = RenderContext {
             canvas,
             text,
             world,
-            covered: alert.is_some() || menu.is_some(),
+            covered: visible.is_some() || menu.is_some(),
             force_overlay: true,
         };
         screens[*current].render(&mut ctx);
         glitch::shift(ctx.canvas, dx, dy);
-        layers(
-            ctx.canvas,
-            ctx.text,
-            &titles,
-            *current,
-            *menu,
-            alert.as_ref(),
-        );
+        layers(ctx.canvas, ctx.text, &titles, *current, *menu, visible);
     }
 
     fn titles(&self) -> Vec<&'static str> {
@@ -815,13 +878,15 @@ impl ScreenManager {
             world,
             text,
             alert,
+            printer_alerts,
             menu,
             top,
             top_valid,
             scene_screen,
             ..
         } = self;
-        let covered = alert.is_some() || menu.is_some();
+        let visible = pick_visible(alert, printer_alerts);
+        let covered = visible.is_some() || menu.is_some();
         if !covered {
             *top = None;
         }
@@ -876,14 +941,7 @@ impl ScreenManager {
             Composite::Gl(_) => false,
         };
         if draw_alert {
-            layers(
-                ctx.canvas,
-                ctx.text,
-                &titles,
-                *current,
-                *menu,
-                alert.as_ref(),
-            );
+            layers(ctx.canvas, ctx.text, &titles, *current, *menu, visible);
         }
         match &mut comp {
             Composite::Gl(g) => {
@@ -898,7 +956,7 @@ impl ScreenManager {
                     }
                     let c = top.as_mut().expect("上で作った");
                     c.clear(rgba(0, 0, 0, 0));
-                    layers(c, ctx.text, &titles, *current, *menu, alert.as_ref());
+                    layers(c, ctx.text, &titles, *current, *menu, visible);
                     Top::Upload(&c.pixmap)
                 } else {
                     Top::Keep
@@ -938,14 +996,25 @@ fn layers(
     titles: &[&str],
     current: usize,
     menu: Option<usize>,
-    alert: Option<&(AlertView, Instant)>,
+    alert: Option<&AlertView>,
 ) {
     if let Some(sel) = menu {
         menu::menu(canvas, text, titles, current, sel);
     }
-    if let Some((view, _)) = alert {
+    if let Some(view) = alert {
         alert::overlay(canvas, text, view);
     }
+}
+
+/// 見えるアラート(`ScreenManager::visible_alert`)。`render` が `self` を分解しているので、フィールドを受ける形にする。
+fn pick_visible<'a>(
+    alert: &'a Option<(AlertView, Instant)>,
+    printer: &'a Option<PrinterAlerts>,
+) -> Option<&'a AlertView> {
+    alert
+        .as_ref()
+        .map(|(v, _)| v)
+        .or_else(|| printer.as_ref().and_then(|p| p.visible()))
 }
 
 impl App for ScreenManager {
