@@ -1207,12 +1207,11 @@ impl Worker {
             // カメラ: 状態機械が決めたコマンド(開始・停止)だけを送る。`None` ならコマンドもスレッドも無い
             if let Some(cam) = self.wiring.camera.as_mut()
                 && let Some(out) = cam.poll(now, ip, col.camera_present)
+                && let Err(e) = send_camera(&mut wire, &ids, &out)
             {
-                if let Err(e) = send_camera(&mut wire, &ids, &out) {
-                    // 書き込みに失敗したコマンドは、届いたか分からない(Stop も「わからない」に戻して送り直す)
-                    cam.on_command_failed();
-                    return Err(e);
-                }
+                // 書き込みに失敗したコマンドは、届いたか分からない(Stop も「わからない」に戻して送り直す)
+                cam.on_command_failed();
+                return Err(e);
             }
             obs(Event::Tick, col);
         }
