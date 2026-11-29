@@ -333,6 +333,8 @@ impl GlScene for PrinterModelScene {
         self.locs = None;
         self.uploaded = None;
         self.vertex_count = 0;
+        // 場面が持つモデル(最大 22 MB)も手放す。GL が外れたあとは `draw` が呼ばれない
+        self.input = None;
         self.released.set(true);
     }
 }

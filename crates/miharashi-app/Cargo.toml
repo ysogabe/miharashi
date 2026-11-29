@@ -32,8 +32,11 @@ tiny_http = "0.12.0"
 toml = "1.1.8"
 ureq = "3.4.2"
 # 3D プリンタの .gcode.3mf(ZIP)の読み込み。版は固定し、無圧縮と deflate(flate2 の純 Rust 版)だけを読める最小の機能にする
-# (暗号化・bzip2・zstd・lzma などは入れない)。XML は roxmltree(ロックにある版)をノードの数の上限つきで使う
-roxmltree = "=0.20.0"
+# (暗号化・bzip2・zstd・lzma などは入れない)。XML は DOM を作らないストリームの読み方(quick-xml、既定の機能なし)で、
+# 深さ・属性・確保量を読みながら制限する。サムネイルの PNG は tiny-skia と同じ版の png を、バイト数の予算とテキスト・
+# ICC の無視を明示して直接使う
+quick-xml = { version = "=0.42.0", default-features = false }
+png = { version = "=0.18.1", default-features = false }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -42,6 +42,7 @@ fn fixed_wall() -> DateTime<Local> {
 fn sample_job() -> Job {
     Job {
         filename: Some(SAMPLE_NAME.to_string()),
+        model_name: None,
         state: Some("printing".to_string()),
         state_kind: None,
         task_id: Some(1),
@@ -60,6 +61,7 @@ fn sample_job() -> Job {
 fn long_job() -> Job {
     Job {
         filename: Some(LONG_NAME.to_string()),
+        model_name: None,
         ..sample_job()
     }
 }

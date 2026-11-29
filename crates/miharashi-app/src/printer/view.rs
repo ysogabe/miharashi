@@ -324,6 +324,7 @@ mod tests {
     fn printing_job() -> Job {
         Job {
             filename: Some("sample.gcode".to_string()),
+            model_name: None,
             state: Some("printing".to_string()),
             state_kind: None,
             task_id: Some(1),

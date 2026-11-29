@@ -238,6 +238,13 @@ impl ScreenManager {
         self.gl_available && !self.scene_failed[i]
     }
 
+    /// 各画面に、3D を GL で出せるかを渡す(`Screen::set_gl_ok`)。中央の候補を決める画面が、最初から正しく決められる。
+    fn push_gl_ok(&mut self) {
+        for (i, s) in self.screens.iter_mut().enumerate() {
+            s.set_gl_ok(self.gl_available && !self.scene_failed[i]);
+        }
+    }
+
     /// 自動巡回に入れてよい画面か。GL が要る画面は、GL が使えない・失敗中なら飛ばす(`skip_if_empty` に関係なく)。
     fn rotatable(&self, i: usize) -> bool {
         !self.screens[i].needs_gl() || self.gl_ok(i)
@@ -247,6 +254,7 @@ impl ScreenManager {
     /// `Photo` / `Agents` / `Canvas`(`base` を取り出したもの)では、画面が重ね絵・背景を描いたかどうかの前提が
     /// 変わるので、重ね絵を描き直させる(でないと写真画面では切り替えのフレームからアラート・メニューが消える)。
     fn gl_state_changed(&mut self) {
+        self.push_gl_ok();
         self.force_overlay = true;
         self.top_valid = false;
         self.screens[self.current].invalidate();
@@ -783,7 +791,9 @@ impl ScreenManager {
         for p in &mut self.early_providers {
             p.update(&mut self.world);
         }
-        // 出すものが無いか(`is_empty`)は、巡回の判定より前に、この周期の値で決めておく
+        // 出すものが無いか(`is_empty`)は、巡回の判定より前に、この周期の値で決めておく。GL の可否は、
+        // 中央の候補を決める `observe` より前に渡す
+        self.push_gl_ok();
         for s in &mut self.screens {
             s.observe(&self.world, now);
         }

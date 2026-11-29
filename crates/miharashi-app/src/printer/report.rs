@@ -16,6 +16,7 @@
 //! その箱へ当て、対象が一意に決まらなければ捨てる。実機で確かめるまで、この形は PoC の資料(鍵の名前だけ)
 //! からの推定。給紙のエラー(`AceFeed`)は、箱ごとの直近の `feed_status.code` を持ち、合成した結果から決める。
 
+use super::model3mf::ModelName;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -505,6 +506,9 @@ impl JobState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub filename: Option<String>,
+    /// ローカルのファイルの照合専用の名前(伏せる前に検証した、ファイル名の最後の要素)。表示・ログ・stats・パネルには
+    /// 出さない(型で分けてあり、`Debug` は伏せる)。3D の検索(`ModelLink::request`)だけが使う
+    pub model_name: Option<ModelName>,
     /// プリンタの原文(掃除したもの。表示用。判定には使わない)
     pub state: Option<String>,
     /// `state` を伏せる前の値から変換したもの。文字列でなければ `None`
@@ -841,6 +845,12 @@ fn job_end(kind: Option<JobState>, print_status: Option<u8>) -> Option<JobEnd> {
 fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
     let o = v.as_object()?;
     let filename = text(o.get("filename"), r, MAX_FILENAME_CHARS);
+    // 表示用の伏せ(英数字 16 文字以上を `***`)は、実機の長いファイル名の照合を壊す。照合用には、伏せる前の値の
+    // 最後の要素を、文字の規則で確かめて持つ(出口は `ModelName` の型の中だけ)
+    let model_name = match o.get("filename") {
+        Some(Value::String(raw)) => ModelName::new(raw),
+        _ => None,
+    };
     let state = text(o.get("state"), r, MAX_TEXT_CHARS);
     // 終わりの判定は、伏せる前の受信値を固定の列挙値にしたもので行う(伏せ字のあとの文字列では判定しない)
     let state_kind = match o.get("state") {
@@ -870,6 +880,7 @@ fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
     let end = job_end(state_kind, print_status);
     let job = Job {
         filename,
+        model_name,
         state,
         state_kind,
         task_id,
@@ -2775,6 +2786,65 @@ mod tests {
         }
     }
 
+    /// 照合用のファイル名(`Job::model_name`)は、表示用に伏せる前の値から作る。実機の長いファイル名
+    /// (英数字 16 文字以上)は、表示では `***` になっても、照合用には残る。規則に合わないものは持たない。
+    /// `Debug` は中身を出さない(秘密と同じ形の値が残っても、`{:?}` に出ない)。
+    #[test]
+    fn the_match_name_keeps_a_long_real_file_name_but_never_shows_it() {
+        const LONG: &str = "AnodizedWidgetBracketLong_v2_with_support_plate1.gcode.3mf";
+        assert!(LONG.len() > 40);
+        let mut rig = Rig::new();
+        let mut v = info_sample();
+        v["data"]["project"]["filename"] = json!(format!("/sdcard/model/{LONG}"));
+        rig.apply(v);
+        let job = rig.state.job.as_ref().unwrap();
+        // 表示用は伏せる(英数字 16 文字以上が `***`)
+        let shown = job.filename.as_deref().unwrap();
+        assert!(shown.contains(MASK), "{shown}");
+        assert!(!shown.contains("AnodizedWidget"));
+        // 照合用は最後の要素がそのまま残る
+        let name = job.model_name.as_ref().expect("照合用の名前");
+        assert_eq!(name, &ModelName::new(LONG).unwrap());
+        // Debug に出ない(Job・PrinterState の Debug にも)
+        assert_eq!(format!("{name:?}"), "ModelName(..)");
+        let dbg = format!("{:?}", rig.state);
+        assert!(!dbg.contains("AnodizedWidget"), "{dbg}");
+        // 秘密と同じ形の名前: 表示は伏せ、照合用には残り、Debug には出ない
+        let mut v = info_sample();
+        v["data"]["project"]["filename"] = json!(format!("{TOKEN}.gcode.3mf"));
+        rig.apply(v);
+        let job = rig.state.job.as_ref().unwrap();
+        assert!(!job.filename.as_deref().unwrap_or("").contains(TOKEN));
+        assert_eq!(
+            job.model_name,
+            ModelName::new(&format!("{TOKEN}.gcode.3mf"))
+        );
+        assert!(!format!("{:?}", rig.state).contains(TOKEN));
+        // 規則に合わないもの(`..`・制御文字・許さない文字・先頭の `.`・長すぎる)は持たない
+        for bad in [
+            "/a/..",
+            "a..b.gcode",
+            ".hidden.gcode",
+            "a\nb.gcode",
+            "a;b.gcode",
+            "a$(b).gcode",
+            "",
+        ] {
+            let mut v = info_sample();
+            v["data"]["project"]["filename"] = json!(bad);
+            rig.apply(v);
+            assert_eq!(
+                rig.state.job.as_ref().and_then(|j| j.model_name.clone()),
+                None,
+                "{bad:?}"
+            );
+        }
+        let mut v = info_sample();
+        v["data"]["project"]["filename"] = json!("a".repeat(300));
+        rig.apply(v);
+        assert_eq!(rig.state.job.as_ref().unwrap().model_name, None);
+    }
+
     #[test]
     fn secrets_mixed_into_strings_do_not_reach_the_state() {
         let mut rig = Rig::new();
@@ -3081,6 +3151,7 @@ mod tests {
     fn eta_overflow_is_checked() {
         let job = Job {
             filename: None,
+            model_name: None,
             state: None,
             state_kind: None,
             task_id: None,

@@ -132,10 +132,15 @@ pub trait Screen {
     }
     /// GL が使えないと意味がない画面(3D だけの画面)。true なら、GL が使えない・3D が失敗した画面は
     /// `render_composite` でなく `render`(CPU の案内)で描き、自動巡回では飛ばす(docs/DESIGN-screen-plugin-v2.md §6)。
-    /// GL の可否は ScreenManager だけが判断し、画面には渡さない。
+    /// GL の可否は ScreenManager が判断する(`needs_gl` の画面の描き分けは、画面に任せない)。
     fn needs_gl(&self) -> bool {
         false
     }
+    /// この画面の 3D を GL で出せるか(ScreenManager が、GL が使えて、その画面の 3D が失敗していないときに真)。
+    /// 周期の最初(`observe` より前)と、GL の可否が変わったときに渡す。`needs_gl` が偽でも、GL が無いときは 3D を
+    /// 出せないのに、3D だけで中央の候補を作る画面(プリンタの `Model`)が、最初の候補決めからこれを使う。
+    /// 描き分けは今までどおり ScreenManager が決める(これは候補・ラベルを決めるための通知だけ)。
+    fn set_gl_ok(&mut self, _ok: bool) {}
     /// この画面が持つ `GlScene`(終了時の解放用)。`render_composite` が `Composite::Gl` で返す `scene` と同じもの。
     fn gl_scene(&mut self) -> Option<&mut dyn GlScene> {
         None

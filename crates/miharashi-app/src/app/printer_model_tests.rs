@@ -5,10 +5,11 @@ use super::manager::ScreenManager;
 use super::screens::printer::{PrinterScreen, model_region};
 use super::text_engine;
 use crate::data::{DummyData, dummy_snapshot};
-use crate::printer::model3mf::{Bbox, LinkHandle, Mesh, ModelData, ModelLink};
+use crate::printer::model3mf::{Bbox, LinkHandle, Mesh, ModelData, ModelLink, ModelName};
 use crate::printer::report::{AceBox, AceSlot, Drying, Job, PrinterState};
 use crate::printer::{Link, PrinterProvider, PrinterSnapshot, Shared};
 use crate::screen::{App, Composite, RenderContext, Screen, World};
+use chrono::TimeZone;
 use miharashi_render::canvas::rgba;
 use miharashi_render::{Canvas, Pixmap};
 use std::sync::Arc;
@@ -25,6 +26,7 @@ const SLOT: [u8; 3] = [0, 200, 0];
 fn job(curr: u32, total: u32) -> Job {
     Job {
         filename: Some("a.gcode".to_string()),
+        model_name: ModelName::new("a.gcode"),
         state: None,
         state_kind: None,
         task_id: Some(1),
@@ -127,6 +129,8 @@ fn screen(t0: Instant) -> (PrinterScreen, LinkHandle) {
     let link = ModelLink::detached();
     let h = link.handle();
     let mut s = PrinterScreen::new(STALE).with_model_link(link);
+    // GL が使えるキオスク(ScreenManager が `set_gl_ok(true)` を渡す)
+    s.set_gl_ok(true);
     s.on_enter(t0);
     s.set_presentation(true, false, true, t0);
     (s, h)
@@ -203,6 +207,338 @@ fn after_a_gl_failure_the_base_with_the_thumbnail_is_shown() {
     }
     // 画面の候補にも、サムネイルのモデルが残る
     assert_eq!(app.screen_id(), "printer");
+}
+
+// ---- ScreenManager 越し: GL の可否・STALE・覆い・GL の失敗(T6 のレビュー) ----
+
+/// 3D だけでサムネイルの無いモデル。
+fn mesh_only() -> Arc<ModelData> {
+    Arc::new(ModelData::new(Some(cube_mesh(20.0)), None).unwrap())
+}
+
+/// `ScreenManager` に `PrinterScreen` を 1 つだけ載せる(GL の可否を指定)。
+fn rig(
+    t0: Instant,
+    gl: bool,
+) -> (
+    ScreenManager,
+    LinkHandle,
+    std::rc::Rc<std::cell::Cell<bool>>,
+) {
+    let link = ModelLink::detached();
+    let h = link.handle();
+    // GL の可否は ScreenManager が `set_gl_ok` で渡す(画面は最初は偽)
+    let s = PrinterScreen::new(STALE).with_model_link(link);
+    let released = s.released_flag();
+    let shared = Shared::new();
+    shared.publish(Arc::new(snapshot(t0, job(5, 10))));
+    let app = ScreenManager::new(
+        vec![Box::new(s)],
+        "printer",
+        Box::new(DummyData::new()),
+        dummy_snapshot(0.0),
+        text_engine(""),
+        Duration::from_secs(60),
+    )
+    .with_gl_available(gl)
+    // 時計の文字が実時間で変わらないよう固定する(絵の突き合わせ)
+    .with_fixed_clock(
+        chrono::Local
+            .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
+            .single()
+            .unwrap_or_else(chrono::Local::now),
+    )
+    .with_early_provider(Box::new(PrinterProvider::new(shared)));
+    (app, h, released)
+}
+
+/// パネルに出る (ページ, `5` キーのラベル)。
+fn panel(app: &ScreenManager) -> (Option<&'static str>, Option<&'static str>) {
+    let v = App::panel_view(app).unwrap();
+    (v.page, v.keys.select)
+}
+
+fn frame_px(c: &Canvas) -> [u8; 4] {
+    let (x, y, w, h) = miharashi_render::printer::layout(c.width(), c.height())
+        .framed()
+        .frame;
+    px(c, (x + w / 2.0) as u32, (y + h / 2.0) as u32)
+}
+
+fn is_gl(app: &mut ScreenManager, c: &mut Canvas) -> bool {
+    matches!(App::render_composite(app, c), Composite::Gl(_))
+}
+
+/// 最初の候補決めから、GL の可否を使う: CPU で起動したとき、サムネイルの無い 3D は候補に残らず、Plain の絵に
+/// `MODEL` と「切替」が付かない。サムネイルがあれば、GL が無くても Model(サムネイル)が出る。
+#[test]
+fn the_first_candidates_use_the_gl_availability() {
+    let t0 = Instant::now();
+    let cases: [(bool, bool, Option<&str>, Option<&str>); 4] = [
+        (false, false, Some("PLAIN"), None),
+        (false, true, Some("MODEL"), Some("切替")),
+        (true, false, Some("MODEL"), Some("切替")),
+        (true, true, Some("MODEL"), Some("切替")),
+    ];
+    for (gl, thumb, page, label) in cases {
+        let (mut app, h, _) = rig(t0, gl);
+        app.tick(t0);
+        h.deliver(Some(if thumb { model() } else { mesh_only() }));
+        app.tick(t0 + Duration::from_millis(100));
+        assert_eq!(panel(&app), (page, label), "gl={gl} thumb={thumb}");
+        // CPU で描いても(GL が無くても)、サムネイルが無いモデルが枠だけを残さない
+        let mut c = Canvas::new(1920, 1080);
+        // GL が使えるときは Gl(3D がある)、使えないときは Canvas
+        assert_eq!(is_gl(&mut app, &mut c), gl, "gl={gl} thumb={thumb}");
+        if gl || thumb {
+            continue;
+        }
+        let (mut none, _, _) = rig(t0, gl);
+        none.tick(t0);
+        none.tick(t0 + Duration::from_millis(100));
+        let mut base = Canvas::new(1920, 1080);
+        let _ = is_gl(&mut none, &mut base);
+        assert!(
+            c.pixmap.data() == base.pixmap.data(),
+            "モデルなしと同じ Plain"
+        );
+    }
+}
+
+/// GL が失敗したあと(`release` 済み + manager の報告): サムネイルの無い 3D は候補から外れ(PLAIN・ラベルなし)、
+/// サムネイルのあるモデルはサムネイルのまま残る。失敗した次のフレームは、`tick` を待たずに描き直す
+/// (空の 3D の枠を残さない)。
+#[test]
+fn after_a_gl_failure_the_candidates_and_the_very_next_frame_follow() {
+    let t0 = Instant::now();
+    for thumb in [false, true] {
+        let (mut app, h, released) = rig(t0, true);
+        app.tick(t0);
+        h.deliver(Some(if thumb { model() } else { mesh_only() }));
+        app.tick(t0 + Duration::from_millis(100));
+        assert_eq!(panel(&app), (Some("MODEL"), Some("切替")));
+        // 失敗の前のフレーム: Gl。サムネイルなしは枠(背景色)だけ、ありはサムネイルが下地
+        let mut c = Canvas::new(1920, 1080);
+        assert!(is_gl(&mut app, &mut c));
+        let before = frame_px(&c);
+        if thumb {
+            assert_eq!(before, [THUMB[0], THUMB[1], THUMB[2], 255]);
+        } else {
+            assert_eq!(before, [10, 16, 26, 255], "枠の背景");
+        }
+        // 失敗: 場面の `release`(印)と manager への報告。次のフレームは `tick` の前に来る
+        released.set(true);
+        app.report_scene_failure("試験の失敗");
+        let mut next = Canvas::new(1920, 1080);
+        assert!(!is_gl(&mut app, &mut next), "失敗のあとは Canvas だけ");
+        if thumb {
+            assert_eq!(frame_px(&next), before, "サムネイルの下地は残る");
+        } else {
+            // 空の枠ではなく、モデルを持たない画面(Plain)と同じ絵
+            let (mut none, _, _) = rig(t0, true);
+            none.tick(t0);
+            none.tick(t0 + Duration::from_millis(100));
+            let mut plain = Canvas::new(1920, 1080);
+            let _ = is_gl(&mut none, &mut plain);
+            let diff: Vec<usize> = next
+                .pixmap
+                .data()
+                .iter()
+                .zip(plain.pixmap.data())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| i / 4)
+                .collect();
+            let bb = diff.iter().fold((u32::MAX, u32::MAX, 0, 0), |b, i| {
+                let (x, y) = ((*i as u32) % 1920, (*i as u32) / 1920);
+                (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y))
+            });
+            assert!(
+                diff.is_empty(),
+                "空の 3D の枠を残さない: {} 画素 {bb:?} next={:?} plain={:?} before={:?}",
+                diff.len(),
+                frame_px(&next),
+                frame_px(&plain),
+                before
+            );
+        }
+        // そのあとの tick でも同じ。候補は GL の失敗を反映する
+        app.tick(t0 + Duration::from_millis(200));
+        if thumb {
+            assert_eq!(panel(&app), (Some("MODEL"), Some("切替")));
+        } else {
+            assert_eq!(panel(&app), (Some("PLAIN"), None));
+        }
+        let mut after = Canvas::new(1920, 1080);
+        assert!(!is_gl(&mut app, &mut after));
+        assert!(
+            after.pixmap.data() == next.pixmap.data(),
+            "次のフレームも同じ"
+        );
+    }
+}
+
+/// STALE(`Online` のまま最後の `info` から `stale_secs`): 直前に出していた Model は、サムネイルで止めて残す
+/// (3D は動かさない・切替は出さない)。サムネイルが無ければ Plain。巡回の判定(`is_empty`)は変わらない。
+#[test]
+fn stale_holds_the_model_by_its_thumbnail_and_falls_back_to_plain_without_one() {
+    let t0 = Instant::now();
+    let stale = t0 + Duration::from_secs(STALE);
+    for thumb in [true, false] {
+        let (mut app, h, _) = rig(t0, true);
+        app.tick(t0);
+        h.deliver(Some(if thumb { model() } else { mesh_only() }));
+        app.tick(t0 + Duration::from_millis(100));
+        assert_eq!(panel(&app), (Some("MODEL"), Some("切替")));
+        app.tick(stale);
+        let mut c = Canvas::new(1920, 1080);
+        assert!(!is_gl(&mut app, &mut c), "STALE では 3D を動かさない");
+        if thumb {
+            assert_eq!(
+                panel(&app),
+                (Some("MODEL"), None),
+                "サムネイルで止める。切替は出さない"
+            );
+            // STALE は薄く描く(サムネイルの赤みは残る)
+            let p = frame_px(&c);
+            assert!(
+                p[0] > 60 && p[0] > p[1].saturating_mul(2),
+                "サムネイルの色(薄い): {p:?}"
+            );
+            assert!(!App::animating(&app) && !App::tick(&mut app, stale));
+        } else {
+            assert_eq!(
+                panel(&app),
+                (Some("PLAIN"), None),
+                "サムネイルが無ければ Plain"
+            );
+        }
+    }
+}
+
+/// 覆われている間(メニュー・アラート)は GL を返さない。覆いが外れれば返す。
+#[test]
+fn gl_is_not_returned_while_the_menu_covers_the_screen() {
+    use crate::screen::KeyPress;
+    let t0 = Instant::now();
+    let (mut app, h, _) = rig(t0, true);
+    app.tick(t0);
+    h.deliver(Some(mesh_only()));
+    app.tick(t0 + Duration::from_millis(100));
+    let mut c = Canvas::new(1920, 1080);
+    assert!(is_gl(&mut app, &mut c));
+    app.on_key(KeyPress::Menu);
+    assert!(app.menu_open());
+    let mut covered = Canvas::new(1920, 1080);
+    assert!(
+        !is_gl(&mut app, &mut covered),
+        "メニューの間は Gl を返さない"
+    );
+    // 空の 3D の枠を、メニューの下に残さない(モデルを持たない画面の Plain と同じ)
+    let (mut none, _, _) = rig(t0, true);
+    none.tick(t0);
+    none.on_key(KeyPress::Menu);
+    none.tick(t0 + Duration::from_millis(100));
+    let mut plain = Canvas::new(1920, 1080);
+    let _ = is_gl(&mut none, &mut plain);
+    assert!(
+        covered.pixmap.data() == plain.pixmap.data(),
+        "空の 3D の枠を、メニューの下に残さない"
+    );
+    // メニューを閉じる(メニューのキーで閉じる)
+    app.on_key(KeyPress::Menu);
+    assert!(!app.menu_open(), "メニューを閉じた");
+    app.tick(t0 + Duration::from_millis(300));
+    let mut again = Canvas::new(1920, 1080);
+    assert!(is_gl(&mut app, &mut again), "覆いが外れたら Gl に戻る");
+}
+
+/// 実機相当の長いファイル名(40 文字超・英数字 16 文字以上が続く偽の名前)でも、レポートの受信から 3D の照合まで通る。
+/// 表示用には伏せた名前(`***`)だけが残り、照合用の名前は `Debug`・stats・パネルに出ない。秘密と同じ形の名前でも同じ。
+#[test]
+fn a_long_real_file_name_goes_from_the_report_to_the_loaded_model() {
+    use crate::printer::model3mf::fixture::{png_of, standard_3mf};
+    use crate::printer::report::{ApplyCtx, MASK, Redactor, apply_report};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicU64;
+    use std::time::SystemTime;
+    const SECRET: &str = "TESTSECRET0123456789ABCDEFGHIJ";
+    let names = [
+        "AnodizedWidgetBracketLong_v2_with_support_plate1.gcode.3mf".to_string(),
+        format!("{SECRET}.gcode.3mf"),
+    ];
+    for (k, name) in names.iter().enumerate() {
+        assert!(name.len() >= 40);
+        let dir = std::env::temp_dir().join(format!("miharashi-e2e-{}-{k}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), standard_3mf(Some(&png_of(&thumb())))).unwrap();
+        // レポート(受信した JSON)を状態に合成する
+        let redactor = Redactor::new([SECRET]);
+        let counter = AtomicU64::new(0);
+        let (unconfirmed, fresh) = (BTreeSet::new(), BTreeSet::new());
+        let ctx = ApplyCtx {
+            redactor: &redactor,
+            occurrences: &counter,
+            now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+            unconfirmed: &unconfirmed,
+            fresh_feed: &fresh,
+        };
+        let report = serde_json::json!({"type": "info", "code": 200, "msg": "done", "data": {
+            "state": "busy",
+            "project": {"filename": format!("/sdcard/model/{name}"), "progress": 10, "curr_layer": 3,
+                        "total_layers": 9, "state": "printing", "print_status": 1, "task_id": 1}
+        }});
+        let mut state = PrinterState::default();
+        apply_report(&mut state, report.to_string().as_bytes(), &ctx);
+        let shown = state.job.as_ref().unwrap().filename.clone().unwrap();
+        assert!(shown.contains(MASK), "表示用は伏せる: {shown}");
+        assert!(state.job.as_ref().unwrap().model_name.is_some());
+        let t0 = Instant::now();
+        let snap = PrinterSnapshot {
+            generation: 1,
+            link: Link::Online,
+            subscribed: true,
+            last_info_at: Some(t0),
+            state,
+            ..PrinterSnapshot::initial()
+        };
+        let shared = Shared::new();
+        shared.publish(Arc::new(snap));
+        // 本物の `printer-model` スレッドで、ディレクトリのファイルを読む
+        let screen = PrinterScreen::new(STALE).with_model_dir(dir.to_str().unwrap());
+        let mut app = ScreenManager::new(
+            vec![Box::new(screen)],
+            "printer",
+            Box::new(DummyData::new()),
+            dummy_snapshot(0.0),
+            text_engine(""),
+            Duration::from_secs(60),
+        )
+        .with_gl_available(true)
+        .with_early_provider(Box::new(PrinterProvider::new(shared.clone())));
+        let start = Instant::now();
+        loop {
+            app.tick(Instant::now());
+            if panel(&app).0 == Some("MODEL") {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "長い名前でモデルが見つからない: {name}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(panel(&app), (Some("MODEL"), Some("切替")));
+        // 表示・ログ・stats・パネルに、照合用の名前は出ない
+        let snap = shared.load();
+        let mut all = format!("{:?}", snap.state);
+        all.push_str(&format!("{:?}", App::stats(&app)));
+        all.push_str(&format!("{:?}", panel(&app)));
+        let probe = if k == 0 { "AnodizedWidget" } else { SECRET };
+        assert!(!all.contains(probe), "照合用の名前が外に出た: {all}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -393,5 +729,6 @@ mod gpu {
             "release で作成 − 削除が 0 に戻る"
         );
         assert!(released.get(), "release の印");
+        assert!(!s.scene_has_input(), "release で場面が持つモデルも手放す");
     }
 }

@@ -1111,6 +1111,7 @@ mod tests {
         };
         let job = |end| Job {
             filename: Some("a.gcode".into()),
+            model_name: crate::printer::model3mf::ModelName::new("a.gcode"),
             state: None,
             state_kind: None,
             task_id: Some(1),
@@ -1203,6 +1204,7 @@ mod tests {
         use screens::printer::PrinterScreen;
         let job = |end| Job {
             filename: Some("a.gcode".into()),
+            model_name: crate::printer::model3mf::ModelName::new("a.gcode"),
             state: None,
             state_kind: None,
             task_id: Some(1),

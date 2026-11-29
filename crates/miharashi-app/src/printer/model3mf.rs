@@ -5,30 +5,41 @@
 //! 次の上限で守る(どれも `Limits::PRODUCTION`)。
 //!
 //! - ファイル名は `job.filename` の最後の要素だけを使い、文字の規則に合うものだけを探す(`candidate_names`)。
-//!   `model_dir` の直下だけを見て、`safe_file::open_regular_nofollow`(リンクをたどらない・FIFO で止まらない)で開く
-//! - ファイルの大きさ 200 MiB、ZIP の項目の数 1 万(zip crate に渡す前に EOCD の件数で確かめる)
+//!   `model_dir` の直下だけを見て、`safe_file::open_regular_nofollow`(リンクをたどらない・FIFO で止まらない)で開く。
+//!   報告された名前が `.gcode` でも `.gcode` そのものは開かず、`.gcode.3mf` → `.3mf` を探す
+//! - ファイルの大きさ 200 MiB は最初の `fstat` の値で見て、読み取りの範囲もその大きさに固定する(`Window`。同じ FD に
+//!   あとから追記されても、固定した範囲の外は読まない)
+//! - ZIP の項目の数 1 万: 末尾の EOCD を自分で検証して(コメントの長さがファイルの末尾に一致・ディスク番号 0・ZIP64
+//!   なし・中央ディレクトリが EOCD の直前に収まる)、中央ディレクトリの実際のレコードを数えて件数と一致させる。
+//!   検証した 1 つのディレクトリだけを zip crate に読ませ、開いたあとに開始位置と件数をもう一度突き合わせ、
+//!   ローカルヘッダと中央ディレクトリの整合(名前・方式・大きさ・重複)を `validate_header_consistency` で確かめる
 //! - 読むのは無圧縮と deflate だけ。暗号化は読まない。展開後の大きさは**実際に読んだバイト**で数える
 //!   (XML の項目 1 つ 64 MiB・合計 256 MiB、PNG 8 MiB。ZIP の見出しの `size` は信用しない)
-//! - XML は roxmltree を `allow_dtd: false`・ノード 200 万までで使い、`.model` は 1 つずつパースして、
-//!   頂点と三角形を取り出したら Document を捨てる
-//! - 参照を展開したあとの三角形は 30 万まで。components の深さは 4 まで、循環は拒否。頂点の番号の範囲外・
-//!   非有限の座標や行列も拒否
-//! - PNG は IHDR を先に読んで、幅・高さが 2048 以下のときだけデコードし、中央の枠の大きさに縮める
+//! - XML は DOM を作らず、quick-xml のイベントを 1 つずつ読む(`parse_model`)。DOCTYPE は拒否し、深さ・要素の数・
+//!   属性の数(1 つの要素と全体)・読む属性値の長さ・頂点・参照の数を読みながら制限する。`transform` は 12 個と
+//!   余分の有無だけ読む。`.model` は 1 つずつ読んで、頂点と三角形だけを残す
+//! - 参照を展開したあとの三角形は 30 万まで。三角形ごとに必要な頂点だけを変換する(未使用の頂点は触らない)。
+//!   components の深さは 4 まで、循環は拒否。頂点の番号の範囲外・非有限の座標や行列も拒否
+//! - PNG は IHDR を先に読んで、幅・高さが 2048 以下のときだけデコードし(テキスト・ICC は無視、デコーダの確保は
+//!   32 MiB まで)、中央の枠の大きさに縮める
+//! - 読み込みの途中でも、新しい要求・終了の印が来たら打ち切る(`cancel`)
 //!
 //! 戻り先(設計の表): ファイルが無い・名前が規則に合わない・開けない・ZIP が壊れている・項目の数の上限超え →
 //! `OpenError`(元の案 2)。3MF の XML だけ読めない(`Loaded::mesh` が `Err`)ならサムネイル、それも無ければ元の案 2。
 //! サムネイルだけ壊れている(`Loaded::thumbnail` が `Err`)なら 3D だけ。
 //!
-//! 返すエラーは種類だけで、ファイル名・パス・zip や roxmltree のエラー文は含めない。
+//! 返すエラーは種類だけで、ファイル名・パス・zip や quick-xml のエラー文は含めない。
 use crate::safe_file::{self, SafeFileError};
 use miharashi_render::Pixmap;
-use roxmltree::{Document, Node, ParsingOptions};
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::reader::Reader;
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use zip::read::{ArchiveOffset, Config};
 use zip::result::ZipError;
 use zip::{CompressionMethod, ZipArchive};
 
@@ -45,7 +56,7 @@ pub struct Limits {
     pub xml_total_bytes: usize,
     /// サムネイルの PNG の大きさ
     pub png_bytes: usize,
-    /// roxmltree のノードの数
+    /// 読み込み全体で読む XML の要素の数(開始タグと空要素)
     pub xml_nodes: u32,
     /// 参照を展開したあとの三角形の数(読んでいる途中の `<triangle>` の数にも使う)
     pub triangles: usize,
@@ -55,6 +66,20 @@ pub struct Limits {
     pub png_dim: u32,
     /// 参照をたどる回数(展開が爆発しないよう、三角形とは別に数える)
     pub walk_steps: usize,
+    /// XML の入れ子の深さ
+    pub xml_depth: usize,
+    /// 1 つの要素の属性の数
+    pub xml_attrs_per_element: usize,
+    /// 読み込み全体で数える属性の数
+    pub xml_attrs: u64,
+    /// 読む属性値(座標・番号・`transform`・`p:path`)の長さ
+    pub xml_attr_bytes: usize,
+    /// 読み込み全体で読む頂点の数(読み込み済みの `.model` のキャッシュの大きさを決める)
+    pub vertices: usize,
+    /// 読み込み全体で持つ物体・参照(`<object>`・`<component>`・`<item>`)の数
+    pub xml_refs: usize,
+    /// PNG のデコーダが確保してよいバイト数
+    pub png_decode_bytes: usize,
 }
 
 impl Limits {
@@ -69,6 +94,13 @@ impl Limits {
         component_depth: 4,
         png_dim: 2048,
         walk_steps: 100_000,
+        xml_depth: 32,
+        xml_attrs_per_element: 64,
+        xml_attrs: 8_000_000,
+        xml_attr_bytes: 4096,
+        vertices: 1_000_000,
+        xml_refs: 20_000,
+        png_decode_bytes: 32 * 1024 * 1024,
     };
 }
 
@@ -94,6 +126,8 @@ pub enum OpenError {
     BrokenZip,
     /// ZIP の項目が多すぎる(ZIP64 を含む)
     TooManyEntries,
+    /// 読んでいる途中で、新しい要求か終了の印が来た(結果は捨てられる)
+    Cancelled,
 }
 
 /// 3D の形が読めなかった理由(サムネイルか元の案 2 に戻る)。
@@ -121,6 +155,8 @@ pub enum MeshError {
     TooMany,
     /// 描ける三角形が 1 つも無い
     Empty,
+    /// 読んでいる途中で、新しい要求か終了の印が来た
+    Cancelled,
 }
 
 /// サムネイルが読めなかった理由。
@@ -255,6 +291,29 @@ fn is_name_char(c: char) -> bool {
         || is_japanese(c)
 }
 
+/// ローカルのファイルの照合だけに使う名前。伏せる前の `filename` から、`valid_name` を通った最後の要素を取り出す
+/// (表示・ログ用に `***` で伏せた値からは、実機の長い名前の照合ができない)。表示・ログ・stats・パネルには
+/// 出さない: `Debug` は中身を出さず、`Display`・`Serialize` は持たない。取り出すのは `ModelLink::request` だけ。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ModelName(String);
+
+impl ModelName {
+    /// 受信した `filename`(伏せる前)から。規則に合わなければ `None`。
+    pub fn new(raw: &str) -> Option<Self> {
+        valid_name(raw).map(|n| Self(n.to_string()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ModelName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ModelName(..)")
+    }
+}
+
 /// 最後の `/` より後ろだけを見て、規則に合う名前だけを返す(空・NUL・先頭が `.`・`..` を含む・255 バイト超・
 /// 許す文字以外を含むものは `None`)。
 pub fn valid_name(filename: &str) -> Option<&str> {
@@ -267,7 +326,9 @@ pub fn valid_name(filename: &str) -> Option<&str> {
     ok.then_some(name)
 }
 
-/// 探す名前の順: 同じ名前、無ければ拡張子を `.gcode.3mf` / `.3mf` に替えた名前。
+/// 探す名前の順。報告された名前が 3MF(`.gcode.3mf` / `.3mf`)なら同じ名前を先に、もう 1 つの 3MF の名前を後に。
+/// `.gcode`(や拡張子なし)は、`.gcode` そのものを開かず、`.gcode.3mf` → `.3mf` の順。
+/// (`.gcode` が `.gcode.3mf` と並んで置かれていても、テキストの `.gcode` で ZIP の結果を返さない)
 pub fn candidate_names(filename: &str) -> Vec<String> {
     let Some(name) = valid_name(filename) else {
         return Vec::new();
@@ -278,7 +339,11 @@ pub fn candidate_names(filename: &str) -> Vec<String> {
         .find(|ext| lower.ends_with(**ext))
         .map_or(name.len(), |ext| name.len() - ext.len());
     let stem = name.get(..stem_len).unwrap_or(name);
-    let mut out = vec![name.to_string()];
+    let is_3mf = lower.ends_with(".3mf");
+    let mut out = Vec::with_capacity(2);
+    if is_3mf {
+        out.push(name.to_string());
+    }
     for ext in [".gcode.3mf", ".3mf"] {
         let n = format!("{stem}{ext}");
         if !out.contains(&n) && n.len() <= 255 {
@@ -290,19 +355,41 @@ pub fn candidate_names(filename: &str) -> Vec<String> {
 
 // ---- ファイルを開く ----
 
-/// `model_dir` の直下から `filename` の .gcode.3mf を探して読む。
+/// 読み込みを途中でやめる印を見る関数(新しい要求・終了で真)。
+pub type Cancel<'a> = &'a dyn Fn() -> bool;
+
+/// 打ち切りの印を見る間隔(XML の要素・三角形の数)。ロックを取る関数でも、毎回は見ない。
+const CANCEL_EVERY: u32 = 4096;
+
+/// `model_dir` の直下から `filename` の .gcode.3mf を探して読む(試験用。本番は打ち切りの印つきの `load_file_with`)。
+#[cfg(test)]
 pub fn load_file(dir: &str, filename: &str, limits: &Limits) -> Result<Loaded, OpenError> {
+    load_file_with(dir, filename, limits, &|| false)
+}
+
+/// `load_file` に打ち切りの印を渡す版。
+pub fn load_file_with(
+    dir: &str,
+    filename: &str,
+    limits: &Limits,
+    cancel: Cancel<'_>,
+) -> Result<Loaded, OpenError> {
     let names = candidate_names(filename);
     if names.is_empty() || dir.is_empty() {
         return Err(OpenError::BadName);
     }
     for name in names {
+        if cancel() {
+            return Err(OpenError::Cancelled);
+        }
         let path = Path::new(dir).join(&name);
         let Some(path) = path.to_str() else {
             return Err(OpenError::BadName);
         };
         match safe_file::open_regular_nofollow(path) {
-            Ok((file, meta)) => return load_archive(BufReader::new(file), meta.len(), limits),
+            Ok((file, meta)) => {
+                return load_archive_with(file, meta.len(), limits, cancel);
+            }
             Err(SafeFileError::Missing) => continue,
             Err(_) => return Err(OpenError::Unopenable),
         }
@@ -311,67 +398,226 @@ pub fn load_file(dir: &str, filename: &str, limits: &Limits) -> Result<Loaded, O
 }
 
 /// 読み込みのスレッドが呼ぶ本体。読めたもの(3D かサムネイル)だけを返す。
-pub fn load_model(dir: &str, filename: &str, limits: &Limits) -> Option<ModelData> {
-    load_file(dir, filename, limits).ok()?.into_data()
+pub fn load_model(
+    dir: &str,
+    filename: &str,
+    limits: &Limits,
+    cancel: Cancel<'_>,
+) -> Option<ModelData> {
+    load_file_with(dir, filename, limits, cancel)
+        .ok()?
+        .into_data()
 }
 
-/// ZIP の本体。`size` は読み手の大きさ(`fstat` の値)。
+/// ZIP の本体。`size` は読み手の大きさ(最初の `fstat` の値)。読むのはその範囲だけ。
 pub fn load_archive<R: Read + Seek>(
-    mut reader: R,
+    reader: R,
     size: u64,
     limits: &Limits,
+) -> Result<Loaded, OpenError> {
+    load_archive_with(reader, size, limits, &|| false)
+}
+
+/// ZIP の本体。`size` は読み手の大きさ(最初の `fstat` の値)。読むのはその範囲だけ。`cancel` が真になれば途中でやめる。
+pub fn load_archive_with<R: Read + Seek>(
+    reader: R,
+    size: u64,
+    limits: &Limits,
+    cancel: Cancel<'_>,
 ) -> Result<Loaded, OpenError> {
     if size > limits.file_bytes {
         return Err(OpenError::TooLarge);
     }
-    check_entry_count(&mut reader, size, limits)?;
-    reader
+    // 最初の `fstat` の大きさより後ろは、あとから追記されても見えない
+    // バッファは窓の外側: 窓が範囲を切るので、バッファが先の追記を取り込んでも見えない
+    let mut window = BufReader::new(Window::new(reader, size));
+    let dir = scan_directory(&mut window, size, limits)?;
+    window
         .seek(SeekFrom::Start(0))
         .map_err(|_| OpenError::BrokenZip)?;
-    let mut archive = ZipArchive::new(reader).map_err(|_| OpenError::BrokenZip)?;
-    if archive.len() > limits.entries {
-        return Err(OpenError::TooManyEntries);
+    // 検証した EOCD の直前に収まるディレクトリだけを読ませる(`Known(0)`: 先頭からの位置のまま、ほかの候補を探さない)
+    let config = Config {
+        archive_offset: ArchiveOffset::Known(0),
+    };
+    let mut archive = ZipArchive::with_config(config, window).map_err(|_| OpenError::BrokenZip)?;
+    // ライブラリが採用したディレクトリが、検証したものと同じか
+    if archive.central_directory_start() != dir.cd_offset || archive.len() != dir.count {
+        return Err(OpenError::BrokenZip);
+    }
+    // ローカルヘッダと中央ディレクトリの食い違い(名前・方式・大きさ)・重複した名前・未登録のヘッダは読まない
+    archive
+        .validate_header_consistency()
+        .map_err(|_| OpenError::BrokenZip)?;
+    if cancel() {
+        return Err(OpenError::Cancelled);
     }
     let thumbnail = read_thumbnail(&mut archive, limits);
-    let mesh = read_mesh(&mut archive, limits);
+    if cancel() {
+        return Err(OpenError::Cancelled);
+    }
+    let mesh = read_mesh(&mut archive, limits, cancel);
+    if matches!(mesh, Err(MeshError::Cancelled)) || cancel() {
+        return Err(OpenError::Cancelled);
+    }
     Ok(Loaded { mesh, thumbnail })
 }
 
-/// ファイルの末尾の EOCD から項目の数を読んで、zip crate に渡す前に上限を確かめる。ZIP64(件数が 0xFFFF の印・
-/// locator がある)は件数が数えられないので上限超えとして扱う。
-fn check_entry_count<R: Read + Seek>(
+/// 最初の `fstat` の大きさ `len` までしか読ませない読み手。`len` より後ろは終わりとして扱う。
+/// 内側の位置は、必要なときだけ動かす(`BufReader` のバッファを無駄に捨てない)。
+struct Window<R> {
+    inner: R,
+    len: u64,
+    pos: u64,
+    inner_pos: Option<u64>,
+}
+
+impl<R: Read + Seek> Window<R> {
+    fn new(inner: R, len: u64) -> Self {
+        Self {
+            inner,
+            len,
+            pos: 0,
+            inner_pos: None,
+        }
+    }
+}
+
+impl<R: Read + Seek> Read for Window<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.len.saturating_sub(self.pos);
+        let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+        if n == 0 {
+            return Ok(0);
+        }
+        if self.inner_pos != Some(self.pos) {
+            self.inner_pos = None;
+            self.inner.seek(SeekFrom::Start(self.pos))?;
+        }
+        let got = self.inner.read(&mut buf[..n])?;
+        self.pos += got as u64;
+        self.inner_pos = Some(self.pos);
+        Ok(got)
+    }
+}
+
+impl<R: Read + Seek> Seek for Window<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "範囲外の位置");
+        let next = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = next.ok_or_else(bad)?;
+        Ok(self.pos)
+    }
+}
+
+/// 検証した ZIP のディレクトリ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Directory {
+    /// 実際に数えた中央ディレクトリのレコードの数(EOCD の件数と同じ)
+    count: usize,
+    /// 中央ディレクトリの開始位置
+    cd_offset: u64,
+}
+
+/// ファイルの末尾の EOCD を検証して、中央ディレクトリを自分で数える。zip crate に渡す前に、項目の数の上限と、
+/// 「検査した件数・範囲」と「実際に読む件数・範囲」が同じであることを確かめる。
+///
+/// - 末尾の EOCD の候補は、最後の署名の 1 つだけ。コメントの長さがファイルの末尾にちょうど届かなければ壊れている
+///   (署名がコメントの中にあるなど。zip crate は採用できない候補のとき前の候補を探すので、曖昧なものは渡さない)
+/// - ZIP64(件数・大きさ・位置の 0xFFFF / 0xFFFFFFFF の印か、locator)は件数が数えられないので上限超えとして扱う
+/// - ディスク番号は 0、このディスクの件数と全体の件数は同じ
+/// - 中央ディレクトリは `cd_offset + cd_size == EOCD の位置` に収まり、その中に `PK\x01\x02` のレコードが
+///   件数ぶん並んで、最後がちょうどディレクトリの終わりに届く
+fn scan_directory<R: Read + Seek>(
     reader: &mut R,
     size: u64,
     limits: &Limits,
-) -> Result<(), OpenError> {
+) -> Result<Directory, OpenError> {
     const EOCD: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     const ZIP64_LOCATOR: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+    const CENTRAL: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    let broken = |_| OpenError::BrokenZip;
     // EOCD は 22 バイト + 末尾のコメント(最大 65535 バイト)。locator(20 バイト)も含める
     let tail_len = size.min(22 + 65_535 + 20);
     let tail_len_usize = usize::try_from(tail_len).map_err(|_| OpenError::BrokenZip)?;
-    reader
-        .seek(SeekFrom::Start(size - tail_len))
-        .map_err(|_| OpenError::BrokenZip)?;
+    let tail_start = size - tail_len;
+    reader.seek(SeekFrom::Start(tail_start)).map_err(broken)?;
     let mut tail = vec![0u8; tail_len_usize];
-    reader
-        .read_exact(&mut tail)
-        .map_err(|_| OpenError::BrokenZip)?;
+    reader.read_exact(&mut tail).map_err(broken)?;
     let pos = tail
         .windows(4)
         .rposition(|w| w == EOCD)
         .filter(|p| p + 22 <= tail.len())
         .ok_or(OpenError::BrokenZip)?;
+    let u16_at = |o: usize| {
+        tail.get(pos + o..pos + o + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_at = |o: usize| {
+        tail.get(pos + o..pos + o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let (Some(disk), Some(cd_disk), Some(on_disk), Some(total)) =
+        (u16_at(4), u16_at(6), u16_at(8), u16_at(10))
+    else {
+        return Err(OpenError::BrokenZip);
+    };
+    let (Some(cd_size), Some(cd_offset), Some(comment)) = (u32_at(12), u32_at(16), u16_at(20))
+    else {
+        return Err(OpenError::BrokenZip);
+    };
+    // コメントがファイルの末尾にちょうど届く(後ろに余分なものがない)
+    if pos + 22 + usize::from(comment) != tail.len() {
+        return Err(OpenError::BrokenZip);
+    }
     if pos >= 20 && tail.get(pos - 20..pos - 16) == Some(&ZIP64_LOCATOR[..]) {
         return Err(OpenError::TooManyEntries);
     }
-    let count = tail
-        .get(pos + 10..pos + 12)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .ok_or(OpenError::BrokenZip)?;
-    if count == u16::MAX || usize::from(count) > limits.entries {
+    if on_disk == u16::MAX || total == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
         return Err(OpenError::TooManyEntries);
     }
-    Ok(())
+    if usize::from(total) > limits.entries {
+        return Err(OpenError::TooManyEntries);
+    }
+    if disk != 0 || cd_disk != 0 || on_disk != total {
+        return Err(OpenError::BrokenZip);
+    }
+    let eocd_pos = tail_start + pos as u64;
+    let (cd_offset, cd_size) = (u64::from(cd_offset), u64::from(cd_size));
+    let cd_end = cd_offset + cd_size;
+    if cd_end != eocd_pos {
+        return Err(OpenError::BrokenZip);
+    }
+    // 中央ディレクトリの実際のレコードを数える(各レコードの先頭を見て、名前・拡張・コメントの長さの分だけ進む)
+    let mut at = cd_offset;
+    for _ in 0..total {
+        let mut head = [0u8; 46];
+        if at + 46 > cd_end {
+            return Err(OpenError::BrokenZip);
+        }
+        reader.seek(SeekFrom::Start(at)).map_err(broken)?;
+        reader.read_exact(&mut head).map_err(broken)?;
+        if head[..4] != CENTRAL {
+            return Err(OpenError::BrokenZip);
+        }
+        let var = u64::from(u16::from_le_bytes([head[28], head[29]]))
+            + u64::from(u16::from_le_bytes([head[30], head[31]]))
+            + u64::from(u16::from_le_bytes([head[32], head[33]]));
+        at += 46 + var;
+        if at > cd_end {
+            return Err(OpenError::BrokenZip);
+        }
+    }
+    if at != cd_end {
+        return Err(OpenError::BrokenZip);
+    }
+    Ok(Directory {
+        count: usize::from(total),
+        cd_offset,
+    })
 }
 
 // ---- ZIP の項目 ----
@@ -450,8 +696,71 @@ fn decode_thumbnail(png: &[u8], limits: &Limits) -> Result<Pixmap, ThumbError> {
     if w > limits.png_dim || h > limits.png_dim {
         return Err(ThumbError::Dimensions);
     }
-    let pixmap = Pixmap::decode_png(png).map_err(|_| ThumbError::BadPng)?;
+    let pixmap =
+        decode_png_bounded(png, limits.png_decode_bytes).map_err(|_| ThumbError::BadPng)?;
     Ok(fit_within(pixmap, THUMB_FIT))
+}
+
+/// PNG のデコード。デコーダが確保してよいバイト数(`budget`)を明示し、テキスト(tEXt・zTXt・iTXt)と ICC の
+/// チャンクは読まずに捨てる。8 ビットの RGBA(アルファは掛け済み)にして返す(パレット・グレー・16 ビットは展開する)。
+fn decode_png_bounded(data: &[u8], budget: usize) -> Result<Pixmap, png::DecodingError> {
+    let custom = |msg: &str| png::DecodingError::from(std::io::Error::other(msg.to_string()));
+    let mut decoder = png::Decoder::new_with_limits(
+        BufReader::new(std::io::Cursor::new(data)),
+        png::Limits { bytes: budget },
+    );
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info()?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or(png::DecodingError::LimitsExceeded)?;
+    if size > budget {
+        return Err(png::DecodingError::LimitsExceeded);
+    }
+    let mut raw = vec![0u8; size];
+    let info = reader.next_frame(&mut raw)?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(custom("8 ビットではない"));
+    }
+    let mut pixmap = Pixmap::new(info.width, info.height).ok_or_else(|| custom("画像の大きさ"))?;
+    let src = raw
+        .get(..info.buffer_size())
+        .ok_or_else(|| custom("画素の数"))?;
+    let bytes_per_pixel = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return Err(custom("パレットが展開されていない")),
+    };
+    let premultiply = |c: u8, a: u8| -> u8 {
+        let prod = u32::from(c) * u32::from(a) + 128;
+        ((prod + (prod >> 8)) >> 8) as u8
+    };
+    let mut written = 0usize;
+    for (dst, px) in pixmap
+        .data_mut()
+        .chunks_mut(4)
+        .zip(src.chunks(bytes_per_pixel))
+    {
+        let [r, g, b, a] = match (info.color_type, px) {
+            (png::ColorType::Rgba, [r, g, b, a]) => [*r, *g, *b, *a],
+            (png::ColorType::Rgb, [r, g, b]) => [*r, *g, *b, 255],
+            (png::ColorType::GrayscaleAlpha, [y, a]) => [*y, *y, *y, *a],
+            (png::ColorType::Grayscale, [y]) => [*y, *y, *y, 255],
+            _ => return Err(custom("画素の長さ")),
+        };
+        if let [d0, d1, d2, d3] = dst {
+            (*d0, *d1, *d2, *d3) = (premultiply(r, a), premultiply(g, a), premultiply(b, a), a);
+        }
+        written += 1;
+    }
+    if written != (info.width as usize) * (info.height as usize) {
+        return Err(custom("画素の数が合わない"));
+    }
+    Ok(pixmap)
 }
 
 /// `(max_w, max_h)` に収まるよう、縦横比を保って縮める(拡大はしない)。画素ごとに元の範囲を平均する。
@@ -513,15 +822,21 @@ impl Affine {
         t: [0.0; 3],
     };
 
+    /// 12 個の有限の数だけ。数える入れ物は 12 個で固定し、13 個目があるかだけ見る(属性値の全部を集めない)。
     fn parse(s: &str) -> Result<Self, MeshError> {
-        let v: Vec<f64> = s
-            .split_whitespace()
-            .map(|n| n.parse::<f64>().ok().filter(|x| x.is_finite()))
-            .collect::<Option<_>>()
-            .ok_or(MeshError::BadValue)?;
-        let [a, b, c, d, e, f, g, h, i, x, y, z] = v[..] else {
+        let mut v = [0.0f64; 12];
+        let mut tokens = s.split_whitespace();
+        for slot in &mut v {
+            *slot = tokens
+                .next()
+                .and_then(|n| n.parse::<f64>().ok())
+                .filter(|x| x.is_finite())
+                .ok_or(MeshError::BadValue)?;
+        }
+        if tokens.next().is_some() {
             return Err(MeshError::BadValue);
-        };
+        }
+        let [a, b, c, d, e, f, g, h, i, x, y, z] = v;
         Ok(Affine {
             m: [[a, b, c], [d, e, f], [g, h, i]],
             t: [x, y, z],
@@ -587,120 +902,351 @@ struct ParsedModel {
     items: Vec<Item>,
 }
 
-fn local_attr<'a>(n: &Node<'a, '_>, name: &str) -> Option<&'a str> {
-    n.attributes().find(|a| a.name() == name).map(|a| a.value())
+/// 読み込み全体(すべての `.model`)で数える予算。読み込み済みのキャッシュ(`Builder::models`)の大きさと、
+/// XML を読む時間・確保を、ファイルの大きさとは別に抑える。
+#[derive(Default)]
+struct Budget {
+    /// 読んだ要素(開始タグと空要素)
+    elements: u64,
+    /// 読んだ属性
+    attrs: u64,
+    /// 読んだ頂点
+    vertices: usize,
+    /// 読んだ `<triangle>`
+    triangles: usize,
+    /// 持った物体・参照(`<object>`・`<component>`・`<item>`)
+    refs: usize,
 }
 
-fn attr_f32(n: &Node<'_, '_>, name: &str) -> Result<f32, MeshError> {
-    local_attr(n, name)
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .ok_or(MeshError::BadValue)
+/// 要素の文脈。親からの組み合わせで決める(名前だけで深さを問わず拾わない)。知らない要素は `Other` で、中身は読まない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    Model,
+    Resources,
+    Object,
+    Mesh,
+    Vertices,
+    Triangles,
+    Components,
+    Build,
+    Other,
 }
 
-fn attr_u32(n: &Node<'_, '_>, name: &str) -> Result<u32, MeshError> {
-    local_attr(n, name)
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .ok_or(MeshError::BadValue)
+/// 要素の名前(接頭辞を除いた部分)の長さの上限。閉じタグとの照合のために、深さの上限 × この長さだけ持つ。
+const MAX_NAME: usize = 64;
+
+/// 開いている要素。`name` は閉じタグとの照合に使う。
+struct Frame {
+    ctx: Ctx,
+    name: [u8; MAX_NAME],
+    len: usize,
 }
 
-fn attr_transform(n: &Node<'_, '_>) -> Result<Affine, MeshError> {
-    match local_attr(n, "transform") {
-        Some(s) => Affine::parse(s),
-        None => Ok(Affine::IDENTITY),
+impl Frame {
+    fn new(ctx: Ctx, name: &[u8]) -> Result<Self, MeshError> {
+        let mut buf = [0u8; MAX_NAME];
+        buf.get_mut(..name.len())
+            .ok_or(MeshError::Xml)?
+            .copy_from_slice(name);
+        Ok(Self {
+            ctx,
+            name: buf,
+            len: name.len(),
+        })
+    }
+
+    fn is(&self, name: &[u8]) -> bool {
+        self.name.get(..self.len) == Some(name)
     }
 }
 
-fn elements<'a, 'i>(n: Node<'a, 'i>, name: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
-    n.children()
-        .filter(move |c| c.is_element() && c.tag_name().name() == name)
+/// 読んでいる途中の `<object>`。メッシュと components は最初の 1 つだけを読む(メッシュがあればそちらを使う)。
+struct ObjectAcc {
+    id: u32,
+    mesh_seen: bool,
+    mesh: RawMesh,
+    comps_seen: bool,
+    comps: Vec<Component>,
 }
 
-/// `.model` 1 つ分の XML を読む。`raw_tris` は読んだ `<triangle>` の合計(上限を超えたら途中でも打ち切る)。
+struct ModelParser<'l> {
+    limits: &'l Limits,
+    budget: &'l mut Budget,
+    cancel: Cancel<'l>,
+    stack: Vec<Frame>,
+    root_seen: bool,
+    obj: Option<ObjectAcc>,
+    out: ParsedModel,
+}
+
+/// 属性値を、読みたい名前(最後の要素名・`p:` などの接頭辞は除いた名前)ごとに集める。数える・重複を見るのは
+/// この中だけ(quick-xml の重複の検査は属性の数の二乗の時間なので切って、数は上限で止める)。
+fn pick_attrs<'e, const N: usize>(
+    e: &'e BytesStart<'_>,
+    names: [&str; N],
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<[Option<&'e str>; N], MeshError> {
+    let mut found: [Option<&'e str>; N] = [None; N];
+    let mut count = 0usize;
+    let mut attrs = e.attributes();
+    attrs.with_checks(false);
+    for a in attrs {
+        let a = a.map_err(|_| MeshError::Xml)?;
+        count += 1;
+        budget.attrs += 1;
+        if count > limits.xml_attrs_per_element || budget.attrs > limits.xml_attrs {
+            return Err(MeshError::Xml);
+        }
+        let key = a.key.local_name();
+        let Some(i) = names.iter().position(|n| *n == key.as_ref()) else {
+            continue;
+        };
+        let std::borrow::Cow::Borrowed(value) = a.value else {
+            return Err(MeshError::Xml);
+        };
+        if value.len() > limits.xml_attr_bytes {
+            return Err(MeshError::Xml);
+        }
+        if found[i].replace(value).is_some() {
+            // 同じ名前の属性が 2 つ(どちらを採るか決められない)
+            return Err(MeshError::BadValue);
+        }
+    }
+    Ok(found)
+}
+
+fn f32_of(v: Option<&str>) -> Result<f32, MeshError> {
+    v.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|x| x.is_finite())
+        .ok_or(MeshError::BadValue)
+}
+
+fn u32_of(v: Option<&str>) -> Result<u32, MeshError> {
+    v.and_then(|s| s.trim().parse::<u32>().ok())
+        .ok_or(MeshError::BadValue)
+}
+
+fn transform_of(v: Option<&str>) -> Result<Affine, MeshError> {
+    v.map_or(Ok(Affine::IDENTITY), Affine::parse)
+}
+
+/// `p:path` は ZIP の中の名前として照合するだけ。255 バイトを超えるものは、どの名前にも合わないので持たない。
+fn path_of(v: Option<&str>) -> Result<Option<String>, MeshError> {
+    match v {
+        Some(p) if p.len() > 255 => Err(MeshError::BadReference),
+        Some(p) => Ok(Some(p.to_string())),
+        None => Ok(None),
+    }
+}
+
+impl ModelParser<'_> {
+    fn context_of(&self, name: &[u8]) -> Result<Ctx, MeshError> {
+        let Some(parent) = self.stack.last() else {
+            // 最初の要素は `model` で、ルートは 1 つだけ
+            return if !self.root_seen && name == b"model" {
+                Ok(Ctx::Model)
+            } else {
+                Err(MeshError::Xml)
+            };
+        };
+        let first_mesh = self.obj.as_ref().is_some_and(|o| !o.mesh_seen);
+        let first_comps = self.obj.as_ref().is_some_and(|o| !o.comps_seen);
+        Ok(match (parent.ctx, name) {
+            (Ctx::Model, b"resources") => Ctx::Resources,
+            (Ctx::Model, b"build") => Ctx::Build,
+            (Ctx::Resources, b"object") => Ctx::Object,
+            (Ctx::Object, b"mesh") if first_mesh => Ctx::Mesh,
+            (Ctx::Object, b"components") if first_comps => Ctx::Components,
+            (Ctx::Mesh, b"vertices") => Ctx::Vertices,
+            (Ctx::Mesh, b"triangles") => Ctx::Triangles,
+            _ => Ctx::Other,
+        })
+    }
+
+    fn take_ref(&mut self) -> Result<(), MeshError> {
+        self.budget.refs += 1;
+        if self.budget.refs > self.limits.xml_refs {
+            return Err(MeshError::TooMany);
+        }
+        Ok(())
+    }
+
+    /// 開始タグか空要素。`empty` なら、すぐ閉じる。
+    fn element(&mut self, e: &BytesStart<'_>, empty: bool) -> Result<(), MeshError> {
+        self.budget.elements += 1;
+        if self.budget.elements > u64::from(self.limits.xml_nodes) {
+            return Err(MeshError::Xml);
+        }
+        if self.budget.elements.is_multiple_of(u64::from(CANCEL_EVERY)) && (self.cancel)() {
+            return Err(MeshError::Cancelled);
+        }
+        if self.stack.len() >= self.limits.xml_depth {
+            return Err(MeshError::Xml);
+        }
+        let local = e.local_name();
+        let name = local.as_ref().as_bytes();
+        let ctx = self.context_of(name)?;
+        let parent = self.stack.last().map(|f| f.ctx);
+        // 属性の数は、どの要素でも数える(読まない要素の分も)
+        let (limits, budget) = (self.limits, &mut *self.budget);
+        match (parent, name) {
+            (Some(Ctx::Vertices), b"vertex") => {
+                let [x, y, z] = pick_attrs(e, ["x", "y", "z"], limits, budget)?;
+                self.budget.vertices += 1;
+                if self.budget.vertices > self.limits.vertices {
+                    return Err(MeshError::TooMany);
+                }
+                let v = [f32_of(x)?, f32_of(y)?, f32_of(z)?];
+                if let Some(o) = self.obj.as_mut() {
+                    o.mesh.pos.push(v);
+                }
+            }
+            (Some(Ctx::Triangles), b"triangle") => {
+                let [v1, v2, v3] = pick_attrs(e, ["v1", "v2", "v3"], limits, budget)?;
+                self.budget.triangles += 1;
+                if self.budget.triangles > self.limits.triangles {
+                    return Err(MeshError::TooMany);
+                }
+                let t = [u32_of(v1)?, u32_of(v2)?, u32_of(v3)?];
+                if let Some(o) = self.obj.as_mut() {
+                    o.mesh.tris.push(t);
+                }
+            }
+            (Some(Ctx::Components), b"component") => {
+                let [id, path, tf] =
+                    pick_attrs(e, ["objectid", "path", "transform"], limits, budget)?;
+                self.take_ref()?;
+                let c = Component {
+                    id: u32_of(id)?,
+                    path: path_of(path)?,
+                    tf: transform_of(tf)?,
+                };
+                if let Some(o) = self.obj.as_mut() {
+                    o.comps.push(c);
+                }
+            }
+            (Some(Ctx::Build), b"item") => {
+                let [id, path, tf] =
+                    pick_attrs(e, ["objectid", "path", "transform"], limits, budget)?;
+                self.take_ref()?;
+                self.out.items.push(Item {
+                    id: u32_of(id)?,
+                    path: path_of(path)?,
+                    tf: transform_of(tf)?,
+                });
+            }
+            _ if ctx == Ctx::Object => {
+                let [id] = pick_attrs(e, ["id"], limits, budget)?;
+                self.take_ref()?;
+                self.obj = Some(ObjectAcc {
+                    id: u32_of(id)?,
+                    mesh_seen: false,
+                    mesh: RawMesh {
+                        pos: Vec::new(),
+                        tris: Vec::new(),
+                    },
+                    comps_seen: false,
+                    comps: Vec::new(),
+                });
+            }
+            _ => {
+                pick_attrs(e, [], limits, budget)?;
+                match (ctx, self.obj.as_mut()) {
+                    (Ctx::Mesh, Some(o)) => o.mesh_seen = true,
+                    (Ctx::Components, Some(o)) => o.comps_seen = true,
+                    _ => {}
+                }
+            }
+        }
+        if ctx == Ctx::Model {
+            self.root_seen = true;
+        }
+        self.stack.push(Frame::new(ctx, name)?);
+        if empty {
+            self.close()?;
+        }
+        Ok(())
+    }
+
+    /// 閉じる(空要素は名前の照合なし)。メッシュは頂点の番号の範囲を確かめ、物体は結果に入れる。
+    fn close(&mut self) -> Result<(), MeshError> {
+        let Some(frame) = self.stack.pop() else {
+            return Err(MeshError::Xml);
+        };
+        match frame.ctx {
+            Ctx::Mesh => {
+                if let Some(o) = self.obj.as_ref() {
+                    let n = o.mesh.pos.len();
+                    if o.mesh.tris.iter().any(|t| {
+                        t.iter()
+                            .any(|&i| usize::try_from(i).map_or(true, |i| i >= n))
+                    }) {
+                        return Err(MeshError::BadValue);
+                    }
+                }
+            }
+            Ctx::Object => {
+                if let Some(o) = self.obj.take() {
+                    if o.mesh_seen {
+                        self.out.objects.insert(o.id, Object::Mesh(o.mesh));
+                    } else if o.comps_seen {
+                        self.out.objects.insert(o.id, Object::Components(o.comps));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, name: &[u8]) -> Result<(), MeshError> {
+        match self.stack.last() {
+            Some(f) if f.is(name) => self.close(),
+            _ => Err(MeshError::Xml),
+        }
+    }
+}
+
+/// `.model` 1 つ分の XML を、イベントを 1 つずつ読んで取り出す(DOM は作らない)。`budget` は読み込み全体の予算。
 fn parse_model(
     text: &str,
     limits: &Limits,
-    raw_tris: &mut usize,
+    budget: &mut Budget,
+    cancel: Cancel<'_>,
 ) -> Result<ParsedModel, MeshError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let doc = Document::parse_with_options(
-        text,
-        ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: limits.xml_nodes,
-        },
-    )
-    .map_err(|_| MeshError::Xml)?;
-    let root = doc.root_element();
-    if root.tag_name().name() != "model" {
+    let mut reader = Reader::from_str(text);
+    {
+        // 閉じタグの名前の照合は自前でする(quick-xml は開いた名前を深さの制限なしに複製して持つ)
+        let cfg = reader.config_mut();
+        cfg.check_end_names = false;
+        cfg.expand_empty_elements = false;
+    }
+    let mut p = ModelParser {
+        limits,
+        budget,
+        cancel,
+        stack: Vec::new(),
+        root_seen: false,
+        obj: None,
+        out: ParsedModel::default(),
+    };
+    loop {
+        match reader.read_event().map_err(|_| MeshError::Xml)? {
+            Event::Start(e) => p.element(&e, false)?,
+            Event::Empty(e) => p.element(&e, true)?,
+            Event::End(e) => p.end(e.local_name().as_ref().as_bytes())?,
+            // DTD は読まない(外部実体・展開の爆発)
+            Event::DocType(_) => return Err(MeshError::Xml),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if !p.stack.is_empty() || !p.root_seen {
         return Err(MeshError::Xml);
     }
-    let mut out = ParsedModel::default();
-    for res in elements(root, "resources") {
-        for obj in elements(res, "object") {
-            let id = attr_u32(&obj, "id")?;
-            if let Some(mesh) = elements(obj, "mesh").next() {
-                out.objects
-                    .insert(id, Object::Mesh(parse_mesh(mesh, limits, raw_tris)?));
-            } else if let Some(comps) = elements(obj, "components").next() {
-                let list = elements(comps, "component")
-                    .map(|c| {
-                        Ok(Component {
-                            id: attr_u32(&c, "objectid")?,
-                            path: local_attr(&c, "path").map(str::to_string),
-                            tf: attr_transform(&c)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, MeshError>>()?;
-                out.objects.insert(id, Object::Components(list));
-            }
-        }
-    }
-    for build in elements(root, "build") {
-        for item in elements(build, "item") {
-            out.items.push(Item {
-                id: attr_u32(&item, "objectid")?,
-                path: local_attr(&item, "path").map(str::to_string),
-                tf: attr_transform(&item)?,
-            });
-        }
-    }
-    Ok(out)
-}
-
-fn parse_mesh(
-    mesh: Node<'_, '_>,
-    limits: &Limits,
-    raw_tris: &mut usize,
-) -> Result<RawMesh, MeshError> {
-    let mut pos = Vec::new();
-    let mut tris = Vec::new();
-    for vs in elements(mesh, "vertices") {
-        for v in elements(vs, "vertex") {
-            pos.push([attr_f32(&v, "x")?, attr_f32(&v, "y")?, attr_f32(&v, "z")?]);
-        }
-    }
-    for ts in elements(mesh, "triangles") {
-        for t in elements(ts, "triangle") {
-            *raw_tris += 1;
-            if *raw_tris > limits.triangles {
-                return Err(MeshError::TooMany);
-            }
-            tris.push([
-                attr_u32(&t, "v1")?,
-                attr_u32(&t, "v2")?,
-                attr_u32(&t, "v3")?,
-            ]);
-        }
-    }
-    let n = pos.len();
-    if tris.iter().any(|t| {
-        t.iter()
-            .any(|&i| usize::try_from(i).map_or(true, |i| i >= n))
-    }) {
-        return Err(MeshError::BadValue);
-    }
-    Ok(RawMesh { pos, tris })
+    Ok(p.out)
 }
 
 /// `p:path` を ZIP の中の名前にする(先頭の `/` を 1 つ外し、`3D/Objects/*.model` だけを受ける)。
@@ -727,8 +1273,10 @@ fn model_path(path: Option<&str>) -> Result<String, MeshError> {
 struct Builder<'a, R: Read + Seek> {
     archive: &'a mut ZipArchive<R>,
     limits: &'a Limits,
+    cancel: Cancel<'a>,
     xml_left: usize,
-    raw_tris: usize,
+    /// 読み込み全体の予算。`models`(読み込み済みの `.model`)に残る頂点・三角形・参照の合計がこれで決まる
+    budget: Budget,
     models: HashMap<String, Rc<ParsedModel>>,
     steps: usize,
     vertices: Vec<f32>,
@@ -742,6 +1290,9 @@ impl<R: Read + Seek> Builder<'_, R> {
         if let Some(m) = self.models.get(name) {
             return Ok(m.clone());
         }
+        if (self.cancel)() {
+            return Err(MeshError::Cancelled);
+        }
         let max = self.limits.xml_entry_bytes.min(self.xml_left);
         let bytes =
             read_entry(self.archive, name, max).map_err(|e| match (e, name == ROOT_MODEL) {
@@ -752,7 +1303,12 @@ impl<R: Read + Seek> Builder<'_, R> {
             })?;
         self.xml_left = self.xml_left.saturating_sub(bytes.len());
         let text = std::str::from_utf8(&bytes).map_err(|_| MeshError::Xml)?;
-        let parsed = Rc::new(parse_model(text, self.limits, &mut self.raw_tris)?);
+        let parsed = Rc::new(parse_model(
+            text,
+            self.limits,
+            &mut self.budget,
+            self.cancel,
+        )?);
         self.models.insert(name.to_string(), parsed.clone());
         Ok(parsed)
     }
@@ -768,6 +1324,9 @@ impl<R: Read + Seek> Builder<'_, R> {
         self.steps += 1;
         if self.steps > self.limits.walk_steps {
             return Err(MeshError::TooMany);
+        }
+        if self.steps.is_multiple_of(256) && (self.cancel)() {
+            return Err(MeshError::Cancelled);
         }
         if depth > self.limits.component_depth {
             return Err(MeshError::TooDeep);
@@ -794,7 +1353,8 @@ impl<R: Read + Seek> Builder<'_, R> {
         }
     }
 
-    /// メッシュ 1 つを `tf` で置いて、三角形ごとの頂点(位置 + 面の法線)を足す。
+    /// メッシュ 1 つを `tf` で置いて、三角形ごとの頂点(位置 + 面の法線)を足す。変換するのは三角形が参照する
+    /// 頂点だけ(未使用の頂点を、参照のたびに全部変換しない)。仕事の量は三角形の上限で決まる。
     fn emit(&mut self, mesh: &RawMesh, tf: &Affine) -> Result<(), MeshError> {
         let total = self
             .triangles
@@ -803,25 +1363,18 @@ impl<R: Read + Seek> Builder<'_, R> {
         if total > self.limits.triangles {
             return Err(MeshError::TooMany);
         }
-        let placed: Vec<[f64; 3]> = mesh
-            .pos
-            .iter()
-            .map(|p| tf.apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]))
-            .collect();
-        if placed
-            .iter()
-            .flatten()
-            .any(|v| !v.is_finite() || v.abs() > 1e12)
-        {
-            return Err(MeshError::BadValue);
-        }
         let mirrored = tf.det() < 0.0;
-        for t in &mesh.tris {
-            let at = |k: usize| {
-                placed
-                    .get(t[k] as usize)
-                    .copied()
-                    .ok_or(MeshError::BadValue)
+        for (i, t) in mesh.tris.iter().enumerate() {
+            if i.is_multiple_of(CANCEL_EVERY as usize) && (self.cancel)() {
+                return Err(MeshError::Cancelled);
+            }
+            let at = |k: usize| -> Result<[f64; 3], MeshError> {
+                let p = mesh.pos.get(t[k] as usize).ok_or(MeshError::BadValue)?;
+                let v = tf.apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
+                if v.iter().any(|c| !c.is_finite() || c.abs() > 1e12) {
+                    return Err(MeshError::BadValue);
+                }
+                Ok(v)
             };
             let (a, mut b, mut c) = (at(0)?, at(1)?, at(2)?);
             if mirrored {
@@ -862,12 +1415,14 @@ impl<R: Read + Seek> Builder<'_, R> {
 fn read_mesh<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     limits: &Limits,
+    cancel: Cancel<'_>,
 ) -> Result<Mesh, MeshError> {
     let mut b = Builder {
         archive,
         limits,
+        cancel,
         xml_left: limits.xml_total_bytes,
-        raw_tris: 0,
+        budget: Budget::default(),
         models: HashMap::new(),
         steps: 0,
         vertices: Vec::new(),
@@ -943,8 +1498,8 @@ impl ModelLink {
         std::thread::Builder::new()
             .name("printer-model".into())
             .spawn(move || {
-                run_loader(&thread_shared, |name| {
-                    load_model(&dir, name, &Limits::PRODUCTION)
+                run_loader(&thread_shared, |name, cancel| {
+                    load_model(&dir, name, &Limits::PRODUCTION, cancel)
                 })
             })
             .map_err(|_| eprintln!("printer: 3D の読み込みのスレッドを起動できない"))
@@ -965,14 +1520,14 @@ impl ModelLink {
     }
 
     /// 読みたいファイル名を置く(`None` は「いまモデルは要らない」)。前の待ちは捨てる。
-    pub fn request(&self, filename: Option<&str>) {
+    pub fn request(&self, name: Option<&ModelName>) {
         let mut st = self.lock();
-        match filename {
+        match name {
             Some(name) => {
                 st.seq += 1;
                 let seq = st.seq;
                 st.current = Some(seq);
-                st.want = Some((seq, name.to_string()));
+                st.want = Some((seq, name.as_str().to_string()));
                 st.done = None;
                 self.shared.cv.notify_one();
             }
@@ -1044,7 +1599,8 @@ impl Drop for ModelLink {
     }
 }
 
-fn run_loader(shared: &LinkShared, load: impl Fn(&str) -> Option<ModelData>) {
+/// `load` は、名前と「やめる印」(新しい要求・取り下げ・終了で真)を受け取って読む。やめた結果は捨てられる。
+fn run_loader(shared: &LinkShared, load: impl Fn(&str, Cancel<'_>) -> Option<ModelData>) {
     loop {
         let (seq, name) = {
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1059,7 +1615,11 @@ fn run_loader(shared: &LinkShared, load: impl Fn(&str) -> Option<ModelData>) {
             }
         };
         // 1 回の読み込みは panic しても、その回を「読めない」にしてスレッドは続ける
-        let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&name)))
+        let cancel = || {
+            let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop || st.current != Some(seq)
+        };
+        let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&name, &cancel)))
             .ok()
             .flatten()
             .map(Arc::new);
@@ -1107,6 +1667,39 @@ pub mod fixture {
                 let _ = w.write_all(e.data);
             }
         }
+        w.finish().map(Cursor::into_inner).unwrap_or_default()
+    }
+
+    /// 書き込み先が戻れない ZIP(データ記述子つき。スライサの出力に多い形)。ローカルヘッダの crc・大きさは 0 で、
+    /// 本当の値は項目のあとの記述子に入る。
+    #[cfg(test)]
+    pub fn zip_stream_of(entries: &[Entry<'_>]) -> Vec<u8> {
+        let mut w = ZipWriter::new_stream(Vec::new());
+        for e in entries {
+            let method = if e.deflate {
+                CompressionMethod::Deflated
+            } else {
+                CompressionMethod::Stored
+            };
+            let opts = SimpleFileOptions::default().compression_method(method);
+            if w.start_file(e.name, opts).is_ok() {
+                let _ = w.write_all(e.data);
+            }
+        }
+        w.finish().map(|s| s.into_inner()).unwrap_or_default()
+    }
+
+    /// 全体のコメントつきの ZIP。
+    #[cfg(test)]
+    pub fn zip_with_comment(entries: &[Entry<'_>], comment: &[u8]) -> Vec<u8> {
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+        for e in entries {
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            if w.start_file(e.name, opts).is_ok() {
+                let _ = w.write_all(e.data);
+            }
+        }
+        let _ = w.set_raw_comment(comment.to_vec().into_boxed_slice());
         w.finish().map(Cursor::into_inner).unwrap_or_default()
     }
 
@@ -1829,6 +2422,568 @@ mod tests {
         );
     }
 
+    // ---- ZIP の中央ディレクトリ(T6 のレビュー) ----
+
+    /// EOCD の署名と 18 バイトの本体(件数 0・コメント 0)。偽の EOCD として足す。
+    fn fake_eocd() -> Vec<u8> {
+        let mut v = b"PK\x05\x06".to_vec();
+        v.extend_from_slice(&[0u8; 18]);
+        v
+    }
+
+    fn comment_zip() -> Vec<u8> {
+        fixture::zip_with_comment(
+            &[
+                entry("3D/3dmodel.model", ROOT_MODEL.as_bytes()),
+                entry("3D/Objects/object_1.model", OBJECT_MODEL.as_bytes()),
+            ],
+            b"made by a slicer",
+        )
+    }
+
+    /// 検査した EOCD の件数・範囲と、zip crate が実際に読むものが同じ: 後ろに足した偽の EOCD(コメントの長さが
+    /// ファイルの末尾に届かない・届く)や余分なデータは、読む前に断る(前の EOCD が本物でも、そちらへ戻らない)。
+    #[test]
+    fn extra_bytes_and_fake_eocds_after_the_real_one_are_refused() {
+        let l = Limits::PRODUCTION;
+        let good = standard_3mf(None);
+        assert!(load(&good, &l).unwrap().mesh.is_ok());
+        // 後ろに偽の EOCD(件数 0・コメント 0)
+        let mut fake = good.clone();
+        fake.extend_from_slice(&fake_eocd());
+        assert_eq!(load(&fake, &l).unwrap_err(), OpenError::BrokenZip);
+        // 偽の EOCD の件数が上限以下でも、本物の件数が上限を超えるなら、本物へは戻らず BrokenZip
+        let names: Vec<String> = (0..12).map(|i| format!("f{i}.txt")).collect();
+        let entries: Vec<Entry<'_>> = names.iter().map(|n| entry(n, b"x")).collect();
+        let mut many = zip_of(&entries);
+        many.extend_from_slice(&fake_eocd());
+        let at11 = Limits { entries: 11, ..l };
+        assert_eq!(load(&many, &at11).unwrap_err(), OpenError::BrokenZip);
+        // 余分なデータ(署名なし)
+        let mut junk = good.clone();
+        junk.extend_from_slice(b"trailing junk");
+        assert_eq!(load(&junk, &l).unwrap_err(), OpenError::BrokenZip);
+        // 前に別の ZIP がついたもの(最後の EOCD の位置が先頭からの位置とずれる)
+        let mut prefixed = standard_3mf(None);
+        prefixed.extend_from_slice(&good);
+        assert_eq!(load(&prefixed, &l).unwrap_err(), OpenError::BrokenZip);
+        // コメントの中に EOCD の署名(本物の EOCD の前の候補ではなく、後ろにある候補)
+        let mut in_comment = standard_3mf(None);
+        let n = in_comment.len();
+        in_comment[n - 2..].copy_from_slice(&18u16.to_le_bytes());
+        in_comment.extend_from_slice(&fake_eocd()[..18]);
+        assert_eq!(load(&in_comment, &l).unwrap_err(), OpenError::BrokenZip);
+        // 正しいコメントつきの ZIP は読める
+        assert!(load(&comment_zip(), &l).unwrap().mesh.is_ok());
+    }
+
+    /// 中央ディレクトリの実際のレコードの数が EOCD の件数と同じ・ディレクトリが EOCD の直前に収まる・ディスク番号が 0。
+    #[test]
+    fn the_central_directory_must_match_the_eocd() {
+        let l = Limits::PRODUCTION;
+        let good = standard_3mf(None);
+        let eocd = good.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        let patch = |off: usize, bytes: &[u8]| {
+            let mut v = good.clone();
+            v[eocd + off..eocd + off + bytes.len()].copy_from_slice(bytes);
+            v
+        };
+        // 件数を 1 つ減らす(ディレクトリにはレコードがもう 1 つ残る)・増やす
+        for n in [1u16, 3] {
+            let mut v = patch(8, &n.to_le_bytes());
+            v[eocd + 10..eocd + 12].copy_from_slice(&n.to_le_bytes());
+            assert_eq!(load(&v, &l).unwrap_err(), OpenError::BrokenZip, "件数 {n}");
+        }
+        // このディスクの件数と全体の件数が違う
+        assert_eq!(
+            load(&patch(8, &1u16.to_le_bytes()), &l).unwrap_err(),
+            OpenError::BrokenZip
+        );
+        // ディスク番号
+        assert_eq!(
+            load(&patch(4, &1u16.to_le_bytes()), &l).unwrap_err(),
+            OpenError::BrokenZip
+        );
+        assert_eq!(
+            load(&patch(6, &1u16.to_le_bytes()), &l).unwrap_err(),
+            OpenError::BrokenZip
+        );
+        // ディレクトリの位置・大きさが EOCD の直前に収まらない
+        let off = u32::from_le_bytes(good[eocd + 16..eocd + 20].try_into().unwrap());
+        assert_eq!(
+            load(&patch(16, &(off + 1).to_le_bytes()), &l).unwrap_err(),
+            OpenError::BrokenZip
+        );
+        assert_eq!(
+            load(&patch(12, &1u32.to_le_bytes()), &l).unwrap_err(),
+            OpenError::BrokenZip
+        );
+        // ZIP64 の印(大きさ・位置)
+        assert_eq!(
+            load(&patch(12, &u32::MAX.to_le_bytes()), &l).unwrap_err(),
+            OpenError::TooManyEntries
+        );
+        assert_eq!(
+            load(&patch(16, &u32::MAX.to_le_bytes()), &l).unwrap_err(),
+            OpenError::TooManyEntries
+        );
+        // 中央ディレクトリのレコードの署名を壊す
+        let mut broken = good.clone();
+        let cd = good.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        broken[cd + 1] = b'X';
+        assert_eq!(load(&broken, &l).unwrap_err(), OpenError::BrokenZip);
+    }
+
+    /// 読む範囲は最初の `fstat` の大きさに固定する: 開いたあとに同じ FD の先へ追記(偽の EOCD・ZIP)されても、
+    /// 元のファイルが読めて、固定した大きさの先は読まない。
+    #[test]
+    fn the_read_range_is_fixed_to_the_first_fstat_size() {
+        use std::cell::Cell;
+        use std::io::Write;
+        /// 読んだ最大の位置を覚える読み手
+        struct Spy<R> {
+            inner: R,
+            pos: u64,
+            max: Rc<Cell<u64>>,
+        }
+        impl<R: Read> Read for Spy<R> {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(b)?;
+                self.pos += n as u64;
+                self.max.set(self.max.get().max(self.pos));
+                Ok(n)
+            }
+        }
+        impl<R: Seek> Seek for Spy<R> {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.pos = self.inner.seek(to)?;
+                Ok(self.pos)
+            }
+        }
+        // 実際のファイル: 開いて大きさを測ったあとに追記する
+        let d = Dir::new("append");
+        let good = standard_3mf(Some(&tiny_png(16, 16)));
+        std::fs::write(d.path("a.gcode.3mf"), &good).unwrap();
+        let (file, meta) =
+            safe_file::open_regular_nofollow(d.path("a.gcode.3mf").to_str().unwrap()).unwrap();
+        let size = meta.len();
+        // 同じファイルに別の ZIP(中身が違う: 偽の EOCD つき)と大量のデータを足す
+        let mut app = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path("a.gcode.3mf"))
+            .unwrap();
+        app.write_all(&fake_eocd()).unwrap();
+        app.write_all(&only_root(&model_with_triangles(3))).unwrap();
+        app.write_all(&vec![7u8; 1 << 20]).unwrap();
+        app.flush().unwrap();
+        let loaded = load_archive(file, size, &Limits::PRODUCTION).unwrap();
+        assert_eq!(loaded.mesh.unwrap().triangles, 2, "元のファイルの中身");
+        assert!(loaded.thumbnail.is_ok());
+        // 窓: 固定した大きさの先は、読み手が持っていても読めない
+        let max = Rc::new(Cell::new(0u64));
+        let mut padded = good.clone();
+        padded.extend_from_slice(&fake_eocd());
+        let spy = Spy {
+            inner: Cursor::new(padded),
+            pos: 0,
+            max: max.clone(),
+        };
+        let r = load_archive(spy, good.len() as u64, &Limits::PRODUCTION).unwrap();
+        assert!(r.mesh.is_ok());
+        assert!(
+            max.get() <= good.len() as u64,
+            "固定した大きさの先を読んだ: {} > {}",
+            max.get(),
+            good.len()
+        );
+        let mut w = Window::new(Cursor::new(vec![1u8; 100]), 10);
+        let mut buf = Vec::new();
+        w.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf.len(), 10);
+        assert_eq!(w.seek(SeekFrom::End(0)).unwrap(), 10);
+        assert_eq!(w.read(&mut [0u8; 4]).unwrap(), 0);
+        assert!(w.seek(SeekFrom::End(-11)).is_err());
+    }
+
+    /// ローカルヘッダと中央ディレクトリの食い違い(名前・圧縮方式・大きさ)は読まない。
+    #[test]
+    fn local_headers_must_match_the_central_directory() {
+        let l = Limits::PRODUCTION;
+        let good = standard_3mf(None);
+        assert!(load(&good, &l).unwrap().mesh.is_ok());
+        let local = |name: &[u8]| good.windows(name.len()).position(|w| w == name).unwrap();
+        // 名前: ローカルヘッダだけ別の名前(同じ長さ)
+        let mut renamed = good.clone();
+        let at = local(b"3D/3dmodel.model");
+        renamed[at..at + 16].copy_from_slice(b"3D/3dmodeX.model");
+        assert_eq!(load(&renamed, &l).unwrap_err(), OpenError::BrokenZip);
+        // 圧縮方式: ローカルヘッダだけ無圧縮(0)にする
+        let mut method = good.clone();
+        let head = good.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        assert_eq!(method[head + 8], 8);
+        method[head + 8] = 0;
+        assert_eq!(load(&method, &l).unwrap_err(), OpenError::BrokenZip);
+        // 展開後の大きさ: ローカルヘッダだけ違う
+        let mut sized = good.clone();
+        sized[head + 22..head + 26].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(load(&sized, &l).unwrap_err(), OpenError::BrokenZip);
+        // 重複した名前(中央ディレクトリに同じ名前が 2 つ)。ZipWriter は重複を作らないので、2 つ目の名前を書き換えて同じにする
+        let two = zip_of(&[
+            entry("3D/3dmodel.model", ROOT_MODEL.as_bytes()),
+            entry("3D/3dmodeX.model", OBJECT_MODEL.as_bytes()),
+        ]);
+        let mut same = two.clone();
+        let mut i = 0;
+        while i + 16 <= same.len() {
+            if &same[i..i + 16] == b"3D/3dmodeX.model" {
+                same[i..i + 16].copy_from_slice(b"3D/3dmodel.model");
+            }
+            i += 1;
+        }
+        assert_eq!(load(&same, &l).unwrap_err(), OpenError::BrokenZip);
+    }
+
+    /// データ記述子つきの ZIP(スライサの出力に多い。ローカルヘッダの大きさは 0)は、整合の検査を通って読める。
+    #[test]
+    fn archives_with_data_descriptors_still_load() {
+        let png = tiny_png(20, 10);
+        let entries = [
+            entry("3D/3dmodel.model", ROOT_MODEL.as_bytes()),
+            entry("3D/Objects/object_1.model", OBJECT_MODEL.as_bytes()),
+            entry("Metadata/plate_1.png", &png),
+        ];
+        let bytes = fixture::zip_stream_of(&entries);
+        assert!(!bytes.is_empty());
+        let head = bytes.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        assert_ne!(
+            u16::from_le_bytes([bytes[head + 6], bytes[head + 7]]) & 8,
+            0,
+            "データ記述子のビットが立っている"
+        );
+        let l = load(&bytes, &Limits::PRODUCTION).unwrap();
+        assert_eq!(l.mesh.unwrap().triangles, 2);
+        assert_eq!(l.thumbnail.unwrap().width(), 20);
+        // 無圧縮でも
+        let stored: Vec<Entry<'_>> = entries
+            .iter()
+            .map(|e| Entry {
+                name: e.name,
+                data: e.data,
+                deflate: false,
+            })
+            .collect();
+        let l = load(&fixture::zip_stream_of(&stored), &Limits::PRODUCTION).unwrap();
+        assert_eq!(l.mesh.unwrap().triangles, 2);
+    }
+
+    // ---- XML のストリーム読み(T6 のレビュー) ----
+
+    fn root_with(body: &str) -> Vec<u8> {
+        only_root(&format!(
+            r#"<model><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/>{body}</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#
+        ))
+    }
+
+    /// 属性の数・値の長さ・入れ子・transform の長さは、読みながら止める。DOM は作らない。
+    #[test]
+    fn xml_attributes_depth_and_transforms_are_bounded_while_reading() {
+        let l = Limits::PRODUCTION;
+        // 属性の多い要素(重複の検査は二次時間。数で止める)
+        let many: String = (0..100).map(|i| format!(r#" a{i}="1""#)).collect();
+        assert_eq!(
+            mesh_err(
+                &root_with(&format!(r#"<vertex x="1" y="1" z="1"{many}/>"#)),
+                &l
+            ),
+            MeshError::Xml
+        );
+        let some: String = (0..60).map(|i| format!(r#" a{i}="1""#)).collect();
+        assert!(
+            load(
+                &root_with(&format!(r#"<vertex x="1" y="1" z="1"{some}/>"#)),
+                &l
+            )
+            .unwrap()
+            .mesh
+            .is_ok()
+        );
+        // 全体の属性の数
+        let few = Limits { xml_attrs: 10, ..l };
+        assert_eq!(
+            mesh_err(&only_root(&model_with_triangles(5)), &few),
+            MeshError::Xml
+        );
+        // 同じ名前の属性が 2 つ(読む属性)
+        assert_eq!(
+            mesh_err(&root_with(r#"<vertex x="1" x="2" y="1" z="1"/>"#), &l),
+            MeshError::BadValue
+        );
+        // 巨大な属性値(読む属性)
+        let huge = "1".repeat(1_000_000);
+        assert_eq!(
+            mesh_err(
+                &root_with(&format!(r#"<vertex x="{huge}" y="1" z="1"/>"#)),
+                &l
+            ),
+            MeshError::Xml
+        );
+        // 読まない属性の巨大な値は、読まない
+        assert!(
+            load(
+                &root_with(&format!(r#"<vertex x="1" y="1" z="1" note="{huge}"/>"#)),
+                &l
+            )
+            .unwrap()
+            .mesh
+            .is_ok()
+        );
+        // 深い入れ子
+        let deep = format!("<model>{}{}</model>", "<a>".repeat(200), "</a>".repeat(200));
+        assert_eq!(mesh_err(&only_root(&deep), &l), MeshError::Xml);
+        let ok_depth = format!(
+            "<model><x>{}{}</x><build><item objectid=\"1\"/></build></model>",
+            "<a>".repeat(10),
+            "</a>".repeat(10)
+        );
+        assert_eq!(mesh_err(&only_root(&ok_depth), &l), MeshError::BadReference);
+        // 巨大な transform(長さ上限)・13 個・12 個+空白
+        let item = |tf: &str| {
+            format!(
+                r#"<model><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1" transform="{tf}"/></build></model>"#
+            )
+        };
+        let big = "1 ".repeat(2_000_000);
+        assert_eq!(mesh_err(&only_root(&item(&big)), &l), MeshError::Xml);
+        let thousand = "1 ".repeat(1000);
+        assert_eq!(
+            mesh_err(&only_root(&item(&thousand)), &l),
+            MeshError::BadValue
+        );
+        let thirteen = "1 0 0 0 1 0 0 0 1 0 0 0 5";
+        assert_eq!(
+            mesh_err(&only_root(&item(thirteen)), &l),
+            MeshError::BadValue
+        );
+        let twelve = "  1 0 0 0 1 0 0 0 1 0 0 0   ";
+        assert!(load(&only_root(&item(twelve)), &l).unwrap().mesh.is_ok());
+        // 閉じタグの名前が合わない・ルートが 2 つ・ルートが model でない
+        assert_eq!(
+            mesh_err(&only_root("<model><resources></build></model>"), &l),
+            MeshError::Xml
+        );
+        assert_eq!(mesh_err(&only_root("<model/><model/>"), &l), MeshError::Xml);
+        assert_eq!(mesh_err(&only_root("<other/>"), &l), MeshError::Xml);
+        // 名前空間の接頭辞つきの要素・属性(`p:path`)も、接頭辞を除いた名前で読める
+        let ns = r#"<m:model xmlns:m="urn:x"><m:resources><m:object id="1"><m:mesh><m:vertices><m:vertex x="0" y="0" z="0"/><m:vertex x="1" y="0" z="0"/><m:vertex x="0" y="1" z="0"/></m:vertices><m:triangles><m:triangle v1="0" v2="1" v3="2"/></m:triangles></m:mesh></m:object></m:resources><m:build><m:item objectid="1"/></m:build></m:model>"#;
+        assert!(load(&only_root(ns), &l).unwrap().mesh.is_ok());
+        // 知らない要素の中の vertex・triangle は読まない(深さを問わず名前だけで拾わない)
+        let other = r#"<model><metadata><vertices><vertex x="NaN"/></vertices></metadata><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/><unknown><vertex x="NaN"/></unknown></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#;
+        assert_eq!(
+            load(&only_root(other), &l).unwrap().mesh.unwrap().triangles,
+            1
+        );
+    }
+
+    /// 読み込み全体の予算: 要素の数(`.model` をまたぐ)・頂点・参照。
+    #[test]
+    fn the_xml_budgets_cover_the_whole_load() {
+        let l = Limits::PRODUCTION;
+        let two = standard_3mf(None);
+        // ルート 7 要素 + 物体 12 要素 = 19。1 つずつなら 12 と 7 でどちらも収まる上限でも、全体では超える
+        let at = |n: u32| Limits { xml_nodes: n, ..l };
+        assert!(load(&two, &at(19)).unwrap().mesh.is_ok());
+        assert_eq!(mesh_err(&two, &at(18)), MeshError::Xml);
+        // 頂点
+        let tri = only_root(&model_with_triangles(1));
+        let v = |n: usize| Limits { vertices: n, ..l };
+        assert!(load(&tri, &v(3)).unwrap().mesh.is_ok());
+        assert_eq!(mesh_err(&tri, &v(2)), MeshError::TooMany);
+        // 物体・参照(object・component・item。ルートの 3 つ + 物体のファイルの 1 つ)
+        let r = |n: usize| Limits { xml_refs: n, ..l };
+        assert!(load(&two, &r(4)).unwrap().mesh.is_ok());
+        assert_eq!(mesh_err(&two, &r(3)), MeshError::TooMany);
+    }
+
+    /// 三角形が参照する頂点だけを変換する: 使わない頂点は、行列をかけてあふれても問題にしない。
+    /// 三角形の少ない大きなメッシュを何度参照しても、仕事は三角形の上限で決まる。
+    #[test]
+    fn only_the_vertices_a_triangle_uses_are_transformed() {
+        let l = Limits::PRODUCTION;
+        let model = r#"<model><resources>
+          <object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/><vertex x="3e38" y="0" z="0"/></vertices>
+          <triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>
+          </resources><build><item objectid="1"/></build></model>"#;
+        let mesh = load(&only_root(model), &l).unwrap().mesh.unwrap();
+        assert_eq!(mesh.triangles, 1);
+        // 使う頂点があふれるなら拒否(従来どおり)
+        let used = model.replace(r#"v3="2""#, r#"v3="3""#);
+        assert_eq!(mesh_err(&only_root(&used), &l), MeshError::BadValue);
+        // 頂点 20000 個・三角形 1 つを 2000 回参照しても、仕事は参照 2000 回 × 三角形 1 つ(頂点は変換しない)
+        let verts: String = (0..20_000)
+            .map(|_| r#"<vertex x="1" y="2" z="3"/>"#)
+            .collect();
+        let comps: String = (0..2000).map(|_| r#"<component objectid="1"/>"#).collect();
+        let big = format!(
+            r#"<model><resources><object id="1"><mesh><vertices>{verts}</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>
+            <object id="2"><components>{comps}</components></object></resources><build><item objectid="2"/></build></model>"#
+        );
+        let t0 = std::time::Instant::now();
+        let r = load(&only_root(&big), &l).unwrap().mesh;
+        // 面積のない三角形(同じ位置の 3 頂点)だけなので 3D としては空。時間で縛らず、数の上限の内側で終わること
+        assert_eq!(r.unwrap_err(), MeshError::Empty);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// PNG は、テキスト・ICC のチャンクを無視し、デコーダの確保の予算を超える画像は読まない。
+    #[test]
+    fn png_decoding_ignores_text_and_respects_the_byte_budget() {
+        // 大きなテキストチャンクつき(無視するので、予算が小さくても読める)
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_ztxt_chunk("note".to_string(), "x".repeat(3_000_000))
+                .unwrap();
+            enc.add_text_chunk("k".to_string(), "v".repeat(100_000))
+                .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![200u8; 16 * 16 * 4]).unwrap();
+        }
+        let zipped = zip_of(&[entry("Metadata/plate_1.png", &out)]);
+        let budget = |n: usize| Limits {
+            png_decode_bytes: n,
+            ..Limits::PRODUCTION
+        };
+        let ok = load(&zipped, &budget(64 * 1024))
+            .unwrap()
+            .thumbnail
+            .unwrap();
+        assert_eq!((ok.width(), ok.height()), (16, 16));
+        // 画像そのもの(16×16×4 = 1024 バイト)が予算を超えるなら読まない
+        assert_eq!(
+            load(&zipped, &budget(512)).unwrap().thumbnail.unwrap_err(),
+            ThumbError::BadPng
+        );
+        // 色の変換: アルファ 0 の画素は掛け済み(0)になる
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255, 128, 0, 255, 255, 128, 0, 0])
+                .unwrap();
+        }
+        let zipped = zip_of(&[entry("Metadata/plate_1.png", &out)]);
+        let t = load(&zipped, &Limits::PRODUCTION)
+            .unwrap()
+            .thumbnail
+            .unwrap();
+        assert_eq!(t.data(), &[255, 128, 0, 255, 0, 0, 0, 0]);
+        // グレー・RGB
+        for (ct, data, want) in [
+            (
+                png::ColorType::Grayscale,
+                vec![10u8, 20],
+                [10u8, 10, 10, 255],
+            ),
+            (png::ColorType::Rgb, vec![1, 2, 3, 4, 5, 6], [1, 2, 3, 255]),
+        ] {
+            let mut out = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut out, 2, 1);
+                enc.set_color(ct);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&data).unwrap();
+            }
+            let zipped = zip_of(&[entry("Metadata/plate_1.png", &out)]);
+            let t = load(&zipped, &Limits::PRODUCTION)
+                .unwrap()
+                .thumbnail
+                .unwrap();
+            assert_eq!(&t.data()[..4], &want[..], "{ct:?}");
+        }
+    }
+
+    /// 長い読み込みの途中でも、打ち切りの印を見てやめる(結果は返さない)。
+    #[test]
+    fn a_long_load_stops_when_cancelled() {
+        use std::cell::Cell;
+        let l = Limits::PRODUCTION;
+        let bytes = only_root(&model_with_triangles(50_000));
+        // 最初から真: 何も読まない
+        assert_eq!(
+            load_archive_with(Cursor::new(&bytes[..]), bytes.len() as u64, &l, &|| true)
+                .unwrap_err(),
+            OpenError::Cancelled
+        );
+        // 途中で真になる: 呼ばれた回数のあとにやめる
+        let calls = Cell::new(0u32);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 3
+        };
+        assert_eq!(
+            load_archive_with(Cursor::new(&bytes[..]), bytes.len() as u64, &l, &cancel)
+                .unwrap_err(),
+            OpenError::Cancelled
+        );
+        // 印が立たなければ最後まで読む
+        let never = || false;
+        assert!(
+            load_archive_with(Cursor::new(&bytes[..]), bytes.len() as u64, &l, &never)
+                .unwrap()
+                .mesh
+                .is_ok()
+        );
+        // スレッド: 読み込み中に新しい要求が来る・終了すると、やめる印が立つ
+        let shared = ModelLink::new_shared();
+        let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let s2 = shared.clone();
+        let seen2 = seen.clone();
+        let h = std::thread::spawn(move || {
+            run_loader(&s2, |name, cancel| {
+                if name == "slow" {
+                    let t0 = std::time::Instant::now();
+                    while !cancel() {
+                        assert!(
+                            t0.elapsed() < std::time::Duration::from_secs(10),
+                            "印が立たない"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    seen2.lock().unwrap().push(true);
+                    return None;
+                }
+                seen2.lock().unwrap().push(cancel());
+                ModelData::new(None, Some(Pixmap::new(2, 2).unwrap()))
+            })
+        });
+        let link = ModelLink {
+            shared: shared.clone(),
+        };
+        link.request(ModelName::new("slow").as_ref());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        link.request(ModelName::new("fast").as_ref());
+        let t0 = std::time::Instant::now();
+        let got = loop {
+            if let Some(ModelStatus::Ready(d)) = link.status() {
+                break d;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert!(
+            got.is_some(),
+            "新しい要求の結果が来る(やめた分の結果ではない)"
+        );
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
+        drop(link);
+        h.join().unwrap();
+    }
+
     // ---- 名前 ----
 
     #[test]
@@ -1869,27 +3024,39 @@ mod tests {
         assert_eq!(valid_name(&"あ".repeat(86)), None);
     }
 
+    /// 報告された名前が `.gcode`(や拡張子なし)なら `.gcode` そのものは開かず、`.gcode.3mf` → `.3mf`。
+    /// 3MF の名前なら、同じ名前を先に、もう 1 つの 3MF の名前を後に。
     #[test]
-    fn candidate_names_try_the_same_name_then_the_3mf_extensions() {
+    fn candidate_names_never_open_the_gcode_itself() {
         assert_eq!(
             candidate_names("x/foo.gcode"),
-            ["foo.gcode", "foo.gcode.3mf", "foo.3mf"]
+            ["foo.gcode.3mf", "foo.3mf"],
+            ".gcode は開かない"
         );
         assert_eq!(
             candidate_names("foo.gcode.3mf"),
             ["foo.gcode.3mf", "foo.3mf"]
         );
         assert_eq!(candidate_names("foo.3mf"), ["foo.3mf", "foo.gcode.3mf"]);
-        assert_eq!(candidate_names("foo"), ["foo", "foo.gcode.3mf", "foo.3mf"]);
+        assert_eq!(candidate_names("foo"), ["foo.gcode.3mf", "foo.3mf"]);
+        assert_eq!(candidate_names("FOO.GCODE"), ["FOO.gcode.3mf", "FOO.3mf"]);
         assert_eq!(
-            candidate_names("FOO.GCODE"),
-            ["FOO.GCODE", "FOO.gcode.3mf", "FOO.3mf"]
+            candidate_names("Foo.GCODE.3MF"),
+            ["Foo.GCODE.3MF", "Foo.gcode.3mf", "Foo.3mf"]
         );
         // 最後の要素だけを使う(`..` は最後の要素に含まれるときだけ断る)
         assert_eq!(
             candidate_names("../etc/passwd"),
-            ["passwd", "passwd.gcode.3mf", "passwd.3mf"]
+            ["passwd.gcode.3mf", "passwd.3mf"]
         );
+        for n in ["foo.gcode", "foo", "a.gcode.3mf", "a.3mf"] {
+            assert!(
+                !candidate_names(n)
+                    .iter()
+                    .any(|c| c.to_lowercase().ends_with(".gcode")),
+                "{n}"
+            );
+        }
         assert!(candidate_names("a..b").is_empty());
         assert!(candidate_names("").is_empty());
     }
@@ -1936,6 +3103,15 @@ mod tests {
         );
         std::fs::write(d.path("b.3mf"), standard_3mf(None)).unwrap();
         assert!(load_file(d.dir(), "b.gcode", &l).unwrap().mesh.is_ok());
+        // `.gcode`(テキスト)が `.gcode.3mf` と並んでいても、`.gcode` は開かず `.gcode.3mf` を読む(3D が出る)
+        std::fs::write(d.path("a.gcode"), b"G28\nG1 X10\n").unwrap();
+        assert!(load_file(d.dir(), "a.gcode", &l).unwrap().mesh.is_ok());
+        // `.gcode` だけがあって 3MF が無いときは、`.gcode` を ZIP として読まず、見つからない
+        std::fs::write(d.path("only.gcode"), b"G28\n").unwrap();
+        assert_eq!(
+            load_file(d.dir(), "only.gcode", &l).unwrap_err(),
+            OpenError::Missing
+        );
         // 無い・規則に合わない・空の dir
         assert_eq!(
             load_file(d.dir(), "none.gcode", &l).unwrap_err(),
@@ -2050,25 +3226,25 @@ mod tests {
         std::fs::write(d.path("b.gcode.3mf"), standard_3mf(None)).unwrap();
         let link = ModelLink::spawn(d.dir().to_string()).unwrap();
         assert!(link.status().is_none(), "要求の前");
-        link.request(Some("a.gcode"));
+        link.request(ModelName::new("a.gcode").as_ref());
         let a = wait_status(&link).unwrap();
         assert!(a.has_3d() && a.thumbnail.is_some());
         // 別のファイル: id が変わる
-        link.request(Some("b.gcode"));
+        link.request(ModelName::new("b.gcode").as_ref());
         let b = wait_status(&link).unwrap();
         assert_ne!(a.id, b.id);
         assert!(b.thumbnail.is_none());
         // 読めないファイルは Ready(None)
-        link.request(Some("missing.gcode"));
+        link.request(ModelName::new("missing.gcode").as_ref());
         assert!(wait_status(&link).is_none());
         // 要求を取り下げる
         link.request(None);
         assert!(link.status().is_none());
         // 待っている要求は最新の 1 件だけ残る(続けて置くと、最後のものの結果が来る)
         for _ in 0..20 {
-            link.request(Some("a.gcode"));
+            link.request(ModelName::new("a.gcode").as_ref());
         }
-        link.request(Some("b.gcode"));
+        link.request(ModelName::new("b.gcode").as_ref());
         let last = wait_status(&link).unwrap();
         assert!(last.thumbnail.is_none(), "最後の要求(b)の結果");
     }
@@ -2079,7 +3255,7 @@ mod tests {
         let shared = ModelLink::new_shared();
         let s2 = shared.clone();
         let h = std::thread::spawn(move || {
-            run_loader(&s2, |name| {
+            run_loader(&s2, |name, _cancel| {
                 if name == "boom" {
                     panic!("読み込みの panic(試験)");
                 }

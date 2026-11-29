@@ -365,6 +365,7 @@ mod tests {
         let mut s = online(t0);
         let job = |end: Option<JobEnd>| Job {
             filename: None,
+            model_name: None,
             state: None,
             state_kind: None,
             task_id: None,
