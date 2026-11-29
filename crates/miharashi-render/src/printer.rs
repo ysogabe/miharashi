@@ -83,6 +83,74 @@ pub struct JobView {
     pub resuming: bool,
     /// 終わっているジョブだけ
     pub result: Option<JobResult>,
+    /// 今の状態の文言と色の種類(予熱中・自動レベリング中・印刷中など)。呼び出し側が 1 か所で決める。
+    /// `None` なら `paused`・`resuming` から決める(再開中・一時停止中・印刷中)
+    pub stage: Option<StageView>,
+}
+
+/// 今の状態の表示(日本語の文言と、色の種類)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageView {
+    pub label: String,
+    pub tone: StageTone,
+}
+
+/// 状態の色の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageTone {
+    /// 印刷中(今の進捗の色)
+    #[default]
+    Printing,
+    /// 準備中(予熱・自動レベリング)
+    Preparing,
+    /// 一時停止・再開
+    Paused,
+    Done,
+    Stopped,
+    Failed,
+    /// 待機中
+    Idle,
+}
+
+impl StageTone {
+    fn color(self) -> [u8; 4] {
+        match self {
+            Self::Printing => ACCENT,
+            Self::Preparing | Self::Paused | Self::Stopped => WARN,
+            Self::Done => OK,
+            Self::Failed => CRIT,
+            Self::Idle => GREY,
+        }
+    }
+}
+
+/// 状態の文言と色の種類。左のカラム・中央の状態の行・帯が同じ値を使う。
+fn stage_of(j: &JobView) -> (String, StageTone) {
+    match &j.stage {
+        Some(s) => (s.label.clone(), s.tone),
+        None if j.resuming => ("再開中".to_string(), StageTone::Paused),
+        None if j.paused => ("一時停止中".to_string(), StageTone::Paused),
+        None => ("印刷中".to_string(), StageTone::Printing),
+    }
+}
+
+/// 状態の文字の色。確かめられたエラーがある間は(つながっていれば)赤。
+fn stage_color(v: &PrinterView, tone: StageTone) -> [u8; 4] {
+    let errored = matches!(v.freshness, Freshness::Live)
+        && v.error.as_ref().is_some_and(|e| e.card.confirmed);
+    if errored { CRIT } else { tone.color() }
+}
+
+/// 中央に出す今の状態(文言と色)。印刷中は今のジョブの状態、待機中は「待機中」。ほかは出さない。
+fn center_stage(v: &PrinterView) -> Option<(String, [u8; 4])> {
+    match &v.phase {
+        Phase::Printing(j) => {
+            let (label, tone) = stage_of(j);
+            Some((label, stage_color(v, tone)))
+        }
+        Phase::Idle { .. } => Some(("待機中".to_string(), stage_color(v, StageTone::Idle))),
+        _ => None,
+    }
 }
 
 /// 状態の表の「状態」の列。
@@ -297,6 +365,8 @@ pub struct PrinterLayout {
 pub struct PlainCenter {
     pub job: Rect,
     pub tiles: [Rect; 2],
+    /// 今の状態を大きく出す 1 行(温度のタイルの下)
+    pub state: Rect,
     pub chart: Rect,
 }
 
@@ -316,6 +386,10 @@ pub struct AceLayout {
 }
 
 const HEAD: f32 = 72.0;
+/// 中央の「今の状態」の行の高さ(高さ 1080 のとき)
+const STATE_ROW_H: f32 = 92.0;
+/// 枠の下の帯の高さ(高さ 1080 のとき。ジョブ名と今の状態の 2 行が入る)
+const BAND_H: f32 = 116.0;
 const PAD: f32 = 32.0;
 const GAP: f32 = 20.0;
 /// 中央の枠(映像・3D)が本体の高さに占める割合。
@@ -353,12 +427,15 @@ impl PrinterLayout {
         let (gap, k) = (GAP * self.k, self.k);
         let job_h = 172.0 * k;
         let tile_h = 160.0 * k;
+        let state_h = STATE_ROW_H * k;
         let tw = (w - gap) / 2.0;
         let ty = y + job_h + gap;
-        let cy = ty + tile_h + gap;
+        let sy = ty + tile_h + gap;
+        let cy = sy + state_h + gap;
         PlainCenter {
             job: (x, y, w, job_h),
             tiles: [(x, ty, tw, tile_h), (x + tw + gap, ty, tw, tile_h)],
+            state: (x, sy, w, state_h),
             chart: (x, cy, w, (y + h - cy).max(0.0)),
         }
     }
@@ -368,7 +445,7 @@ impl PrinterLayout {
         let (gap, k) = (GAP * self.k, self.k);
         let frame_h = h * FRAME_RATIO;
         let band_y = y + frame_h + gap;
-        let band_h = 100.0 * k;
+        let band_h = BAND_H * k;
         let cy = band_y + band_h + gap;
         FramedCenter {
             frame: (x, y, w, frame_h),
@@ -580,7 +657,7 @@ fn temp_line(name: &str, v: TempView) -> String {
 
 fn accent_of(v: &PrinterView) -> [u8; 4] {
     match (&v.phase, &v.freshness) {
-        (Phase::Printing(j), Freshness::Live) if j.paused => WARN,
+        (Phase::Printing(j), Freshness::Live) => stage_of(j).1.color(),
         (Phase::Printing(_), _) => ACCENT,
         _ => GREY,
     }
@@ -833,14 +910,12 @@ fn left_column(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, v: &Printe
             }
             let pct = j.progress.map_or("--%".to_string(), |p| format!("{p}%"));
             draw_center(c, t, &pct, cx, cy - r * 0.38, r * 0.8, inner, FG);
-            let state = if j.resuming {
-                "再開中"
-            } else if j.paused {
-                "一時停止中"
-            } else {
-                "印刷中"
+            let (state, tone) = stage_of(j);
+            let color = match &v.freshness {
+                Freshness::Live => tone.color(),
+                _ => accent,
             };
-            t.draw(c, state, x, y, 40.0 * k * ls, accent);
+            fit_left(c, t, &state, x, y, 40.0 * k * ls, text_w, color);
             y += 56.0 * k * ls;
             let layers = match (j.layer, j.total_layers) {
                 (Some(a), Some(b)) => format!("レイヤー {a} / {b}"),
@@ -936,6 +1011,7 @@ fn center_column(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, v: &Prin
             job_card(c, t, l, pl.job, v);
             temp_tile(c, t, k, cs, pl.tiles[0], "ノズル", v.nozzle, NOZZLE_COLOR);
             temp_tile(c, t, k, cs, pl.tiles[1], "ベッド", v.bed, BED_COLOR);
+            state_row(c, t, k, cs, pl.state, v);
             chart_box(c, t, pl.chart, &series);
         }
     }
@@ -1024,6 +1100,19 @@ fn job_card(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, r: Rect, v: &
             }
         }
     }
+}
+
+/// 温度のタイルの下に、今の状態を大きく 1 行で出す(左に色の縁、文字は枠の幅に収める)。
+fn state_row(c: &mut Canvas, t: &mut TextEngine, k: f32, cs: f32, r: Rect, v: &PrinterView) {
+    let Some((label, color)) = center_stage(v) else {
+        return;
+    };
+    tile(c, r);
+    let (x, y, w, h) = r;
+    c.fill_rect(x, y, 6.0 * k, h, rgba(color[0], color[1], color[2], 255));
+    let size = 60.0 * k * cs;
+    let ty = y + (h - size * 1.3) / 2.0;
+    fit_left(c, t, &label, x + 28.0 * k, ty, size, w - 52.0 * k, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1128,7 +1217,7 @@ fn draw_image_fit(c: &mut Canvas, src: &Pixmap, r: Rect) {
     );
 }
 
-/// 枠の下の帯: 左にジョブ名、右にノズルとベッドの温度(2 行)。
+/// 枠の下の帯: 左に今の状態とジョブ名(2 行)、右にノズルとベッドの温度(2 行)。
 fn band(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, r: Rect, v: &PrinterView) {
     let (k, cs) = (l.k, l.center_scale());
     tile(c, r);
@@ -1157,12 +1246,18 @@ fn band(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, r: Rect, v: &Prin
         _ => "(ファイル名なし)",
     };
     let name_w = (w - 40.0 * k - tmax - 24.0 * k).max(0.0);
-    let (s, sz) = fit(t, name, 40.0 * k * cs, name_w);
+    // 左は 2 行: 上に今の状態(色つき)、下にジョブ名
+    let (state_size, name_size) = (40.0 * k * cs, 30.0 * k * cs);
+    let top = y + (h - (state_size + name_size) * 1.3) / 2.0;
+    if let Some((label, color)) = center_stage(v) {
+        fit_left(c, t, &label, x + 20.0 * k, top, state_size, name_w, color);
+    }
+    let (s, sz) = fit(t, name, name_size, name_w);
     t.draw(
         c,
         &s,
         x + 20.0 * k,
-        y + (h - 40.0 * k * cs * 1.3) / 2.0 + (40.0 * k * cs - sz) * 0.65,
+        top + state_size * 1.3 + (name_size - sz) * 0.65,
         sz,
         FG,
     );
@@ -1579,7 +1674,7 @@ mod tests {
         for (w, h) in SIZES {
             let l = layout(w, h);
             let p = l.plain();
-            let parts = [p.job, p.tiles[0], p.tiles[1], p.chart];
+            let parts = [p.job, p.tiles[0], p.tiles[1], p.state, p.chart];
             let f = l.framed();
             let framed = [f.frame, f.band, f.chart];
             for set in [&parts[..], &framed[..]] {
@@ -1964,7 +2059,122 @@ mod tests {
             paused: false,
             resuming: false,
             result: None,
+            stage: None,
         }
+    }
+
+    fn staged(label: &str, tone: StageTone) -> JobView {
+        JobView {
+            stage: Some(StageView {
+                label: label.to_string(),
+                tone,
+            }),
+            ..job("example.gcode")
+        }
+    }
+
+    /// 今の状態の行は、どの解像度でも中央の列に収まり、一番長い文言(自動レベリング中)も縮めずに入る。
+    /// 24 文字の英字(知らない `state` の値)も枠の幅に収まる。帯の左(今の状態とジョブ名)も同じ。
+    #[test]
+    fn the_stage_row_and_band_fit_at_every_size() {
+        let mut t = text();
+        for (w, h) in SIZES {
+            let l = layout(w, h);
+            let (k, cs) = (l.k, l.center_scale());
+            let r = l.plain().state;
+            assert!(within(r, l.center), "{w}x{h}");
+            let max_w = r.2 - 52.0 * k;
+            let size = 60.0 * k * cs;
+            for label in ["予熱中", "自動レベリング中", "一時停止中", "準備中"] {
+                assert!(t.measure(label, size) <= max_w, "{w}x{h}: {label}");
+            }
+            let long = "abcdefghijklmnopqrstuvwx";
+            let (s, sz) = fit(&mut t, long, size, max_w);
+            assert!(t.measure(&s, sz) <= max_w + 0.01, "{w}x{h}");
+            assert!(r.3 >= size * 1.3, "{w}x{h}: 行の高さに文字が入る");
+            // 帯: 状態(40)とジョブ名(30)の 2 行が帯の高さに入り、状態の文言が左の幅に入る
+            let b = l.framed().band;
+            assert!(b.3 >= (40.0 + 30.0) * 1.3 * k * cs, "{w}x{h}: {b:?}");
+            let temp_size = 28.0 * k * cs;
+            let tmax = ["ノズル 215/220°C", "ベッド 60/60°C"]
+                .iter()
+                .map(|s| t.measure(s, temp_size))
+                .fold(0.0, f32::max)
+                .min(b.2 * 0.45);
+            let name_w = b.2 - 40.0 * k - tmax - 24.0 * k;
+            assert!(
+                t.measure("自動レベリング中", 40.0 * k * cs) <= name_w,
+                "{w}x{h}"
+            );
+        }
+    }
+
+    /// 状態の文字の色は種類で決まり(印刷中は進捗の色・準備中と一時停止は橙・待機中は灰)、確かめられたエラーを
+    /// 畳んでいる間は赤。左のカラムの文字と中央の行の縁が同じ色になる(同じ値から描く)。
+    #[test]
+    fn the_stage_colour_follows_the_tone_and_turns_red_on_a_confirmed_error() {
+        let stripe = |v: &PrinterView, w: u32, h: u32| {
+            let mut c = Canvas::new(w, h);
+            printer_screen(&mut c, &mut text(), v);
+            let r = layout(w, h).plain().state;
+            let k = layout(w, h).k;
+            body_pixel(&c, r.0 + 2.0 * k, r.1 + r.3 / 2.0)
+        };
+        for (w, h) in [(2560, 1080), (1920, 1080)] {
+            let case = |j: JobView| stripe(&base(Phase::Printing(j)), w, h);
+            assert_eq!(case(staged("印刷中", StageTone::Printing)), [64, 200, 255]);
+            assert_eq!(case(staged("予熱中", StageTone::Preparing)), [255, 170, 60]);
+            assert_eq!(
+                case(staged("一時停止中", StageTone::Paused)),
+                [255, 170, 60]
+            );
+            assert_eq!(case(staged("失敗", StageTone::Failed)), [255, 90, 80]);
+            // `stage` が無ければ、`paused`・`resuming` から(従来の文言と色)
+            assert_eq!(case(job("a.gcode")), [64, 200, 255]);
+            let paused = JobView {
+                paused: true,
+                ..job("a.gcode")
+            };
+            assert_eq!(case(paused), [255, 170, 60]);
+            // 待機中
+            let idle = base(Phase::Idle { last: None });
+            assert_eq!(stripe(&idle, w, h), [150, 160, 175]);
+            // 確かめられたエラー(畳んでいる)は、準備中でも赤
+            let mut v = base(Phase::Printing(staged("予熱中", StageTone::Preparing)));
+            v.error = Some(ErrorView {
+                card: alert("msg", true),
+                folded: true,
+            });
+            assert_eq!(stripe(&v, w, h), [255, 90, 80], "{w}x{h}");
+        }
+    }
+
+    /// 準備中(予熱・レベリング)の絵は、印刷中の絵と違い、状態ごとにも違う(左の文言・中央の行・帯が変わる)。
+    #[test]
+    fn the_stage_changes_the_picture_in_all_three_places() {
+        let a = |label: &str, tone, center: CenterView| {
+            let mut v = base(Phase::Printing(staged(label, tone)));
+            v.center = center;
+            render_bytes(&v)
+        };
+        let frame = || {
+            CenterView::Framed(FrameView {
+                label: "カメラ".to_string(),
+                content: FrameContent::Message("接続中".to_string()),
+            })
+        };
+        assert_ne!(
+            a("印刷中", StageTone::Printing, CenterView::Plain),
+            a("予熱中", StageTone::Preparing, CenterView::Plain)
+        );
+        assert_ne!(
+            a("予熱中", StageTone::Preparing, CenterView::Plain),
+            a("自動レベリング中", StageTone::Preparing, CenterView::Plain)
+        );
+        assert_ne!(
+            a("印刷中", StageTone::Printing, frame()),
+            a("予熱中", StageTone::Preparing, frame())
+        );
     }
 
     fn alert(msg: &str, confirmed: bool) -> PrinterAlertView {

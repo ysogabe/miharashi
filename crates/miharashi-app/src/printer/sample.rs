@@ -4,8 +4,8 @@
 //! `view_of` に通して描くので、状態の表の各行の描き分けも本番と同じ経路になる。
 use super::model3mf::{Limits, fixture, load_archive};
 use super::report::{
-    AceBox, AceSlot, Drying, ErrorContext, ErrorSource, Job, JobEnd, PrinterError, PrinterState,
-    ReportKind, Temp,
+    AceBox, AceSlot, Drying, ErrorContext, ErrorSource, Job, JobEnd, JobState, PrinterError,
+    PrinterState, ReportKind, Temp,
 };
 use super::view::{Clock, view_of};
 use super::{Link, LinkError, PrinterSnapshot, TempSample};
@@ -44,7 +44,7 @@ fn sample_job() -> Job {
         filename: Some(SAMPLE_NAME.to_string()),
         model_name: None,
         state: Some("printing".to_string()),
-        state_kind: None,
+        state_kind: Some(JobState::Printing),
         task_id: Some(1),
         print_status: Some(1),
         progress: Some(42),
@@ -239,6 +239,21 @@ fn framed(label: &str, content: FrameContent) -> CenterView {
 }
 
 /// 見本の名前と、その view。状態の表の各行と中央の候補を並べる。
+/// 印刷の準備中のジョブ(層・残り時間はまだ無い)。実機の `state` と `print_status` の組(POC-009 付録 B)。
+fn preparing_job(kind: JobState, state: &str, print_status: u8) -> Job {
+    Job {
+        state: Some(state.to_string()),
+        state_kind: Some(kind),
+        print_status: Some(print_status),
+        progress: Some(0),
+        curr_layer: None,
+        total_layers: None,
+        print_time_min: None,
+        remain_time_min: None,
+        ..sample_job()
+    }
+}
+
 fn views(clock: &Clock) -> Vec<(&'static str, PrinterView)> {
     let (now, wall) = (clock.now, clock.wall);
     let v = |s: &PrinterSnapshot, center: CenterView, folded: bool| {
@@ -292,6 +307,14 @@ fn views(clock: &Clock) -> Vec<(&'static str, PrinterView)> {
     let thumb = framed("3D", FrameContent::Image(fake_thumbnail()));
     let runout = runout_snapshot(now, &wall, false);
     let resuming = runout_snapshot(now, &wall, true);
+    let preheating = base_snapshot(
+        now,
+        Some(preparing_job(JobState::Preheating, "preheating", 6)),
+    );
+    let leveling = base_snapshot(
+        now,
+        Some(preparing_job(JobState::AutoLeveling, "auto_leveling", 9)),
+    );
     vec![
         ("printer", v(&printing, CenterView::Plain, false)),
         (
@@ -299,6 +322,25 @@ fn views(clock: &Clock) -> Vec<(&'static str, PrinterView)> {
             v(&runout, CenterView::Plain, false),
         ),
         ("printer-resuming", v(&resuming, CenterView::Plain, false)),
+        (
+            "printer-preheating",
+            v(&preheating, CenterView::Plain, false),
+        ),
+        (
+            "printer-auto-leveling",
+            v(&leveling, CenterView::Plain, false),
+        ),
+        (
+            "printer-preheating-camera",
+            v(
+                &preheating,
+                framed(
+                    "カメラ",
+                    FrameContent::Message("カメラに接続しています".to_string()),
+                ),
+                false,
+            ),
+        ),
         ("printer-idle", v(&idle, CenterView::Plain, false)),
         ("printer-stale", stale_view),
         ("printer-offline", offline_view),
@@ -469,6 +511,9 @@ mod tests {
             "printer-3d-thumb",
             "printer-filament-runout",
             "printer-resuming",
+            "printer-preheating",
+            "printer-auto-leveling",
+            "printer-preheating-camera",
         ] {
             assert!(names.contains(&want), "{want}");
         }

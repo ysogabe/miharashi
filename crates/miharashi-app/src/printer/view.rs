@@ -3,13 +3,15 @@
 //! `PrinterView` には、`report.rs` で掃除して伏せた値と、ここで整えた表示用の文字列(時刻・n 分前)だけが入る。
 //! 探索の文書・認証情報・IP・deviceId は元の状態にも無い。
 use super::report::{
-    AceBox, ErrorSource, Job, JobEnd, PRINT_FILAMENT_RUNOUT_CODE, PrinterError, ReportKind, Temp,
+    AceBox, ErrorSource, Job, JobEnd, JobState, PRINT_FILAMENT_RUNOUT_CODE, PrinterError,
+    ReportKind, Temp,
 };
 use super::{Link, PrinterSnapshot, TempHistory, TempSample};
 use chrono::{DateTime, Datelike, Local, TimeDelta};
 use miharashi_render::printer::{
     AceView, CenterView, ErrorView, Freshness, JobResult, JobView, Phase, PrinterAlertKind,
-    PrinterAlertView, PrinterView, SlotState, SlotView, TempPoint, TempSeries, TempView,
+    PrinterAlertView, PrinterView, SlotState, SlotView, StageTone, StageView, TempPoint,
+    TempSeries, TempView,
 };
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,61 @@ fn time_text(t: &DateTime<Local>, today: &DateTime<Local>) -> String {
     }
 }
 
+/// 表示にそのまま出してよい、知らない `state` の文字列(伏せの済んだ英数字・`_`・`-` だけ。24 文字まで)。
+fn plain_state_text(s: &str) -> Option<String> {
+    let t = s.trim();
+    let ok = !t.is_empty()
+        && t.chars().count() <= 24
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '));
+    ok.then(|| t.to_string())
+}
+
+/// 今の状態の文言と色の種類。左のカラム・中央の状態の行・帯がこの 1 つの関数の結果を使う。
+/// 再開中・一時停止中を先に見て、次に `state`(知っている語)、知らない語は `print_status` の準備中(4〜7・9)なら
+/// 「準備中」、そうでなければ伏せの済んだ英字の値、`state` が無ければ `print_status` から決める。
+pub fn job_stage(j: &Job) -> StageView {
+    let from_status = |n: Option<u8>| match n {
+        Some(2) => ("完了", StageTone::Done),
+        Some(3) => ("中止", StageTone::Stopped),
+        Some(4..=7 | 9) => ("準備中", StageTone::Preparing),
+        // 1 と、状態が取れていない間(ジョブがある = 印刷の流れの中)
+        _ => ("印刷中", StageTone::Printing),
+    };
+    let (label, tone): (String, StageTone) = if j.resuming {
+        ("再開中".to_string(), StageTone::Paused)
+    } else if j.paused {
+        ("一時停止中".to_string(), StageTone::Paused)
+    } else {
+        match j.state_kind {
+            Some(JobState::Preheating) => ("予熱中".to_string(), StageTone::Preparing),
+            Some(JobState::AutoLeveling) => ("自動レベリング中".to_string(), StageTone::Preparing),
+            Some(JobState::Printing) => ("印刷中".to_string(), StageTone::Printing),
+            Some(JobState::Paused) => ("一時停止中".to_string(), StageTone::Paused),
+            Some(JobState::Finished) => ("完了".to_string(), StageTone::Done),
+            Some(JobState::Stopped | JobState::Canceled) => {
+                ("中止".to_string(), StageTone::Stopped)
+            }
+            Some(JobState::Failed) => ("失敗".to_string(), StageTone::Failed),
+            Some(JobState::Other) => {
+                if matches!(j.print_status, Some(4..=7 | 9)) {
+                    ("準備中".to_string(), StageTone::Preparing)
+                } else if let Some(raw) = j.state.as_deref().and_then(plain_state_text) {
+                    (raw, StageTone::Printing)
+                } else {
+                    let (l, t) = from_status(j.print_status);
+                    (l.to_string(), t)
+                }
+            }
+            None => {
+                let (l, t) = from_status(j.print_status);
+                (l.to_string(), t)
+            }
+        }
+    };
+    StageView { label, tone }
+}
+
 /// ジョブの表示用の値。`remain_at` は、残り時間を最後に有効な値で更新した時刻(`PrinterSnapshot::remain_at`)。
 /// 終了予定は「その時刻 + 残り時間」で決めるので、描く時刻が進んでも(STALE・切断中に新しい報告が無くても)
 /// 動かない。`None`(前回のジョブなど)なら終了予定を出さない。
@@ -82,6 +139,7 @@ fn job_view(j: &Job, remain_at: Option<Instant>, clock: &Clock) -> JobView {
             JobEnd::Stopped => JobResult::Stopped,
             JobEnd::Failed => JobResult::Failed,
         }),
+        stage: Some(job_stage(j)),
     }
 }
 
@@ -906,6 +964,115 @@ mod tests {
     }
 
     /// 再開の途中(`pause` = 3)は、一時停止に準じて「再開中」。
+    /// 今の状態の文言と色の種類(左のカラム・中央の行・帯が同じ関数の結果を使う)。
+    #[test]
+    fn the_stage_label_comes_from_the_state_then_the_print_status() {
+        let stage = |kind: Option<JobState>, state: &str, status: Option<u8>, f: fn(&mut Job)| {
+            let mut j = printing_job();
+            j.state = Some(state.to_string());
+            j.state_kind = kind;
+            j.print_status = status;
+            f(&mut j);
+            let s = job_stage(&j);
+            (s.label, s.tone)
+        };
+        let no = |_: &mut Job| {};
+        let t = |l: &str, tone| (l.to_string(), tone);
+        use StageTone::*;
+        // 実機の準備の流れ: preheating(6)→ auto_leveling(9)→ preheating(6)→ printing(1)
+        assert_eq!(
+            stage(Some(JobState::Preheating), "preheating", Some(6), no),
+            t("予熱中", Preparing)
+        );
+        assert_eq!(
+            stage(Some(JobState::AutoLeveling), "auto_leveling", Some(9), no),
+            t("自動レベリング中", Preparing)
+        );
+        assert_eq!(
+            stage(Some(JobState::Printing), "printing", Some(1), no),
+            t("印刷中", Printing)
+        );
+        assert_eq!(
+            stage(Some(JobState::Paused), "paused", Some(1), no),
+            t("一時停止中", Paused)
+        );
+        assert_eq!(
+            stage(Some(JobState::Finished), "finished", Some(2), no),
+            t("完了", Done)
+        );
+        for w in ["stopped", "stoped", "canceled", "cancelled"] {
+            let k = if w.starts_with("st") {
+                JobState::Stopped
+            } else {
+                JobState::Canceled
+            };
+            assert_eq!(stage(Some(k), w, None, no), t("中止", Stopped), "{w}");
+        }
+        assert_eq!(
+            stage(Some(JobState::Failed), "failed", None, no),
+            t("失敗", Failed)
+        );
+        // 再開中(pause = 3)・一時停止(pause = 1)は state より先
+        assert_eq!(
+            stage(Some(JobState::Printing), "printing", Some(1), |j| {
+                j.paused = true;
+                j.resuming = true;
+            }),
+            t("再開中", Paused)
+        );
+        assert_eq!(
+            stage(Some(JobState::Printing), "printing", Some(1), |j| j
+                .paused =
+                true),
+            t("一時停止中", Paused)
+        );
+        // 知らない state: print_status の準備中(4〜7・9)なら「準備中」、そうでなければ英字の値をそのまま
+        for n in [4, 5, 6, 7, 9] {
+            assert_eq!(
+                stage(Some(JobState::Other), "heating_bed", Some(n), no),
+                t("準備中", Preparing),
+                "{n}"
+            );
+        }
+        assert_eq!(
+            stage(Some(JobState::Other), "heating_bed", Some(1), no),
+            t("heating_bed", Printing)
+        );
+        // 伏せ字・長すぎる値・記号は出さず、print_status から決める
+        assert_eq!(
+            stage(Some(JobState::Other), "***", Some(1), no),
+            t("印刷中", Printing)
+        );
+        assert_eq!(
+            stage(Some(JobState::Other), &"x".repeat(40), None, no),
+            t("印刷中", Printing)
+        );
+        // state が無ければ print_status から
+        for (n, want) in [
+            (1, t("印刷中", Printing)),
+            (2, t("完了", Done)),
+            (3, t("中止", Stopped)),
+            (4, t("準備中", Preparing)),
+            (9, t("準備中", Preparing)),
+        ] {
+            assert_eq!(stage(None, "", Some(n), no), want, "{n}");
+        }
+        assert_eq!(stage(None, "", None, no), t("印刷中", Printing));
+    }
+
+    /// 組み立てた `JobView` にも同じ文言が入る(左のカラムと中央が食い違わない元)。
+    #[test]
+    fn the_job_view_carries_the_stage() {
+        let c = clock();
+        let mut j = printing_job();
+        j.state = Some("preheating".to_string());
+        j.state_kind = Some(JobState::Preheating);
+        j.print_status = Some(6);
+        let v = job_view(&j, None, &c);
+        assert_eq!(v.stage, Some(job_stage(&j)));
+        assert_eq!(v.stage.as_ref().map(|s| s.label.as_str()), Some("予熱中"));
+    }
+
     #[test]
     fn resuming_job_is_shown_as_paused_with_the_resuming_label() {
         let c = clock();

@@ -469,6 +469,10 @@ pub enum JobEnd {
 /// ジョブの `state` を、伏せる前の受信値から固定の列挙値に変換したもの(終了の判定に使う)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
+    /// 予熱中(`preheating`。実機: 印刷の準備で 2 回出る)
+    Preheating,
+    /// 自動レベリング中(`auto_leveling`)
+    AutoLeveling,
     Printing,
     Paused,
     Finished,
@@ -482,6 +486,8 @@ pub enum JobState {
 impl JobState {
     fn from_raw(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "preheating" => Self::Preheating,
+            "auto_leveling" => Self::AutoLeveling,
             "printing" => Self::Printing,
             "paused" => Self::Paused,
             "finished" => Self::Finished,
@@ -2399,6 +2405,8 @@ mod tests {
         assert_eq!(kind(" FAILED "), Some(JobState::Failed));
         assert_eq!(kind("Printing"), Some(JobState::Printing));
         assert_eq!(kind("paused"), Some(JobState::Paused));
+        assert_eq!(kind("preheating"), Some(JobState::Preheating));
+        assert_eq!(kind("Auto_Leveling"), Some(JobState::AutoLeveling));
         assert_eq!(kind("stoped"), Some(JobState::Stopped));
         assert_eq!(kind("cancelled"), Some(JobState::Canceled));
         assert_eq!(kind("fai\u{200b}led"), Some(JobState::Failed));
