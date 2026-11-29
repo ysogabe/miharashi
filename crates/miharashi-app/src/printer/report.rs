@@ -2,14 +2,19 @@
 //!
 //! - 1 つのレポートを鍵ごとに独立して読む。型違い・範囲外の値は、その鍵だけ捨てる(ほかの鍵は残す)。
 //! - 文字列は、ここで**1 回だけ**掃除する。順番は (1) 制御文字・双方向の制御文字・ゼロ幅の文字を除く →
-//!   (2) 伏せる(知っている秘密との一致と、形での一致)→ (3) 長さで切る。`PrinterState` には掃除したあとの値
-//!   だけを入れる。探索の文書・`info.urls`・`info.ip` は読まない。
+//!   (2) 掃除した元の文字列から、知っている秘密との一致と形での一致の範囲を全部集め、重なる範囲をまとめて
+//!   一度に伏せる → (3) 長さで切る。`PrinterState` には掃除したあとの値だけを入れる。探索の文書・`info.urls`・
+//!   `info.ip` は読まない。
+//! - 数: `id`・`index`・ステータス・層・RGB・`print_status`・`pause` は整数としてだけ読む(小数は捨てる)。
+//!   小数を許す項目(温度・`progress`・時間)は、元の値で範囲を確かめてから丸める。
 //! - エラーの開閉と発生番号: レポートの `code` が整数で 0 / 200 以外のとき開き、同じ元から 0 / 200 が届くと閉じる。
 //!   発生番号は呼び出し側が持つカウンタ(`&AtomicU64`)から 1 から振る(やり直しでも戻さない)。
 //!
-//! ACE の部分更新(`autoUpdateInfo`・`autoUpdateDryStatus`・`feedFilament`)は、届いた鍵だけを箱の id・スロットの
-//! index ごとに合成する(`action` は見ない)。想定する形は `data.multi_color_box` が箱の配列(または 1 つの箱)で、
-//! 箱は `id` を持つ。実機で確かめるまで、この形は PoC の資料(鍵の名前だけ)からの推定。
+//! ACE の部分更新(`autoUpdateInfo`・`autoUpdateDryStatus`・`feedFilament`・`setInfo`・`refresh`)は、届いた鍵だけを
+//! 箱の id・スロットの index ごとに合成する(`action` は見ない)。想定する形は `data.multi_color_box` が箱の配列
+//! (または 1 つの箱)。`id` が無い更新は、今わかっている箱が 1 つだけで、そのレポートの箱もその 1 つだけのときに
+//! その箱へ当て、対象が一意に決まらなければ捨てる。実機で確かめるまで、この形は PoC の資料(鍵の名前だけ)
+//! からの推定。給紙のエラー(`AceFeed`)は、箱ごとの直近の `feed_status.code` を持ち、合成した結果から決める。
 
 use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,9 +27,6 @@ const MAX_FILENAME_CHARS: usize = 255;
 const MAX_MSG_CHARS: usize = 200;
 const MAX_MATERIAL_CHARS: usize = 16;
 const MAX_TEXT_CHARS: usize = 64;
-/// 知っている秘密のうち、これより短い値は一致で伏せない(1〜3 文字の値を全部の箇所で置き換えると、
-/// 文章が壊れる。長い値と形での一致は、短さに関係なく効く)。
-const MIN_SECRET_CHARS: usize = 4;
 /// 箱は 4 つまで。
 const MAX_BOXES: usize = 4;
 /// スロットの index は 0〜7。
@@ -38,7 +40,8 @@ pub const JOB_FAILED_CODE: i64 = -1;
 
 /// 文字列の掃除。知っている秘密の値(token・username・password・deviceId・IP)を持つ。`Debug` は値を出さない。
 pub struct Redactor {
-    secrets: Vec<String>,
+    /// 掃除前の値と、入力と同じ掃除(制御文字などを除く)をした値(空でないものだけ)
+    secrets: Vec<Vec<char>>,
 }
 
 impl std::fmt::Debug for Redactor {
@@ -66,20 +69,31 @@ fn is_stripped(c: char) -> bool {
         )
 }
 
+fn strip(s: &str) -> String {
+    s.chars().filter(|c| !is_stripped(*c)).collect()
+}
+
+/// 文字の範囲 `[start, end)`。
+type Range = (usize, usize);
+
 impl Redactor {
-    /// `secrets`: 知っている秘密の値(`handshake::known_secrets`)。空・短すぎる値は使わない。
+    /// `secrets`: 知っている秘密の値(`handshake::known_secrets`)。空の値だけ使わない
+    /// (1 文字でも照合する)。入力と同じ掃除をした値でも照合する。
     pub fn new<I, S>(secrets: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut v: Vec<String> = secrets
-            .into_iter()
-            .map(|s| s.as_ref().to_string())
-            .filter(|s| s.chars().count() >= MIN_SECRET_CHARS)
-            .collect();
-        // 長いものから置き換える(ある秘密が別の秘密を含んでいても、残りが出ない)
-        v.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let mut v: Vec<Vec<char>> = Vec::new();
+        for s in secrets {
+            let raw = s.as_ref();
+            for candidate in [raw.to_string(), strip(raw)] {
+                if !candidate.is_empty() {
+                    v.push(candidate.chars().collect());
+                }
+            }
+        }
+        v.sort();
         v.dedup();
         Self { secrets: v }
     }
@@ -96,70 +110,135 @@ impl Redactor {
         self.clean_inner(s, max_chars, true)
     }
 
+    /// 掃除した元の文字列から、知っている秘密との一致と形での一致の範囲を全部集め、重なる範囲をまとめて
+    /// 一度に伏せてから、長さで切る(先に置き換えて、あとの形の検出が崩れることがない)。
     fn clean_inner(&self, s: &str, max_chars: usize, ipv4_shape: bool) -> String {
-        let stripped: String = s.chars().filter(|c| !is_stripped(*c)).collect();
-        let mut text = stripped;
-        for secret in &self.secrets {
-            if text.contains(secret.as_str()) {
-                text = text.replace(secret.as_str(), MASK);
+        let chars: Vec<char> = s.chars().filter(|c| !is_stripped(*c)).collect();
+        let mut ranges: Vec<Range> = Vec::new();
+        self.secret_ranges(&chars, &mut ranges);
+        shape_ranges(&chars, ipv4_shape, &mut ranges);
+        apply_ranges(&chars, ranges, max_chars)
+    }
+
+    /// 知っている秘密の一致(重なる一致も全部)。
+    fn secret_ranges(&self, chars: &[char], out: &mut Vec<Range>) {
+        for sec in &self.secrets {
+            let (Some(&first), m) = (sec.first(), sec.len()) else {
+                continue;
+            };
+            if m > chars.len() {
+                continue;
+            }
+            for i in 0..=chars.len() - m {
+                if chars[i] == first && chars[i..i + m] == sec[..] {
+                    out.push((i, i + m));
+                }
             }
         }
-        let text = redact_shapes(&text, ipv4_shape);
-        text.chars().take(max_chars).collect()
     }
 
     /// 機種名・材質など、`[A-Za-z0-9 ._+-]` だけでできているときだけ使う値。違えば `None`(「不明」)。
     pub fn identifier(&self, s: &str, max_chars: usize) -> Option<String> {
-        self.identifier_inner(s, max_chars, true)
+        self.identifier_inner(s, max_chars, false)
     }
 
-    /// ファームウェアの版。`2.4.6.7` のような 4 つの数字は IPv4 の形に見えるので、この項目だけ IPv4 の
-    /// 形での一致を使わない(知っている IP との一致・ほかの形・文字の制限は同じに効く)。
+    /// ファームウェアの版。欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜5 個、例 `2.4.6.7`)のときだけ、
+    /// IPv4 の形での一致を使わない。そのときも、知っている秘密(IP を含む)との一致・ほかの形・文字の制限は
+    /// 同じに効く。
     pub fn firmware(&self, s: &str) -> Option<String> {
-        self.identifier_inner(s, MAX_TEXT_CHARS, false)
+        self.identifier_inner(s, MAX_TEXT_CHARS, true)
     }
 
-    fn identifier_inner(&self, s: &str, max_chars: usize, ipv4_shape: bool) -> Option<String> {
-        let cleaned = self.clean_inner(s, max_chars, ipv4_shape);
+    /// 文字種の検査は、長さで切る前の値に対して行う(上限より後ろの禁止文字を見逃さない)。伏せたあとの値でも
+    /// もう一度確かめる(秘密や形が混ざっていれば `***` が入って落ちる)。
+    fn identifier_inner(&self, s: &str, max_chars: usize, firmware: bool) -> Option<String> {
+        let stripped = strip(s);
+        if stripped.trim().is_empty() || !stripped.bytes().all(is_identifier_byte) {
+            return None;
+        }
+        let ipv4_shape = !(firmware && is_version_shape(stripped.trim()));
+        let cleaned = self.clean_inner(&stripped, max_chars, ipv4_shape);
         let t = cleaned.trim();
-        let ok = !t.is_empty()
-            && t.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'+' | b'-')
-            });
+        let ok = !t.is_empty() && t.bytes().all(is_identifier_byte);
         ok.then(|| t.to_string())
     }
 }
 
-/// 形での一致を伏せる: `://` を含む語 → MAC → IPv6 → IPv4 → 英数字が 16 文字以上続く部分。
-fn redact_shapes(s: &str, ipv4: bool) -> String {
-    let s = redact_url_words(s);
-    let s = redact_macs(&s);
-    let s = redact_ipv6(&s);
-    let s = if ipv4 { redact_ipv4(&s) } else { s };
-    redact_long_alnum(&s)
+fn is_identifier_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'+' | b'-')
 }
 
-fn redact_url_words(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if word.contains("://") {
-            out.push_str(MASK);
-        } else {
-            out.push_str(word);
-        }
-        word.clear();
-    };
-    for c in s.chars() {
-        if c.is_whitespace() {
-            flush(&mut word, &mut out);
-            out.push(c);
-        } else {
-            word.push(c);
+/// `^\d{1,4}(\.\d{1,4}){1,4}$`
+fn is_version_shape(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    (2..=5).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 範囲(重なる・接する範囲はまとめる)を `MASK` に置き換え、`max_chars` で切る。
+fn apply_ranges(chars: &[char], mut ranges: Vec<Range>, max_chars: usize) -> String {
+    ranges.sort_unstable();
+    let mut merged: Vec<Range> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
         }
     }
-    flush(&mut word, &mut out);
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    let push = |c: char, out: &mut String, count: &mut usize| {
+        if *count < max_chars {
+            out.push(c);
+            *count += 1;
+        }
+    };
+    for (s, e) in merged {
+        for &c in &chars[pos..s] {
+            push(c, &mut out, &mut count);
+        }
+        for c in MASK.chars() {
+            push(c, &mut out, &mut count);
+        }
+        pos = e;
+        if count >= max_chars {
+            return out;
+        }
+    }
+    for &c in &chars[pos..] {
+        push(c, &mut out, &mut count);
+    }
     out
+}
+
+/// 形での一致の範囲: `://` を含む語 → MAC → IPv6 → IPv4 → 英数字が 16 文字以上続く部分。
+fn shape_ranges(c: &[char], ipv4: bool, out: &mut Vec<Range>) {
+    url_word_ranges(c, out);
+    mac_ranges(c, out);
+    ipv6_ranges(c, out);
+    if ipv4 {
+        ipv4_ranges(c, out);
+    }
+    long_alnum_ranges(c, out);
+}
+
+fn url_word_ranges(c: &[char], out: &mut Vec<Range>) {
+    let mut start = 0usize;
+    let flush = |s: usize, e: usize, out: &mut Vec<Range>| {
+        if c[s..e].windows(3).any(|w| w == [':', '/', '/']) {
+            out.push((s, e));
+        }
+    };
+    for (i, ch) in c.iter().enumerate() {
+        if ch.is_whitespace() {
+            flush(start, i, out);
+            start = i + 1;
+        }
+    }
+    flush(start, c.len(), out);
 }
 
 fn is_hex2(c: &[char], i: usize) -> bool {
@@ -191,49 +270,43 @@ fn mac_len_at(c: &[char], i: usize) -> Option<usize> {
     Some(len)
 }
 
-fn redact_macs(s: &str) -> String {
-    let c: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
+fn mac_ranges(c: &[char], out: &mut Vec<Range>) {
     let mut i = 0;
     while i < c.len() {
-        if let Some(n) = mac_len_at(&c, i) {
-            out.push_str(MASK);
+        if let Some(n) = mac_len_at(c, i) {
+            out.push((i, i + n));
             i += n;
         } else {
-            out.push(c[i]);
             i += 1;
         }
     }
-    out
 }
 
-/// IPv6: 16 進・`:`・`.` の連続のうち、`::` を含む、または `:` が 7 つ以上あるもの(時刻 `12:34:56` は伏せない)。
-fn redact_ipv6(s: &str) -> String {
-    let c: Vec<char> = s.chars().collect();
+/// IPv6: 16 進・`:`・`.` の連続のうち、`::` を含む、または `:` が 7 つ以上ある、または IPv4 混在の完全な形
+/// (`:` が 6 つと `.` を含む)もの(時刻 `12:34:56` は伏せない)。`::ffff:192.0.2.1` のような IPv4 混在の表記も、
+/// 連続の全体を 1 つの範囲にする。
+fn ipv6_ranges(c: &[char], out: &mut Vec<Range>) {
     let in_run = |ch: char| ch.is_ascii_hexdigit() || ch == ':' || ch == '.';
-    let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < c.len() {
-        if in_run(c[i]) {
-            let mut j = i;
-            while j < c.len() && in_run(c[j]) {
-                j += 1;
-            }
-            let run: String = c[i..j].iter().collect();
-            let colons = run.matches(':').count();
-            let has_digit = run.chars().any(|ch| ch.is_ascii_hexdigit());
-            if has_digit && colons >= 2 && (run.contains("::") || colons >= 7) {
-                out.push_str(MASK);
-            } else {
-                out.push_str(&run);
-            }
-            i = j;
-        } else {
-            out.push(c[i]);
+        if !in_run(c[i]) {
             i += 1;
+            continue;
         }
+        let mut j = i;
+        while j < c.len() && in_run(c[j]) {
+            j += 1;
+        }
+        let run = &c[i..j];
+        let colons = run.iter().filter(|ch| **ch == ':').count();
+        let has_digit = run.iter().any(char::is_ascii_hexdigit);
+        let double = run.windows(2).any(|w| w == [':', ':']);
+        let has_dot = run.contains(&'.');
+        if has_digit && colons >= 2 && (double || colons >= 7 || (colons >= 6 && has_dot)) {
+            out.push((i, j));
+        }
+        i = j;
     }
-    out
 }
 
 /// `i` から始まる IPv4 の形(1〜3 桁の数字 4 つを `.` でつないだもの)の長さ。直前が数字なら始めない。
@@ -263,27 +336,21 @@ fn ipv4_len_at(c: &[char], i: usize) -> Option<usize> {
     Some(p - i)
 }
 
-fn redact_ipv4(s: &str) -> String {
-    let c: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
+fn ipv4_ranges(c: &[char], out: &mut Vec<Range>) {
     let mut i = 0;
     while i < c.len() {
         if c[i].is_ascii_digit()
-            && let Some(n) = ipv4_len_at(&c, i)
+            && let Some(n) = ipv4_len_at(c, i)
         {
-            out.push_str(MASK);
+            out.push((i, i + n));
             i += n;
             continue;
         }
-        out.push(c[i]);
         i += 1;
     }
-    out
 }
 
-fn redact_long_alnum(s: &str) -> String {
-    let c: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
+fn long_alnum_ranges(c: &[char], out: &mut Vec<Range>) {
     let mut i = 0;
     while i < c.len() {
         if c[i].is_ascii_alphanumeric() {
@@ -292,17 +359,13 @@ fn redact_long_alnum(s: &str) -> String {
                 j += 1;
             }
             if j - i >= 16 {
-                out.push_str(MASK);
-            } else {
-                out.extend(&c[i..j]);
+                out.push((i, j));
             }
             i = j;
         } else {
-            out.push(c[i]);
             i += 1;
         }
     }
-    out
 }
 
 // ---- 状態の型 ----
@@ -323,11 +386,50 @@ pub enum JobEnd {
     Failed,
 }
 
+/// ジョブの `state` を、伏せる前の受信値から固定の列挙値に変換したもの(終了の判定に使う)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobState {
+    Printing,
+    Paused,
+    Finished,
+    Stopped,
+    Failed,
+    Canceled,
+    /// 文字列だが、知っている語ではない
+    Other,
+}
+
+impl JobState {
+    fn from_raw(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "printing" => Self::Printing,
+            "paused" => Self::Paused,
+            "finished" => Self::Finished,
+            // プリンタの綴り(`stoped`)も同じ
+            "stopped" | "stoped" => Self::Stopped,
+            "failed" => Self::Failed,
+            "canceled" | "cancelled" => Self::Canceled,
+            _ => Self::Other,
+        }
+    }
+
+    /// 終わった状態か(Finished / Stopped / Failed / Canceled)。
+    fn is_end(self) -> bool {
+        matches!(
+            self,
+            Self::Finished | Self::Stopped | Self::Failed | Self::Canceled
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub filename: Option<String>,
-    /// プリンタの原文(掃除したもの)
+    /// プリンタの原文(掃除したもの。表示用。判定には使わない)
     pub state: Option<String>,
+    /// `state` を伏せる前の値から変換したもの。文字列でなければ `None`
+    pub state_kind: Option<JobState>,
+    pub task_id: Option<i64>,
     /// 既知の値(1〜7・9)だけ。0 や不明は前の値のまま(同じジョブの間)
     pub print_status: Option<u8>,
     pub progress: Option<u8>,
@@ -376,6 +478,8 @@ pub struct AceSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AceBox {
     pub id: u8,
+    /// 直近の `feed_status.code`(`AceFeed` のエラーの元。部分更新を合成しても残る)
+    pub feed_code: Option<i64>,
     /// 給紙中のスロット。`-1`(無し)は `None`
     pub loaded_slot: Option<u8>,
     pub temp: Option<i32>,
@@ -413,6 +517,29 @@ pub struct PrinterError {
     pub opened_at: SystemTime,
 }
 
+/// 失敗したジョブを見分ける値(ファイル名と task_id)。次のジョブの開始を確かめるのに使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobIdent {
+    pub filename: Option<String>,
+    pub task_id: Option<i64>,
+}
+
+impl JobIdent {
+    fn of(j: &Job) -> Self {
+        Self {
+            filename: j.filename.clone(),
+            task_id: j.task_id,
+        }
+    }
+
+    /// 別のジョブと確かめられるか(ファイル名か task_id が、両方わかっていて違う)。
+    fn differs(&self, j: &Job) -> bool {
+        let name = matches!((&self.filename, &j.filename), (Some(a), Some(b)) if a != b);
+        let task = matches!((self.task_id, j.task_id), (Some(a), Some(b)) if a != b);
+        name || task
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PrinterState {
     pub model_name: Option<String>,
@@ -427,6 +554,8 @@ pub struct PrinterState {
     pub ace: Vec<AceBox>,
     /// 開いているエラー(元ごとに 1 つ)
     pub errors: Vec<PrinterError>,
+    /// 開いている `JobFailed` の元のジョブ(閉じると `None`)
+    pub failed_job: Option<JobIdent>,
 }
 
 // ---- 合成 ----
@@ -495,22 +624,7 @@ pub struct ApplyCtx<'a> {
     pub now: SystemTime,
 }
 
-fn int_value(v: &Value) -> Option<i64> {
-    let Value::Number(n) = v else {
-        return None;
-    };
-    if let Some(i) = n.as_i64() {
-        return Some(i);
-    }
-    if let Some(u) = n.as_u64() {
-        return i64::try_from(u).ok();
-    }
-    // 小数は丸める(温度・進捗が小数で届いても読む)
-    let f = n.as_f64()?;
-    (f.is_finite() && f.abs() < 1e15).then(|| f.round() as i64)
-}
-
-/// 整数だけ(小数・文字列・真偽値は `None`)。エラーの `code` に使う。
+/// 整数だけ(小数・文字列・真偽値は `None`)。`id`・`index`・ステータス・層・RGB・エラーの `code` に使う。
 fn strict_int(v: &Value) -> Option<i64> {
     let Value::Number(n) = v else {
         return None;
@@ -520,7 +634,19 @@ fn strict_int(v: &Value) -> Option<i64> {
 }
 
 fn int_in(v: Option<&Value>, lo: i64, hi: i64) -> Option<i64> {
-    v.and_then(int_value).filter(|n| (lo..=hi).contains(n))
+    v.and_then(strict_int).filter(|n| (lo..=hi).contains(n))
+}
+
+/// 小数を許す項目(温度・`progress`・時間)。範囲は元の値で確かめてから丸める(`100.4` は 100 にならず捨てる)。
+fn num_in(v: Option<&Value>, lo: i64, hi: i64) -> Option<i64> {
+    let Value::Number(n) = v? else {
+        return None;
+    };
+    if let Some(i) = strict_int(v?) {
+        return (lo..=hi).contains(&i).then_some(i);
+    }
+    let f = n.as_f64()?;
+    (f.is_finite() && f >= lo as f64 && f <= hi as f64).then(|| f.round() as i64)
 }
 
 fn u8_in(v: Option<&Value>, lo: i64, hi: i64) -> Option<u8> {
@@ -531,8 +657,13 @@ fn u32_in(v: Option<&Value>, hi: i64) -> Option<u32> {
     int_in(v, 0, hi).and_then(|n| u32::try_from(n).ok())
 }
 
+/// 時間(分)。小数でも読む。
+fn minutes(v: Option<&Value>) -> Option<u32> {
+    num_in(v, 0, 100_000).and_then(|n| u32::try_from(n).ok())
+}
+
 fn temp_value(v: Option<&Value>) -> Option<i32> {
-    int_in(v, -50, 500).and_then(|n| i32::try_from(n).ok())
+    num_in(v, -50, 500).and_then(|n| i32::try_from(n).ok())
 }
 
 fn text(v: Option<&Value>, r: &Redactor, max: usize) -> Option<String> {
@@ -552,15 +683,14 @@ fn rgb(v: Option<&Value>) -> Option<[u8; 3]> {
     Some([ch(0)?, ch(1)?, ch(2)?])
 }
 
-/// ジョブの終わりの判定(POC-009 §3.2)。`state` が終わりの語、または `print_status` が 2 / 3。
-fn job_end(state: Option<&str>, print_status: Option<u8>) -> Option<JobEnd> {
-    if let Some(s) = state {
-        match s.to_ascii_lowercase().as_str() {
-            "finished" => return Some(JobEnd::Finished),
-            "stopped" | "stoped" | "canceled" | "cancelled" => return Some(JobEnd::Stopped),
-            "failed" => return Some(JobEnd::Failed),
-            _ => {}
-        }
+/// ジョブの終わりの判定(POC-009 §3.2)。`state`(伏せる前の値から変換した列挙値)が終わりの語、または
+/// `print_status` が 2 / 3。
+fn job_end(kind: Option<JobState>, print_status: Option<u8>) -> Option<JobEnd> {
+    match kind {
+        Some(JobState::Finished) => return Some(JobEnd::Finished),
+        Some(JobState::Stopped | JobState::Canceled) => return Some(JobEnd::Stopped),
+        Some(JobState::Failed) => return Some(JobEnd::Failed),
+        _ => {}
     }
     match print_status {
         Some(2) => Some(JobEnd::Finished),
@@ -569,15 +699,15 @@ fn job_end(state: Option<&str>, print_status: Option<u8>) -> Option<JobEnd> {
     }
 }
 
-/// `state` が `success` と `done` のどちらでも同じ(完了)として扱う。
-pub fn state_is_done(s: &str) -> bool {
-    matches!(s, "success" | "done")
-}
-
 fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
     let o = v.as_object()?;
     let filename = text(o.get("filename"), r, MAX_FILENAME_CHARS);
     let state = text(o.get("state"), r, MAX_TEXT_CHARS);
+    // 終わりの判定は、伏せる前の受信値を固定の列挙値にしたもので行う(伏せ字のあとの文字列では判定しない)
+    let state_kind = match o.get("state") {
+        Some(Value::String(s)) => Some(JobState::from_raw(s)),
+        _ => None,
+    };
     // 0 や不明な値は「前の値のまま」。ただし同じジョブで、前のジョブが終わっていない間だけ
     // (終わったジョブの値を、次のジョブに持ち越さない)
     let known = int_in(o.get("print_status"), 1, 9)
@@ -587,48 +717,55 @@ fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
         prev.filter(|p| p.end.is_none() && p.filename == filename)
             .and_then(|p| p.print_status)
     });
-    let paused = int_in(o.get("pause"), 0, 1) == Some(1)
-        || state
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("paused"));
-    let end = job_end(state.as_deref(), print_status);
+    let paused = int_in(o.get("pause"), 0, 1) == Some(1) || state_kind == Some(JobState::Paused);
+    let end = job_end(state_kind, print_status);
     Some(Job {
         filename,
         state,
+        state_kind,
+        task_id: o.get("task_id").and_then(strict_int),
         print_status,
-        progress: u8_in(o.get("progress"), 0, 100),
+        progress: num_in(o.get("progress"), 0, 100).and_then(|n| u8::try_from(n).ok()),
         curr_layer: u32_in(o.get("curr_layer"), 1_000_000),
         total_layers: u32_in(o.get("total_layers"), 1_000_000),
-        print_time_min: u32_in(o.get("print_time"), 100_000),
-        remain_time_min: u32_in(o.get("remain_time"), 100_000),
+        print_time_min: minutes(o.get("print_time")),
+        remain_time_min: minutes(o.get("remain_time")),
         paused,
         end,
     })
 }
 
-fn merge_temp(t: &mut Temp, cur: Option<&Value>, target: Option<&Value>) {
+/// 戻りは、値が 1 つでも有効に読めたか。
+fn merge_temp(t: &mut Temp, cur: Option<&Value>, target: Option<&Value>) -> bool {
+    let mut read = false;
     if let Some(v) = temp_value(cur) {
         t.current = Some(v);
+        read = true;
     }
     if let Some(v) = temp_value(target) {
         t.target = Some(v);
+        read = true;
     }
+    read
 }
 
-fn merge_temps(state: &mut PrinterState, o: &Map<String, Value>) {
-    merge_temp(
+fn merge_temps(state: &mut PrinterState, o: &Map<String, Value>) -> bool {
+    let nozzle = merge_temp(
         &mut state.nozzle,
         o.get("curr_nozzle_temp"),
         o.get("target_nozzle_temp"),
     );
-    merge_temp(
+    let bed = merge_temp(
         &mut state.bed,
         o.get("curr_hotbed_temp"),
         o.get("target_hotbed_temp"),
     );
+    nozzle || bed
 }
 
-fn merge_info(state: &mut PrinterState, d: &Map<String, Value>, r: &Redactor) {
+/// 戻りは、`state`(文字列)か `temp`(値が 1 つでも有効)が有効に読めたか(`project` は呼び出し側が見る)。
+fn merge_info(state: &mut PrinterState, d: &Map<String, Value>, r: &Redactor) -> bool {
+    let mut valid = false;
     // 機種名は `model`、無ければ `printerName`
     if let Some(name) = ["model", "printerName"]
         .iter()
@@ -646,9 +783,10 @@ fn merge_info(state: &mut PrinterState, d: &Map<String, Value>, r: &Redactor) {
     }
     if let Some(s) = text(d.get("state"), r, MAX_TEXT_CHARS) {
         state.printer_state = Some(s);
+        valid = true;
     }
     if let Some(Value::Object(t)) = d.get("temp") {
-        merge_temps(state, t);
+        valid |= merge_temps(state, t);
     }
     match d.get("last_project") {
         Some(Value::Null) => state.last_job = None,
@@ -659,6 +797,7 @@ fn merge_info(state: &mut PrinterState, d: &Map<String, Value>, r: &Redactor) {
         }
         _ => {}
     }
+    valid
 }
 
 // ACE の合成
@@ -673,10 +812,10 @@ fn merge_drying(dst: &mut Drying, v: Option<&Value>) {
     if let Some(n) = temp_value(o.get("target_temp")) {
         dst.target_temp = Some(n);
     }
-    if let Some(n) = u32_in(o.get("duration"), 100_000) {
+    if let Some(n) = minutes(o.get("duration")) {
         dst.duration_min = Some(n);
     }
-    if let Some(n) = u32_in(o.get("remain_time"), 100_000) {
+    if let Some(n) = minutes(o.get("remain_time")) {
         dst.remain_min = Some(n);
     }
 }
@@ -716,17 +855,34 @@ fn merge_slot(slots: &mut Vec<AceSlot>, v: &Value, r: &Redactor) {
     }
 }
 
-fn merge_box(ace: &mut Vec<AceBox>, v: &Value, r: &Redactor) -> Option<i64> {
-    let o = v.as_object()?;
-    let id = u8_in(o.get("id"), 0, 255)?;
+/// 箱 1 つを合成する。`id` の鍵が無い(または null の)箱は、`sole` が真(そのレポートの箱がこの 1 つだけ)で、
+/// 今わかっている箱がちょうど 1 つのときだけ、その箱に当てる。それ以外は対象が一意に決まらないので捨てる。
+/// `id` があって範囲外・型違いのものも捨てる。
+fn merge_box(ace: &mut Vec<AceBox>, v: &Value, r: &Redactor, sole: bool) {
+    let Some(o) = v.as_object() else {
+        return;
+    };
+    let id = match o.get("id") {
+        None | Some(Value::Null) => match (sole, ace.as_slice()) {
+            (true, [only]) => only.id,
+            _ => return,
+        },
+        Some(id) => {
+            let Some(id) = u8_in(Some(id), 0, 255) else {
+                return;
+            };
+            id
+        }
+    };
     let pos = match ace.iter().position(|b| b.id == id) {
         Some(p) => p,
         None => {
             if ace.len() >= MAX_BOXES {
-                return None;
+                return;
             }
             ace.push(AceBox {
                 id,
+                feed_code: None,
                 loaded_slot: None,
                 temp: None,
                 drying: Drying::default(),
@@ -735,7 +891,9 @@ fn merge_box(ace: &mut Vec<AceBox>, v: &Value, r: &Redactor) -> Option<i64> {
             ace.len() - 1
         }
     };
-    let b = ace.get_mut(pos)?;
+    let Some(b) = ace.get_mut(pos) else {
+        return;
+    };
     if let Some(n) = int_in(o.get("loaded_slot"), -1, MAX_SLOT_INDEX) {
         b.loaded_slot = u8::try_from(n).ok();
     }
@@ -749,10 +907,14 @@ fn merge_box(ace: &mut Vec<AceBox>, v: &Value, r: &Redactor) -> Option<i64> {
         }
         b.slots.sort_by_key(|s| s.index);
     }
-    o.get("feed_status")
+    if let Some(code) = o
+        .get("feed_status")
         .and_then(Value::as_object)
         .and_then(|f| f.get("code"))
         .and_then(strict_int)
+    {
+        b.feed_code = Some(code);
+    }
 }
 
 const BOX_KEYS: [&str; 5] = [
@@ -763,33 +925,50 @@ const BOX_KEYS: [&str; 5] = [
     "slots",
 ];
 
-/// `data` から箱を取り出して合成する。戻りは `feed_status.code` のうち「元の 1 つ」の値
-/// (エラーの code があればその最初のもの、無くて OK の code だけなら 200、1 つも無ければ `None`)。
-fn merge_ace(ace: &mut Vec<AceBox>, data: &Value, r: &Redactor) -> Option<i64> {
-    let o = data.as_object()?;
-    let mut codes = Vec::new();
+/// `data` から箱を取り出して合成する(箱は id 順に並べる)。
+fn merge_ace(ace: &mut Vec<AceBox>, data: &Value, r: &Redactor) {
+    let Some(o) = data.as_object() else {
+        return;
+    };
     match o.get("multi_color_box") {
         Some(Value::Array(boxes)) => {
+            let sole = boxes.len() == 1;
             for b in boxes.iter().take(MAX_BOXES * 2) {
-                codes.extend(merge_box(ace, b, r));
+                merge_box(ace, b, r, sole);
             }
         }
-        Some(b @ Value::Object(_)) => codes.extend(merge_box(ace, b, r)),
-        // 箱が `data` そのものの形(`id` と部分の鍵だけ)
-        _ if o.contains_key("id") && BOX_KEYS.iter().any(|k| o.contains_key(*k)) => {
-            codes.extend(merge_box(ace, data, r));
-        }
+        Some(b @ Value::Object(_)) => merge_box(ace, b, r, true),
+        // 箱が `data` そのものの形(部分の鍵だけ。`id` はあってもなくてもよい)
+        _ if BOX_KEYS.iter().any(|k| o.contains_key(*k)) => merge_box(ace, data, r, true),
         _ => {}
     }
     ace.sort_by_key(|b| b.id);
-    codes
-        .iter()
-        .copied()
-        .find(|c| !matches!(c, 0 | 200))
-        .or_else(|| codes.first().map(|_| 200))
+}
+
+/// 箱ごとの直近の `feed_status.code` を合成した結果から、`AceFeed` の元の code を決める。エラーの code があれば、
+/// 箱の id が小さいほうのもの(`ace` は id 順。届いた配列の順には依らない)、エラーが無くて OK の code だけなら 200、
+/// どの箱にも code が無ければ `None`(動かさない)。
+fn ace_feed_code(ace: &[AceBox]) -> Option<i64> {
+    let mut seen = false;
+    for code in ace.iter().filter_map(|b| b.feed_code) {
+        if !matches!(code, 0 | 200) {
+            return Some(code);
+        }
+        seen = true;
+    }
+    seen.then_some(200)
 }
 
 // エラーの開閉
+
+/// 発生番号を 1 つ進めて返す。`u64::MAX` に達したら新しく振らない(`None`)。
+/// (`fetch_update` はこのツールチェーンで `try_update` に名前が変わった)
+fn next_occurrence(counter: &AtomicU64) -> Option<u64> {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+        .map(|prev| prev + 1)
+}
 
 fn update_error(
     state: &mut PrinterState,
@@ -809,24 +988,25 @@ fn update_error(
         }
         return;
     }
-    match pos {
-        // 同じ元・同じコードは続き(発生番号はそのまま。原文だけ最新にする)
-        Some(p) if state.errors.get(p).is_some_and(|e| e.code == code) => {
-            if let Some(e) = state.errors.get_mut(p)
-                && !msg.is_empty()
-            {
-                e.msg = msg.to_string();
-            }
-            return;
+    // 同じ元・同じコードは続き(発生番号はそのまま。原文だけ最新にする)
+    if let Some(p) = pos
+        && state.errors.get(p).is_some_and(|e| e.code == code)
+    {
+        if let Some(e) = state.errors.get_mut(p)
+            && !msg.is_empty()
+        {
+            e.msg = msg.to_string();
         }
-        // 同じ元でコードが変わったら、閉じて新しい発生として開く
-        Some(p) => out.closed.push(state.errors.remove(p).occurrence),
-        None => {}
+        return;
     }
-    let occurrence = ctx
-        .occurrences
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
+    // 番号を振れなければ(上限)、開かない。今のエラーもそのまま残す
+    let Some(occurrence) = next_occurrence(ctx.occurrences) else {
+        return;
+    };
+    // 同じ元でコードが変わったら、閉じて新しい発生として開く
+    if let Some(p) = pos {
+        out.closed.push(state.errors.remove(p).occurrence);
+    }
     state.errors.push(PrinterError {
         source,
         code,
@@ -835,6 +1015,38 @@ fn update_error(
         opened_at: ctx.now,
     });
     out.opened.push(occurrence);
+}
+
+/// ジョブの `failed` の開閉。開くのは、届いたジョブの `state` が failed のとき(伏せる前の値から変換した列挙値)。
+/// 閉じるのは、`project` が null になったとき(呼び出し側)か、次のジョブの開始を確かめたとき
+/// (ファイル名か task_id が別で、`state` が文字列で終わっていない)だけ。`project: {}` や `state` の型違い・
+/// 同じジョブの続きでは動かさない。
+fn track_job_failed(state: &mut PrinterState, j: &Job, ctx: &ApplyCtx<'_>, out: &mut Applied) {
+    let different = state.failed_job.as_ref().is_some_and(|id| id.differs(j));
+    if j.state_kind == Some(JobState::Failed) {
+        if different {
+            // 別のジョブがまた失敗した: 前の発生を閉じて、新しい発生にする
+            close_job_failed(state, ctx, out);
+        }
+        if state.failed_job.is_none() {
+            state.failed_job = Some(JobIdent::of(j));
+        }
+        update_error(
+            state,
+            ErrorSource::JobFailed,
+            Some(JOB_FAILED_CODE),
+            "",
+            ctx,
+            out,
+        );
+    } else if different && j.state_kind.is_some_and(|k| !k.is_end()) {
+        close_job_failed(state, ctx, out);
+    }
+}
+
+fn close_job_failed(state: &mut PrinterState, ctx: &ApplyCtx<'_>, out: &mut Applied) {
+    state.failed_job = None;
+    update_error(state, ErrorSource::JobFailed, Some(0), "", ctx, out);
 }
 
 /// 1 つのレポート(MQTT の PUBLISH の本文)を `state` に合成する。
@@ -866,33 +1078,24 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
     match report {
         ReportType::Info => {
             if let Some(Value::Object(d)) = data {
-                out.valid_info = true;
-                merge_info(state, d, r);
+                let mut valid = merge_info(state, d, r);
                 match d.get("project") {
-                    Some(Value::Null) => state.job = None,
+                    Some(Value::Null) => {
+                        valid = true;
+                        state.job = None;
+                        close_job_failed(state, ctx, &mut out);
+                    }
                     Some(v @ Value::Object(_)) => {
+                        valid = true;
                         if let Some(j) = parse_job(v, state.job.as_ref(), r) {
+                            track_job_failed(state, &j, ctx, &mut out);
                             state.job = Some(j);
                         }
                     }
+                    // `project` の鍵が無い・型が違うときは、ジョブもエラーも動かさない
                     _ => {}
                 }
-                // ジョブの failed: 開くのは今のジョブが failed のとき。project = null か、failed でない
-                // ジョブ(次のジョブ)が来たら閉じる。`project` の鍵が無い・型が違うときは動かさない
-                match d.get("project") {
-                    Some(Value::Null) => {
-                        update_error(state, ErrorSource::JobFailed, Some(0), "", ctx, &mut out);
-                    }
-                    Some(Value::Object(_)) => {
-                        let failed = state
-                            .job
-                            .as_ref()
-                            .is_some_and(|j| j.end == Some(JobEnd::Failed));
-                        let c = if failed { JOB_FAILED_CODE } else { 0 };
-                        update_error(state, ErrorSource::JobFailed, Some(c), "", ctx, &mut out);
-                    }
-                    _ => {}
-                }
+                out.valid_info = valid;
             }
             update_error(
                 state,
@@ -917,7 +1120,11 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
             );
         }
         ReportType::MultiColorBox => {
-            let feed = data.and_then(|d| merge_ace(&mut state.ace, d, r));
+            if let Some(d) = data {
+                merge_ace(&mut state.ace, d, r);
+            }
+            // 箱ごとの直近の code を合成した結果から決める(届いた箱だけで再計算しない)
+            let feed = ace_feed_code(&state.ace);
             update_error(
                 state,
                 ErrorSource::Report(ReportKind::MultiColorBox),
@@ -944,7 +1151,7 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
                 let cam = d
                     .get("camera")
                     .or_else(|| d.get("peripherie").and_then(|p| p.get("camera")))
-                    .and_then(int_value);
+                    .and_then(strict_int);
                 out.camera_present = cam.map(|n| n == 1);
             }
         }
@@ -1329,7 +1536,6 @@ mod tests {
         v["data"]["project"]["pause"] = json!(1);
         rig.apply(v);
         assert!(rig.state.job.unwrap().paused);
-        assert!(state_is_done("done") && state_is_done("success") && !state_is_done("failed"));
     }
 
     // ---- AC2 ----
@@ -1520,16 +1726,22 @@ mod tests {
         assert!(a.opened.is_empty()); // i64 に入らない整数は無いものとして扱う
     }
 
+    fn job_report(state: &str, ps: i64, file: &str) -> Value {
+        let mut v = info_sample();
+        v["data"]["project"]["state"] = json!(state);
+        v["data"]["project"]["print_status"] = json!(ps);
+        v["data"]["project"]["filename"] = json!(file);
+        v
+    }
+
+    fn info_project(project: Value) -> Value {
+        json!({"type": "info", "code": 200, "data": {"project": project}})
+    }
+
     #[test]
     fn job_failed_opens_until_the_next_job_or_project_null() {
         let mut rig = Rig::new();
-        let job = |state: &str, ps: i64, file: &str| {
-            let mut v = info_sample();
-            v["data"]["project"]["state"] = json!(state);
-            v["data"]["project"]["print_status"] = json!(ps);
-            v["data"]["project"]["filename"] = json!(file);
-            v
-        };
+        let job = job_report;
         rig.apply(job("printing", 1, "a.gcode.3mf"));
         assert!(rig.state.errors.is_empty());
         let a = applied(rig.apply(job("failed", 1, "a.gcode.3mf")));
@@ -1542,15 +1754,20 @@ mod tests {
         // failed が続く間は同じ発生
         let a = applied(rig.apply(job("failed", 1, "a.gcode.3mf")));
         assert!(a.opened.is_empty() && a.closed.is_empty());
-        // 次のジョブ(同じ名前の再印刷でも、print_status = 0 でも、終わっていない)で閉じる。
-        // 前のジョブの状態(failed)を持ち越さない
+        // 同じ名前・同じ task_id の再開は「次のジョブ」と確かめられないので、閉じない。
+        // 前のジョブの状態(failed)は持ち越さない
         let a = applied(rig.apply(job("printing", 0, "a.gcode.3mf")));
-        assert_eq!(a.closed, [1]);
+        assert!(a.closed.is_empty());
+        assert_eq!(rig.state.errors.len(), 1);
         let j = rig.state.job.as_ref().unwrap();
         assert_eq!((j.end, j.print_status), (None, None));
+        // 別のファイル名で、終わっていない state なら、次のジョブの開始(閉じる)
+        let a = applied(rig.apply(job("printing", 1, "b.gcode.3mf")));
+        assert_eq!(a.closed, [1]);
         assert!(rig.state.errors.is_empty());
+        assert_eq!(rig.state.failed_job, None);
         // project = null でも閉じる
-        rig.apply(job("failed", 1, "b.gcode.3mf"));
+        rig.apply(job("failed", 1, "c.gcode.3mf"));
         assert_eq!(rig.state.errors.len(), 1);
         let mut v = info_sample();
         v["data"]["project"] = json!(null);
@@ -1562,6 +1779,96 @@ mod tests {
         rig.apply(job("printing", 0, "c.gcode.3mf"));
         let j = rig.state.job.as_ref().unwrap();
         assert_eq!((j.end, j.print_status), (None, None));
+    }
+
+    #[test]
+    fn job_failed_is_not_closed_by_empty_or_malformed_projects() {
+        let mut rig = Rig::new();
+        rig.apply(job_report("failed", 1, "a.gcode.3mf"));
+        assert_eq!(rig.state.errors.len(), 1);
+        let still_open = |rig: &Rig| {
+            rig.state.errors.len() == 1 && rig.state.errors[0].source == ErrorSource::JobFailed
+        };
+        // 空の project・state の型違い・state が無い・project の型違い・project の鍵が無い
+        for project in [
+            json!({}),
+            json!({"state": 5, "filename": "b.gcode.3mf"}),
+            json!({"state": null, "filename": "b.gcode.3mf", "task_id": 9}),
+            json!({"state": ["printing"], "filename": "b.gcode.3mf"}),
+            json!({"filename": "b.gcode.3mf"}),
+            // 別のジョブでも、終わっている state(finished / stopped など)は「開始」ではない
+            json!({"state": "finished", "filename": "b.gcode.3mf"}),
+            json!({"state": "canceled", "filename": "b.gcode.3mf"}),
+            // 開始でも、ファイル名も task_id も無ければ、別のジョブと確かめられない
+            json!({"state": "printing"}),
+            // 同じファイル名で、task_id も同じ(または無い)
+            json!({"state": "printing", "filename": "a.gcode.3mf", "task_id": -1}),
+            json!({"state": "printing", "filename": 5}),
+            json!(5),
+            json!([]),
+        ] {
+            let a = applied(rig.apply(info_project(project.clone())));
+            assert!(a.closed.is_empty(), "{project}");
+            assert!(still_open(&rig), "{project}");
+        }
+        rig.apply(json!({"type": "info", "code": 200, "data": {"state": "busy"}}));
+        assert!(still_open(&rig));
+        // 別の task_id で、終わっていない state なら、次のジョブの開始
+        let mut rig = Rig::new();
+        let mut v = job_report("failed", 1, "a.gcode.3mf");
+        v["data"]["project"]["task_id"] = json!(5);
+        rig.apply(v);
+        assert_eq!(rig.state.errors.len(), 1);
+        let a = applied(rig.apply(info_project(
+            json!({"state": "printing", "filename": "a.gcode.3mf", "task_id": 6}),
+        )));
+        assert_eq!(a.closed, [1]);
+        // 別のジョブがまた失敗したら、前の発生を閉じて新しい発生にする
+        let mut rig = Rig::new();
+        rig.apply(job_report("failed", 1, "a.gcode.3mf"));
+        let a = applied(rig.apply(job_report("failed", 1, "b.gcode.3mf")));
+        assert_eq!((a.closed, a.opened), (vec![1], vec![2]));
+        // state が Other(知らない語)の別のジョブも「終わっていない」
+        let a = applied(rig.apply(info_project(
+            json!({"state": "downloading", "filename": "c.gcode.3mf"}),
+        )));
+        assert_eq!(a.closed, [2]);
+    }
+
+    #[test]
+    fn job_end_is_decided_from_the_raw_state_not_the_masked_text() {
+        // `failed` / `finished` / `printing` が知っている秘密に入っていて、表示の文字列が *** になっても、
+        // 終了の判定は受信した値で行う
+        let mut rig = Rig::new();
+        rig.redactor = Redactor::new(["failed", "finished", "printing"]);
+        rig.apply(job_report("failed", 1, "a.gcode.3mf"));
+        let j = rig.state.job.as_ref().unwrap();
+        assert_eq!(j.state.as_deref(), Some(MASK));
+        assert_eq!(
+            (j.state_kind, j.end),
+            (Some(JobState::Failed), Some(JobEnd::Failed))
+        );
+        assert_eq!(rig.state.errors.len(), 1);
+        rig.apply(job_report("finished", 1, "a.gcode.3mf"));
+        assert_eq!(rig.state.job.as_ref().unwrap().end, Some(JobEnd::Finished));
+        // 空白・大文字は受信した値の段で畳む。途中に制御文字などが入った語は「その他」
+        let kind = |state: &str| {
+            let mut rig = Rig::new();
+            rig.apply(job_report(state, 0, "x"));
+            rig.state.job.unwrap().state_kind
+        };
+        assert_eq!(kind(" FAILED "), Some(JobState::Failed));
+        assert_eq!(kind("Printing"), Some(JobState::Printing));
+        assert_eq!(kind("paused"), Some(JobState::Paused));
+        assert_eq!(kind("stoped"), Some(JobState::Stopped));
+        assert_eq!(kind("cancelled"), Some(JobState::Canceled));
+        assert_eq!(kind("fai\u{200b}led"), Some(JobState::Other));
+        assert_eq!(kind("done"), Some(JobState::Other));
+        let mut rig = Rig::new();
+        let mut v = info_sample();
+        v["data"]["project"]["state"] = json!(5);
+        rig.apply(v);
+        assert_eq!(rig.state.job.as_ref().unwrap().state_kind, None);
     }
 
     #[test]
@@ -1601,6 +1908,158 @@ mod tests {
     }
 
     #[test]
+    fn ace_feed_error_is_composed_from_the_last_code_of_every_box() {
+        let report = |boxes: &[(u8, i64)]| {
+            let boxes: Vec<Value> = boxes
+                .iter()
+                .map(|(id, c)| json!({"id": id, "feed_status": {"code": c}}))
+                .collect();
+            json!({"type": "multiColorBox", "code": 200, "data": {"multi_color_box": boxes}})
+        };
+        let feed_error = |rig: &Rig| {
+            rig.state
+                .errors
+                .iter()
+                .find(|e| e.source == ErrorSource::AceFeed)
+                .map(|e| (e.code, e.occurrence))
+        };
+        let mut rig = Rig::new();
+        let a = applied(rig.apply(report(&[(0, 1010), (1, 200)])));
+        assert_eq!(a.opened, [1]);
+        // 別の箱だけの部分更新(OK)でも、箱 0 のエラーは閉じない
+        let a = applied(rig.apply(report(&[(1, 200)])));
+        assert!(a.closed.is_empty() && a.opened.is_empty());
+        assert_eq!(feed_error(&rig), Some((1010, 1)));
+        // 箱 1 もエラーになっても、箱の id が小さい方(箱 0)の code のまま
+        let a = applied(rig.apply(report(&[(1, 1011)])));
+        assert!(a.closed.is_empty() && a.opened.is_empty());
+        assert_eq!(feed_error(&rig), Some((1010, 1)));
+        // 箱 0 が直ると、箱 1 のエラーに切り替わる(閉じて新しい発生)
+        let a = applied(rig.apply(report(&[(0, 200)])));
+        assert_eq!((a.closed, a.opened), (vec![1], vec![2]));
+        assert_eq!(feed_error(&rig), Some((1011, 2)));
+        // feed_status の無い更新・型違いの code では動かない
+        rig.apply(json!({"type": "multiColorBox", "action": "autoUpdateInfo",
+            "data": {"multi_color_box": [{"id": 0, "loaded_slot": 1}, {"id": 1, "feed_status": {"code": "x"}}]}}));
+        assert_eq!(feed_error(&rig), Some((1011, 2)));
+        // 全部の箱が OK になったら閉じる
+        let a = applied(rig.apply(report(&[(1, 200)])));
+        assert_eq!(a.closed, [2]);
+        assert_eq!(feed_error(&rig), None);
+        // 入力の配列の順に依らない
+        let mut a = Rig::new();
+        let mut b = Rig::new();
+        a.apply(report(&[(0, 1010), (1, 1011), (2, 1012)]));
+        b.apply(report(&[(2, 1012), (1, 1011), (0, 1010)]));
+        assert_eq!(feed_error(&a).map(|e| e.0), Some(1010));
+        assert_eq!(feed_error(&b).map(|e| e.0), Some(1010));
+        assert_eq!(a.state.ace, b.state.ace);
+        // 1 つの箱ごとに別の報告で届いても、同じ
+        let mut c = Rig::new();
+        c.apply(report(&[(2, 1012)]));
+        c.apply(report(&[(1, 1011)]));
+        assert_eq!(feed_error(&c).map(|e| e.0), Some(1011));
+        c.apply(report(&[(0, 1010)]));
+        assert_eq!(feed_error(&c).map(|e| e.0), Some(1010));
+    }
+
+    #[test]
+    fn ace_updates_without_an_id_go_to_the_only_known_box() {
+        let msg = |action: &str, boxes: Value| {
+            json!({"type": "multiColorBox", "action": action, "code": 200,
+                   "data": {"multi_color_box": boxes}})
+        };
+        let mut rig = Rig::new();
+        rig.apply(box_sample());
+        let full = rig.state.ace.clone();
+        // autoUpdateInfo(id と loaded_slot)・id なし
+        rig.apply(msg("autoUpdateInfo", json!([{"loaded_slot": 3}])));
+        assert_eq!(rig.state.ace[0].loaded_slot, Some(3));
+        // autoUpdateDryStatus(temp と drying_status)
+        rig.apply(msg(
+            "autoUpdateDryStatus",
+            json!([{"temp": 50, "drying_status": {"status": 1, "remain_time": 30}}]),
+        ));
+        let b = &rig.state.ace[0];
+        assert_eq!(
+            (b.temp, b.drying.status, b.drying.remain_min),
+            (Some(50), Some(1), Some(30))
+        );
+        assert_eq!(b.drying.target_temp, Some(0));
+        // feedFilament(loaded_slot と feed_status)
+        rig.apply(msg(
+            "feedFilament",
+            json!([{"loaded_slot": -1, "feed_status": {"code": 1010}}]),
+        ));
+        assert_eq!(rig.state.ace[0].loaded_slot, None);
+        assert_eq!(rig.state.ace[0].feed_code, Some(1010));
+        assert_eq!(rig.state.errors.len(), 1);
+        assert_eq!(rig.state.errors[0].source, ErrorSource::AceFeed);
+        // setInfo / refresh(slots を更新した箱)
+        rig.apply(msg(
+            "setInfo",
+            json!([{"slots": [{"index": 1, "type": "ABS", "color": [9, 9, 9]}]}]),
+        ));
+        let b = &rig.state.ace[0];
+        assert_eq!(b.slots.len(), 4);
+        assert_eq!(b.slots[1].material.as_deref(), Some("ABS"));
+        assert_eq!(b.slots[1].color, Some([9, 9, 9]));
+        assert_eq!(b.slots[0], full[0].slots[0]);
+        rig.apply(msg(
+            "refresh",
+            json!([{"slots": [{"index": 0, "type": "PLA"}]}]),
+        ));
+        assert_eq!(rig.state.ace[0].slots[0].material.as_deref(), Some("PLA"));
+        assert_eq!(rig.state.ace.len(), 1);
+        // 箱が 1 つのオブジェクト・data そのものの形・id が null
+        rig.apply(msg("autoUpdateInfo", json!({"loaded_slot": 2})));
+        assert_eq!(rig.state.ace[0].loaded_slot, Some(2));
+        rig.apply(json!({"type": "multiColorBox", "data": {"loaded_slot": 1}}));
+        assert_eq!(rig.state.ace[0].loaded_slot, Some(1));
+        rig.apply(msg(
+            "autoUpdateInfo",
+            json!([{"id": null, "loaded_slot": 0}]),
+        ));
+        assert_eq!(rig.state.ace[0].loaded_slot, Some(0));
+
+        // 対象が一意に決まらないときは捨てる: 箱を 2 つ知っている
+        let mut rig = Rig::new();
+        rig.apply(msg(
+            "getInfo",
+            json!([{"id": 0, "loaded_slot": 1}, {"id": 1, "loaded_slot": 2}]),
+        ));
+        let before = rig.state.ace.clone();
+        rig.apply(msg("autoUpdateInfo", json!([{"loaded_slot": 3}])));
+        rig.apply(msg("autoUpdateInfo", json!({"loaded_slot": 3})));
+        rig.apply(json!({"type": "multiColorBox", "data": {"temp": 99}}));
+        assert_eq!(rig.state.ace, before);
+        // 箱を 1 つ知っていても、レポートに箱が 2 つ以上ある・id のある箱が一緒にある
+        let mut rig = Rig::new();
+        rig.apply(box_sample());
+        let before = rig.state.ace.clone();
+        rig.apply(msg(
+            "autoUpdateInfo",
+            json!([{"loaded_slot": 3}, {"loaded_slot": 2}]),
+        ));
+        rig.apply(msg(
+            "autoUpdateInfo",
+            json!([{"id": 0, "temp": 30}, {"loaded_slot": 2}]),
+        ));
+        assert_eq!(rig.state.ace[0].loaded_slot, before[0].loaded_slot);
+        assert_eq!(rig.state.ace[0].temp, Some(30)); // id のある箱は通る
+        // id があって範囲外・型違いなら、箱が 1 つでも当てない
+        for id in [json!(300), json!(-1), json!("0"), json!(0.0), json!(true)] {
+            rig.apply(msg("autoUpdateInfo", json!([{"id": id, "loaded_slot": 7}])));
+            assert_eq!(rig.state.ace[0].loaded_slot, before[0].loaded_slot);
+        }
+        // 箱を 1 つも知らないときは、作らない
+        let mut rig = Rig::new();
+        rig.apply(msg("autoUpdateInfo", json!([{"loaded_slot": 3}])));
+        rig.apply(msg("setInfo", json!([{"slots": [{"index": 0}]}])));
+        assert!(rig.state.ace.is_empty());
+    }
+
+    #[test]
     fn peripherie_reports_the_camera() {
         let mut rig = Rig::new();
         let mut cam =
@@ -1609,8 +2068,156 @@ mod tests {
         assert_eq!(cam(json!({"camera": 0})), Some(false));
         assert_eq!(cam(json!({"peripherie": {"camera": 1}})), Some(true));
         assert_eq!(cam(json!({"camera": "yes"})), None);
+        assert_eq!(cam(json!({"camera": 1.0})), None); // 整数だけ(小数は捨てる)
+        assert_eq!(cam(json!({"camera": 0.6})), None);
         assert_eq!(cam(json!({})), None);
         assert_eq!(cam(json!(5)), None);
+    }
+
+    // ---- 範囲と丸め ----
+
+    fn project_with(key: &str, value: Value) -> Job {
+        let mut rig = Rig::new();
+        let mut v = info_sample();
+        v["data"]["project"][key] = value;
+        rig.apply(v);
+        rig.state.job.unwrap()
+    }
+
+    #[test]
+    fn integer_fields_drop_fractions_and_float_fields_check_the_range_before_rounding() {
+        // progress / 時間: 小数を許す。範囲は元の値で確かめてから丸める
+        assert_eq!(project_with("progress", json!(100.4)).progress, None);
+        assert_eq!(project_with("progress", json!(99.6)).progress, Some(100));
+        assert_eq!(project_with("progress", json!(100.0)).progress, Some(100));
+        assert_eq!(project_with("progress", json!(-0.4)).progress, None);
+        assert_eq!(project_with("progress", json!(0.4)).progress, Some(0));
+        assert_eq!(
+            project_with("remain_time", json!(5.4)).remain_time_min,
+            Some(5)
+        );
+        assert_eq!(
+            project_with("print_time", json!(100_000.4)).print_time_min,
+            None
+        );
+        // 整数だけ: 層・print_status・pause・task_id
+        assert_eq!(project_with("curr_layer", json!(231.5)).curr_layer, None);
+        assert_eq!(project_with("curr_layer", json!(231)).curr_layer, Some(231));
+        assert_eq!(
+            project_with("total_layers", json!(712.0)).total_layers,
+            None
+        );
+        assert_eq!(project_with("print_status", json!(2.0)).print_status, None);
+        assert_eq!(project_with("print_status", json!(2)).print_status, Some(2));
+        assert!(!project_with("pause", json!(1.0)).paused);
+        assert!(project_with("pause", json!(1)).paused);
+        assert_eq!(project_with("task_id", json!(7.0)).task_id, None);
+        assert_eq!(project_with("task_id", json!(7)).task_id, Some(7));
+        // 温度
+        let temp = |key: &str, v: Value| {
+            let mut rig = Rig::new();
+            let mut j = info_sample();
+            j["data"]["temp"][key] = v;
+            rig.apply(j);
+            rig.state.nozzle
+        };
+        assert_eq!(temp("curr_nozzle_temp", json!(500.4)).current, None);
+        assert_eq!(temp("curr_nozzle_temp", json!(239.6)).current, Some(240));
+        assert_eq!(temp("curr_nozzle_temp", json!(-50.4)).current, None);
+        assert_eq!(temp("curr_nozzle_temp", json!(-49.6)).current, Some(-50));
+        assert_eq!(temp("target_nozzle_temp", json!(1e300)).target, None);
+
+        // ACE: id・index・ステータス・RGB は整数だけ。温度・時間は小数を許す
+        let mut rig = Rig::new();
+        let boxes = |b: Value| json!({"type": "multiColorBox", "data": {"multi_color_box": [b]}});
+        rig.apply(boxes(json!({"id": 0.0, "loaded_slot": 1})));
+        assert!(rig.state.ace.is_empty());
+        rig.apply(boxes(json!({"id": 0, "loaded_slot": 1.5, "temp": 27.4, "status": 1.0,
+            "drying_status": {"status": 1.0, "target_temp": 45.4, "duration": 60.4, "remain_time": 30.6},
+            "slots": [{"index": 7.4, "type": "PLA"}, {"index": 7.0}, {"index": 0, "color": [255.0, 0, 0], "status": 5.0, "type": "PLA"}]})));
+        let b = &rig.state.ace[0];
+        assert_eq!((b.loaded_slot, b.temp), (None, Some(27)));
+        assert_eq!(
+            b.drying,
+            Drying {
+                status: None,
+                target_temp: Some(45),
+                duration_min: Some(60),
+                remain_min: Some(31)
+            }
+        );
+        assert_eq!(b.slots.len(), 1); // index 7.4・7.0 は捨てる。0 は材質だけ読めた
+        assert_eq!((b.slots[0].color, b.slots[0].status), (None, None));
+        rig.apply(boxes(
+            json!({"id": 0, "slots": [{"index": 7, "type": "PETG"}]}),
+        ));
+        assert_eq!(rig.state.ace[0].slots.len(), 2);
+        assert_eq!(rig.state.ace[0].slots[1].index, 7);
+        assert_eq!(temp_value(Some(&json!(500.4))), None);
+        assert_eq!(temp_value(Some(&json!(500.0))), Some(500));
+    }
+
+    // ---- valid_info ----
+
+    #[test]
+    fn valid_info_needs_a_readable_state_project_or_temp() {
+        let valid = |data: Value| {
+            let mut rig = Rig::new();
+            applied(rig.apply(json!({"type": "info", "code": 200, "data": data}))).valid_info
+        };
+        // 空・全部不正・コードだけ
+        for data in [
+            json!({}),
+            json!({"model": "Anycubic Kobra 3", "version": "1.2.3"}),
+            json!({"state": 5, "project": 5, "temp": 5}),
+            json!({"state": "", "project": [], "temp": {}}),
+            json!({"temp": {"curr_nozzle_temp": "hot", "curr_hotbed_temp": 9999}}),
+            json!({"project": "x"}),
+            json!(null),
+            json!([1]),
+        ] {
+            assert!(!valid(data.clone()), "{data}");
+        }
+        // 有効に読めた部分応答
+        for data in [
+            json!({"state": "free"}),
+            json!({"state": "busy", "project": 5}),
+            json!({"project": null}),
+            json!({"project": {}}),
+            json!({"temp": {"curr_nozzle_temp": 20}}),
+            json!({"temp": {"target_hotbed_temp": 60.2, "curr_nozzle_temp": "x"}}),
+        ] {
+            assert!(valid(data.clone()), "{data}");
+        }
+        let mut rig = Rig::new();
+        assert!(applied(rig.apply(info_sample())).valid_info);
+    }
+
+    // ---- 発生番号 ----
+
+    #[test]
+    fn occurrence_counter_stops_at_the_maximum() {
+        let mut rig = Rig::new();
+        rig.counter.store(u64::MAX - 1, Ordering::Relaxed);
+        let err = |code: i64| json!({"type": "info", "code": code, "msg": "x", "data": {"state": "busy"}});
+        let a = applied(rig.apply(err(5)));
+        assert_eq!(a.opened, [u64::MAX]);
+        assert_eq!(rig.counter.load(Ordering::Relaxed), u64::MAX);
+        // 上限に達したら、新しく振らない(0 や既出の番号に戻らない)。今のエラーはそのまま残す
+        let a = applied(rig.apply(err(6)));
+        assert!(a.opened.is_empty() && a.closed.is_empty());
+        assert_eq!(rig.state.errors.len(), 1);
+        assert_eq!(
+            (rig.state.errors[0].code, rig.state.errors[0].occurrence),
+            (5, u64::MAX)
+        );
+        let a = applied(rig.apply(json!({"type": "tempature", "code": -2, "data": {}})));
+        assert!(a.opened.is_empty());
+        assert_eq!(rig.state.errors.len(), 1);
+        assert_eq!(rig.counter.load(Ordering::Relaxed), u64::MAX);
+        // 閉じるのは番号が要らないので通る
+        let a = applied(rig.apply(err(200)));
+        assert_eq!(a.closed, [u64::MAX]);
     }
 
     // ---- AC12(取り込み時) ----
@@ -1735,18 +2342,122 @@ mod tests {
             "***"
         );
         // 伏せてから切る(切る位置で秘密が半分残らない)
-        let s = format!("{}{}", "x".repeat(8), TOKEN);
+        let s = format!("{} {}", "x".repeat(8), TOKEN);
         let out = with.clean(&s, 10);
-        assert_eq!(out, "xxxxxxxx**");
+        assert_eq!(out, "xxxxxxxx *");
         assert_clean(&out);
+        // 英数字が秘密につながっていれば、長い英数字の形と秘密の範囲がまとまって 1 つになる
+        assert_eq!(
+            with.clean(&format!("{}{}", "x".repeat(8), TOKEN), 10),
+            "***"
+        );
         // 長さで切る
         assert_eq!(r.clean(&"あ".repeat(300), 255).chars().count(), 255);
-        // 短い秘密は一致では伏せない(4 文字から)
+        // 空でない秘密は、1〜3 文字でも全部照合する(重なる一致はまとめて 1 つ)
         assert_eq!(
             Redactor::new(["ab", "abc", "abcd"]).clean("ab abc abcd", 50),
-            "ab abc ***"
+            "*** *** ***"
         );
+        assert_eq!(
+            Redactor::new(["a", "ab", "abc"]).clean("banana abc", 50),
+            "b***n***n*** ***"
+        );
+        // 空の秘密は使わない
+        assert_eq!(Redactor::new([""]).clean("abc", 50), "abc");
         assert!(format!("{with:?}").contains("Redactor") && !format!("{with:?}").contains(TOKEN));
+    }
+
+    #[test]
+    fn secrets_are_also_matched_after_the_same_cleaning_as_the_input() {
+        // 秘密に制御文字・ゼロ幅が入っていても、掃除した値で照合する
+        assert_eq!(
+            Redactor::new(["pa\u{200b}ss"]).clean("my pass here", 50),
+            "my *** here"
+        );
+        assert_eq!(Redactor::new(["pa\nss"]).clean("my pass", 50), "my ***");
+        // 掃除前の値(制御文字つき)とも矛盾しない
+        assert_eq!(
+            Redactor::new(["pa\u{200b}ss"]).clean("my pa\u{200b}ss", 50),
+            "my ***"
+        );
+        // 制御文字だけの秘密は、掃除すると空になるので何も伏せない
+        assert_eq!(Redactor::new(["\u{200b}\n"]).clean("abc", 50), "abc");
+        // 1 文字の秘密も効く
+        let r = Redactor::new(["x"]);
+        assert_eq!(r.clean("axbxc", 50), "a***b***c");
+        assert_eq!(r.identifier("PLAx", 16), None);
+        // 秘密は 1〜3 文字でも、状態の中の文字列に残らない
+        let mut rig = Rig::new();
+        rig.redactor = Redactor::new(["TES"]);
+        let mut v = info_sample();
+        v["msg"] = json!("xx TES yy");
+        v["code"] = json!(5);
+        rig.apply(v);
+        assert_eq!(rig.state.errors[0].msg, "xx *** yy");
+    }
+
+    #[test]
+    fn known_secrets_and_shapes_are_collected_from_the_cleaned_original_and_masked_once() {
+        // パスワードが URL の `https://` と同じでも、URL の形の検出が崩れない
+        let r = Redactor::new(["https://"]);
+        assert_eq!(r.clean("go https://evil.example/x now", 200), "go *** now");
+        assert_eq!(
+            Redactor::new(["://"]).clean("a http://h/p b", 200),
+            "a *** b"
+        );
+        // IPv4 の一部が秘密でも、IPv4 の形の全体を伏せる(残りの `.1` が出ない)
+        assert_eq!(
+            Redactor::new(["192.0.2"]).clean("ip 192.0.2.1 ok", 200),
+            "ip *** ok"
+        );
+        // MAC・IPv6 の一部が秘密でも同じ
+        assert_eq!(
+            Redactor::new(["aa:bb"]).clean("m aa:bb:cc:dd:ee:ff e", 200),
+            "m *** e"
+        );
+        assert_eq!(
+            Redactor::new(["ffff"]).clean("x ::ffff:192.0.2.1 y", 200),
+            "x *** y"
+        );
+        // 長い英数字の途中に秘密があっても、全体を 1 つで伏せる
+        assert_eq!(
+            Redactor::new(["CDEF"]).clean("k ABCDEFGHIJKLMNOPQRSTU z", 200),
+            "k *** z"
+        );
+        // 重なる 2 つの秘密(`abcd` と `cdef`)は 1 つにまとまり、残りが出ない
+        assert_eq!(
+            Redactor::new(["abcd", "cdef"]).clean("1 abcdef 2", 200),
+            "1 *** 2"
+        );
+        // 伏せたあとで長さを切る
+        assert_eq!(
+            Redactor::new(["https://"]).clean("xxxxx https://evil.example/aaaa", 8),
+            "xxxxx **"
+        );
+        // IPv6 の IPv4 混在表記
+        let r = Redactor::without_secrets();
+        for t in [
+            "::ffff:192.0.2.1",
+            "64:ff9b::192.0.2.1",
+            "1:2:3:4:5:6:192.0.2.1",
+            "::ffff:c000:201",
+            "2001:db8::192.0.2.33",
+        ] {
+            assert_eq!(
+                r.clean(&format!("addr {t} end"), 200),
+                "addr *** end",
+                "{t}"
+            );
+        }
+        assert_eq!(r.clean("[::ffff:192.0.2.1]:8080", 200), "[***]:8080");
+        assert_eq!(r.clean("at 12:34:56.789 ok", 200), "at 12:34:56.789 ok");
+        // 取り込み: 状態に入る文字列でも同じ
+        let mut rig = Rig::new();
+        let mut v = info_sample();
+        v["code"] = json!(5);
+        v["msg"] = json!("peer ::ffff:192.0.2.1 and 64:ff9b::192.0.2.1");
+        rig.apply(v);
+        assert_eq!(rig.state.errors[0].msg, "peer *** and ***");
     }
 
     #[test]
@@ -1785,6 +2496,26 @@ mod tests {
         assert_eq!(r.firmware("ver abcdefghijklmnopq"), None);
         assert_eq!(r.firmware("1.0/x"), None);
         assert_eq!(r.firmware("aa:bb:cc:dd:ee:ff"), None);
+        // IPv4 の例外は、欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜5 個)のときだけ
+        assert_eq!(r.firmware("1.2.3.4.5").as_deref(), Some("1.2.3.4.5"));
+        assert_eq!(r.firmware(" 1.2.3.4 ").as_deref(), Some("1.2.3.4"));
+        assert_eq!(r.firmware("1234.5.6.7").as_deref(), Some("1234.5.6.7"));
+        assert_eq!(r.firmware("1.2.3.4.5.6"), None); // 6 個は版の形ではない
+        assert_eq!(r.firmware("12345.1.2.3.4"), None);
+        assert_eq!(r.firmware("v1.2.3.4"), None); // 欄全体が数字とドットではない
+        assert_eq!(r.firmware("2.4.6.7 beta"), None);
+        assert_eq!(r.firmware("2.4.6.7-rc1"), None);
+        // 版の形でも、知っている秘密(IP を含む)との一致は伏せる
+        assert_eq!(r.firmware("192.0.2.10"), None);
+        assert_eq!(Redactor::new(["6.7"]).firmware("2.4.6.7"), None);
+        assert_eq!(Redactor::new(["4"]).firmware("2.4.6.7"), None);
+        // 文字種の検査は、長さで切る前の値に対して行う(上限より後ろの禁止文字も見逃さない)
+        assert_eq!(r.identifier(&format!("{}<", "a ".repeat(20)), 16), None);
+        assert_eq!(r.identifier(&format!("{}/x", "a ".repeat(40)), 64), None);
+        assert_eq!(r.firmware(&format!("{}<", "a ".repeat(40))), None);
+        assert!(r.identifier(&"a ".repeat(20), 16).is_some());
+        // 伏せたあとの値にも禁止文字が入らない(秘密が混ざれば不明)
+        assert_eq!(r.identifier("PLA TESTUSER", 64), None);
     }
 
     #[test]
@@ -1807,6 +2538,8 @@ mod tests {
         let job = Job {
             filename: None,
             state: None,
+            state_kind: None,
+            task_id: None,
             print_status: None,
             progress: None,
             curr_layer: None,

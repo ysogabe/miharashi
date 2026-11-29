@@ -3,7 +3,9 @@
 //! 使う範囲を絞った自前の実装(rumqttc は tokio を連れてくるので使わない)。
 //! - 符号化: CONNECT / SUBSCRIBE(パケット ID 1・QoS 0)/ PUBLISH(QoS 0)/ PINGREQ / DISCONNECT
 //! - 受信: `Framer` が受けたバイトを溜めて 1 パケットずつ取り出す(途中で切れても、1 バイトずつでも同じ)。
-//!   パケットは 256 KiB まで。残りの長さが上限を超えると、ヘッダが読めた時点で拒否する。
+//!   パケットは 256 KiB まで。残りの長さが上限を超えると、ヘッダが読めた時点で拒否する。溜める量は、足す分を
+//!   含めて 1 パケット分(上限 + ヘッダ)を超えない(`push` は入る分だけ受け取り、取り出してから続きを入れる)。
+//! - `Packet`・`Incoming`・`Framer` の `Debug` は種類と長さだけを出す(トピックの deviceId や本文を出さない)。
 //! - 送れるもの: `Outgoing`(問い合わせ 4 種とカメラの開始・停止)だけ。トピックは `encode_outgoing` だけが
 //!   組み立て、生の publish はこのモジュールの外から呼べない。`modelId`・`deviceId` はトピックに入れる前に
 //!   文字を検査する(`/`・`+`・`#` を入れさせない)。
@@ -271,12 +273,21 @@ pub fn encode_outgoing(
 
 // ---- 受信 ----
 
-/// 取り出した 1 パケット。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 取り出した 1 パケット。`Debug` は種類と本文の長さだけ。
+#[derive(Clone, PartialEq, Eq)]
 pub struct Packet {
     /// 固定ヘッダの 1 バイト目(上位 4 ビットが種類、下位 4 ビットがフラグ)
     pub first: u8,
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for Packet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Packet")
+            .field("kind", &self.kind())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl Packet {
@@ -285,10 +296,21 @@ impl Packet {
     }
 }
 
-/// 受けたバイトを溜めて、1 パケットずつ取り出す。
-#[derive(Debug, Default)]
+/// 溜めてよい量の上限: 1 パケット分(256 KiB + ヘッダ 5 バイト)。有効なパケットは、これより短い。
+const FRAMER_CAPACITY: usize = MAX_PACKET_BYTES + MAX_HEADER_BYTES;
+
+/// 受けたバイトを溜めて、1 パケットずつ取り出す。`Debug` は溜まったバイト数だけ。
+#[derive(Default)]
 pub struct Framer {
     buf: Vec<u8>,
+}
+
+impl std::fmt::Debug for Framer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Framer")
+            .field("buffered", &self.buf.len())
+            .finish()
+    }
 }
 
 impl Framer {
@@ -296,14 +318,37 @@ impl Framer {
         Self::default()
     }
 
-    /// 受けたバイトを足す。溜まった量が「1 パケット分(256 KiB + ヘッダ 5 バイト)+ 今回の分」を超えるのは、
-    /// 取り出さずに足し続けたときだけなので、その場合はエラー(呼び出し側は足すたびに `next_packet` で空にする)。
-    pub fn push(&mut self, bytes: &[u8]) -> Result<(), LinkError> {
-        if self.buf.len() > MAX_PACKET_BYTES + MAX_HEADER_BYTES {
+    /// 受けたバイトの先頭から、入る分だけ足す。戻りは受け取ったバイト数(`bytes` の長さより小さいことがある。
+    /// 溜まる量は、足したあとも `FRAMER_CAPACITY` を超えない)。残りは `next_packet` で取り出してから、
+    /// 続きを `push` する(`feed` がこの繰り返しをする)。すでに満杯(取り出さずに足し続けた)ならエラー。
+    pub fn push(&mut self, bytes: &[u8]) -> Result<usize, LinkError> {
+        let room = FRAMER_CAPACITY.saturating_sub(self.buf.len());
+        if room == 0 && !bytes.is_empty() {
             return Err(LinkError::Mqtt);
         }
-        self.buf.extend_from_slice(bytes);
-        Ok(())
+        let n = room.min(bytes.len());
+        self.buf.extend_from_slice(bytes.get(..n).unwrap_or(&[]));
+        Ok(n)
+    }
+
+    /// `bytes` を全部受け取り、そろったパケットを順に返す(1 回の読み取りに上限ちょうどのパケットと次の
+    /// パケットが続いていても、溜まる量は上限を超えない)。
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Packet>, LinkError> {
+        let mut packets = Vec::new();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let n = self.push(rest)?;
+            rest = rest.get(n..).unwrap_or(&[]);
+            let before = packets.len();
+            while let Some(p) = self.next_packet()? {
+                packets.push(p);
+            }
+            // 受け取れず、取り出せるものも無い(溜めたものが有効なパケットになりえない)
+            if n == 0 && packets.len() == before {
+                return Err(LinkError::Mqtt);
+            }
+        }
+        Ok(packets)
     }
 
     /// 1 パケットそろっていれば取り出す。足りなければ `None`。
@@ -341,8 +386,8 @@ impl Framer {
     }
 }
 
-/// 検証を通した受信の種類。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 検証を通した受信の種類。`Debug` は種類と長さだけ(トピックの deviceId や本文を出さない)。
+#[derive(Clone, PartialEq, Eq)]
 pub enum Incoming {
     /// 受け付けられた CONNACK
     ConnAck,
@@ -358,22 +403,42 @@ pub enum Incoming {
     Ignored,
 }
 
+impl std::fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnAck => f.write_str("ConnAck"),
+            Self::SubAck => f.write_str("SubAck"),
+            Self::PingResp => f.write_str("PingResp"),
+            Self::Publish { topic, payload } => f
+                .debug_struct("Publish")
+                .field("topic_len", &topic.len())
+                .field("payload_len", &payload.len())
+                .finish(),
+            Self::Ignored => f.write_str("Ignored"),
+        }
+    }
+}
+
 /// パケットの意味を見て検証する。CONNACK・SUBACK は、成功と確かめられたときだけ `Ok`。
 /// 断られたら `Rejected`、形が不正なら `Mqtt`。
 pub fn decode_incoming(p: &Packet) -> Result<Incoming, LinkError> {
     match p.kind() {
-        2 => verify_connack(&p.body).map(|()| Incoming::ConnAck),
-        9 => verify_suback(&p.body).map(|()| Incoming::SubAck),
+        2 => verify_connack(p.first, &p.body).map(|()| Incoming::ConnAck),
+        9 => verify_suback(p.first, &p.body).map(|()| Incoming::SubAck),
         13 => Ok(Incoming::PingResp),
         3 => decode_publish(p),
         _ => Ok(Incoming::Ignored),
     }
 }
 
-/// CONNACK: 2 バイト(フラグ、戻りコード)。戻りコードが 0 のときだけ成功。
-pub fn verify_connack(body: &[u8]) -> Result<(), LinkError> {
+/// CONNACK: 固定ヘッダの 1 バイト目が 0x20 ちょうど(予約のフラグは 0)、本文は 2 バイト(フラグ、戻りコード)。
+/// CONNECT は Clean Session なので、Session Present が 1 なら不正(`Mqtt`)。戻りコードが 0 のときだけ成功。
+pub fn verify_connack(first: u8, body: &[u8]) -> Result<(), LinkError> {
+    if first != 0x20 {
+        return Err(LinkError::Mqtt);
+    }
     match body {
-        [flags, code] if flags & 0xFE == 0 => {
+        [flags, code] if flags & 0xFE == 0 && flags & 0x01 == 0 => {
             if *code == 0 {
                 Ok(())
             } else {
@@ -384,9 +449,12 @@ pub fn verify_connack(body: &[u8]) -> Result<(), LinkError> {
     }
 }
 
-/// SUBACK: パケット ID が 1・戻り値が 1 つで 0x00 のときだけ成功。0x80 は `Rejected`、
-/// それ以外(QoS 1・2 の許可、ID 違い、戻り値の数が違う)は `Mqtt`。
-pub fn verify_suback(body: &[u8]) -> Result<(), LinkError> {
+/// SUBACK: 固定ヘッダの 1 バイト目が 0x90 ちょうど(予約のフラグは 0)で、パケット ID が 1・戻り値が 1 つで
+/// 0x00 のときだけ成功。0x80 は `Rejected`、それ以外(QoS 1・2 の許可、ID 違い、戻り値の数が違う)は `Mqtt`。
+pub fn verify_suback(first: u8, body: &[u8]) -> Result<(), LinkError> {
+    if first != 0x90 {
+        return Err(LinkError::Mqtt);
+    }
     match body {
         [hi, lo, code] if u16::from_be_bytes([*hi, *lo]) == SUBSCRIBE_PACKET_ID => match code {
             0x00 => Ok(()),
@@ -706,10 +774,7 @@ mod tests {
     fn feed_all(f: &mut Framer, bytes: &[u8], step: usize) -> Vec<Packet> {
         let mut out = Vec::new();
         for chunk in bytes.chunks(step) {
-            f.push(chunk).unwrap();
-            while let Some(p) = f.next_packet().unwrap() {
-                out.push(p);
-            }
+            out.extend(f.feed(chunk).unwrap());
         }
         out
     }
@@ -774,29 +839,65 @@ mod tests {
             f.push(&[first, 0x00]).unwrap();
             assert_eq!(f.next_packet(), Err(LinkError::Mqtt));
         }
-        // 取り出さずに足し続けると打ち止め
+        // 取り出さずに足し続けると、入る分だけ受け取って、満杯になったら打ち止め
         let mut f = Framer::new();
         let chunk = vec![0u8; 64 * 1024];
-        let mut result = Ok(());
+        let mut total = 0;
+        let mut result = Ok(0);
         for _ in 0..8 {
             result = f.push(&chunk);
-            if result.is_err() {
-                break;
+            match result {
+                Ok(n) => total += n,
+                Err(_) => break,
             }
         }
         assert_eq!(result, Err(LinkError::Mqtt));
-        // 上限ちょうどの 1 パケットのあとに次のパケットの先頭が続いても、誤って拒否しない
+        assert_eq!(total, FRAMER_CAPACITY);
+        assert_eq!(f.buffered(), FRAMER_CAPACITY);
+        // 1 回の追加が巨大でも、上限を超えて保持しない(入る分だけ受け取る)
         let mut f = Framer::new();
+        assert_eq!(f.push(&vec![0u8; 1_000_000]), Ok(FRAMER_CAPACITY));
+        assert_eq!(f.buffered(), FRAMER_CAPACITY);
+        // 取り出してから続きを入れられる: 上限ちょうどのパケットのすぐ後に次のパケットが同じ読み取りで続く
         let mut stream = ok.clone();
         stream.extend_from_slice(&pingreq());
-        let got = feed_all(&mut f, &stream, 16 * 1024);
-        assert_eq!(got.len(), 2);
+        let mut f = Framer::new();
+        let n = f.push(&stream).unwrap();
+        assert_eq!(n, FRAMER_CAPACITY); // 次のパケットの先頭 1 バイトまでが入る
+        assert!(f.buffered() <= FRAMER_CAPACITY);
+        let first = f.next_packet().unwrap().unwrap();
+        assert_eq!(first.body.len(), MAX_PACKET_BYTES);
+        assert_eq!(f.next_packet().unwrap(), None);
+        assert_eq!(f.push(&stream[n..]), Ok(stream.len() - n));
+        assert_eq!(f.next_packet().unwrap().map(|p| p.first), Some(0xC0));
+        // `feed` は同じことを 1 回の呼び出しでする(1 回の読み取りが上限のパケット 2 つ以上でも)
+        let got = Framer::new().feed(&stream).unwrap();
+        assert_eq!(
+            got.iter().map(|p| p.first).collect::<Vec<_>>(),
+            [0x30, 0xC0]
+        );
+        let mut two = ok.clone();
+        two.extend_from_slice(&ok);
+        let mut f = Framer::new();
+        assert_eq!(f.feed(&two).unwrap().len(), 2);
+        assert_eq!(f.buffered(), 0);
+        // 上限ちょうどのあとに続くバイトが不正ならエラー
+        let mut bad = ok.clone();
+        bad.extend_from_slice(&[0xF0, 0x00]);
+        assert_eq!(Framer::new().feed(&bad), Err(LinkError::Mqtt));
+        // 満杯のまま(取り出していない)足そうとしたらエラー。空の追加は何も受け取らない
+        let mut f = Framer::new();
+        f.push(&vec![0u8; FRAMER_CAPACITY]).unwrap();
+        assert_eq!(f.feed(&[1]), Err(LinkError::Mqtt));
+        assert_eq!(f.push(&[]), Ok(0));
     }
 
     #[test]
     fn connack_and_suback_are_verified() {
-        assert_eq!(verify_connack(&[0, 0]), Ok(()));
-        assert_eq!(verify_connack(&[1, 0]), Ok(())); // session present
+        assert_eq!(verify_connack(0x20, &[0, 0]), Ok(()));
+        // CONNECT は Clean Session なので、Session Present が 1 なら失敗(戻りコードが何でも)
+        assert_eq!(verify_connack(0x20, &[1, 0]), Err(LinkError::Mqtt));
+        assert_eq!(verify_connack(0x20, &[1, 5]), Err(LinkError::Mqtt));
         for (b, e) in [
             (&[0u8, 4][..], LinkError::Rejected), // 認証の失敗
             (&[0, 5], LinkError::Rejected),
@@ -806,18 +907,36 @@ mod tests {
             (&[], LinkError::Mqtt),
             (&[0, 0, 0], LinkError::Mqtt),
         ] {
-            assert_eq!(verify_connack(b), Err(e), "{b:?}");
+            assert_eq!(verify_connack(0x20, b), Err(e), "{b:?}");
         }
-        assert_eq!(verify_suback(&[0, 1, 0x00]), Ok(()));
-        assert_eq!(verify_suback(&[0, 1, 0x80]), Err(LinkError::Rejected));
-        assert_eq!(verify_suback(&[0, 2, 0x00]), Err(LinkError::Mqtt)); // パケット ID 違い
-        assert_eq!(verify_suback(&[1, 1, 0x00]), Err(LinkError::Mqtt));
-        assert_eq!(verify_suback(&[0, 1, 0x01]), Err(LinkError::Mqtt)); // QoS 1 を許可された
-        assert_eq!(verify_suback(&[0, 1, 0x02]), Err(LinkError::Mqtt));
-        assert_eq!(verify_suback(&[0, 1, 0x00, 0x00]), Err(LinkError::Mqtt)); // 戻り値が 2 つ
-        assert_eq!(verify_suback(&[0, 1]), Err(LinkError::Mqtt)); // 戻り値なし
-        assert_eq!(verify_suback(&[0]), Err(LinkError::Mqtt));
-        assert_eq!(verify_suback(&[]), Err(LinkError::Mqtt));
+        // 固定ヘッダの予約フラグは 0(0x20 ちょうど)
+        for first in [0x21u8, 0x22, 0x24, 0x28, 0x2F, 0x00, 0x30] {
+            assert_eq!(
+                verify_connack(first, &[0, 0]),
+                Err(LinkError::Mqtt),
+                "{first:#x}"
+            );
+        }
+        assert_eq!(verify_suback(0x90, &[0, 1, 0x00]), Ok(()));
+        assert_eq!(verify_suback(0x90, &[0, 1, 0x80]), Err(LinkError::Rejected));
+        assert_eq!(verify_suback(0x90, &[0, 2, 0x00]), Err(LinkError::Mqtt)); // パケット ID 違い
+        assert_eq!(verify_suback(0x90, &[1, 1, 0x00]), Err(LinkError::Mqtt));
+        assert_eq!(verify_suback(0x90, &[0, 1, 0x01]), Err(LinkError::Mqtt)); // QoS 1 を許可された
+        assert_eq!(verify_suback(0x90, &[0, 1, 0x02]), Err(LinkError::Mqtt));
+        assert_eq!(
+            verify_suback(0x90, &[0, 1, 0x00, 0x00]),
+            Err(LinkError::Mqtt)
+        ); // 戻り値が 2 つ
+        assert_eq!(verify_suback(0x90, &[0, 1]), Err(LinkError::Mqtt)); // 戻り値なし
+        assert_eq!(verify_suback(0x90, &[0]), Err(LinkError::Mqtt));
+        assert_eq!(verify_suback(0x90, &[]), Err(LinkError::Mqtt));
+        for first in [0x91u8, 0x92, 0x98, 0x9F, 0x80, 0xA0] {
+            assert_eq!(
+                verify_suback(first, &[0, 1, 0x00]),
+                Err(LinkError::Mqtt),
+                "{first:#x}"
+            );
+        }
     }
 
     fn incoming(bytes: &[u8]) -> Result<Incoming, LinkError> {
@@ -829,6 +948,13 @@ mod tests {
     #[test]
     fn incoming_packets_are_classified() {
         assert_eq!(incoming(&[0x20, 0x02, 0x00, 0x00]), Ok(Incoming::ConnAck));
+        // 固定ヘッダの予約フラグ・Session Present は、パケットの経路でも検査する
+        assert_eq!(incoming(&[0x21, 0x02, 0x00, 0x00]), Err(LinkError::Mqtt));
+        assert_eq!(incoming(&[0x20, 0x02, 0x01, 0x00]), Err(LinkError::Mqtt));
+        assert_eq!(
+            incoming(&[0x91, 0x03, 0x00, 0x01, 0x00]),
+            Err(LinkError::Mqtt)
+        );
         assert_eq!(
             incoming(&[0x20, 0x02, 0x00, 0x05]),
             Err(LinkError::Rejected)
@@ -883,6 +1009,50 @@ mod tests {
         );
         assert_eq!(incoming(&[0x30, 0x01, 0x00]), Err(LinkError::Mqtt));
         assert_eq!(incoming(&[0x30, 0x00]), Err(LinkError::Mqtt));
+    }
+
+    #[test]
+    fn debug_of_received_data_shows_only_kinds_and_lengths() {
+        let topic =
+            format!("anycubic/anycubicCloud/v1/printer/public/{MODEL}/{DEVICE}/info/report");
+        let payload = br#"{"token":"SECRETPAYLOADTOKEN"}"#;
+        let bytes = publish_qos0(&topic, payload).unwrap();
+        let mut f = Framer::new();
+        f.push(&bytes).unwrap();
+        let framer_dbg = format!("{f:?}");
+        assert_eq!(
+            framer_dbg,
+            format!("Framer {{ buffered: {} }}", bytes.len())
+        );
+        let p = f.next_packet().unwrap().unwrap();
+        let inc = decode_incoming(&p).unwrap();
+        assert_eq!(
+            format!("{p:?}"),
+            format!("Packet {{ kind: 3, body_len: {} }}", p.body.len())
+        );
+        assert_eq!(
+            format!("{inc:?}"),
+            format!(
+                "Publish {{ topic_len: {}, payload_len: {} }}",
+                topic.len(),
+                payload.len()
+            )
+        );
+        for text in [
+            framer_dbg,
+            format!("{p:?}"),
+            format!("{p:#?}"),
+            format!("{inc:?}"),
+            format!("{inc:#?}"),
+            format!("{:?}", Some(&inc)),
+            format!("{:?}", vec![p.clone()]),
+        ] {
+            for secret in [DEVICE, "SECRETPAYLOADTOKEN", "anycubic", "token"] {
+                assert!(!text.contains(secret), "{secret} が Debug に出た: {text}");
+            }
+        }
+        // 本文のバイト列(10 進の並び)も出ない
+        assert!(!format!("{p:?}").contains('['));
     }
 
     #[test]

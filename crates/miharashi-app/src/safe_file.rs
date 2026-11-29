@@ -53,11 +53,17 @@ pub fn open_regular_nofollow(path: &str) -> Result<(File, Metadata), SafeFileErr
     Ok((file, meta))
 }
 
-/// 開いた FD から `max_bytes` まで読む。超えたら `TooLarge`(読むのは `max_bytes + 1` バイトまで)。
+/// 開いた FD から `max_bytes` まで読む。超えたら `TooLarge`(読むのは `max_bytes + 1` バイトまで。
+/// `max_bytes + 1` が u64 にあふれる上限も `TooLarge`)。
 pub fn read_bounded(source: impl Read, max_bytes: usize) -> Result<Vec<u8>, SafeFileError> {
+    // 読むのは `max_bytes + 1` バイトまで。足し算があふれる(上限なしになりうる)ときは、読まずにエラー
+    let read_limit = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or(SafeFileError::TooLarge)?;
     let mut buf = Vec::new();
     source
-        .take(max_bytes as u64 + 1)
+        .take(read_limit)
         .read_to_end(&mut buf)
         .map_err(|_| SafeFileError::Unreadable)?;
     if buf.len() > max_bytes {
@@ -147,6 +153,23 @@ mod tests {
     #[test]
     fn read_bounded_takes_the_limit_as_an_argument() {
         assert_eq!(read_bounded(&[1u8; 10][..], 10).unwrap().len(), 10);
+        // 上限ちょうどは通り、上限 + 1 バイトは落ちる(100 と 101 を直接比べる)
+        assert_eq!(read_bounded(&[2u8; 100][..], 100).unwrap().len(), 100);
+        assert_eq!(
+            read_bounded(&[2u8; 101][..], 100).unwrap_err(),
+            SafeFileError::TooLarge
+        );
+        // `limit + 1` があふれる上限は、上限なしで読まずにエラー(入力は読まない)
+        struct Never;
+        impl Read for Never {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("上限があふれるときは読まない");
+            }
+        }
+        assert_eq!(
+            read_bounded(Never, usize::MAX).unwrap_err(),
+            SafeFileError::TooLarge
+        );
         assert_eq!(
             read_bounded(&[1u8; 11][..], 10).unwrap_err(),
             SafeFileError::TooLarge
