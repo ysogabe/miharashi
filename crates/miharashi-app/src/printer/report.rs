@@ -209,10 +209,10 @@ impl Redactor {
         self.identifier_inner(s, max_chars, false)
     }
 
-    /// ファームウェアの版。受信した欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜5 個)で、数字のかたまりが
-    /// 4 つ以外(`2.4.6`・`2.4.6.7.1`)のときだけ、IPv4 の形での一致を使わない。4 つ(`2.4.6.7`)は IPv4 と
-    /// 区別できないので「不明」にする。そのときも、知っている秘密(IP を含む)との一致・ほかの形・文字の制限は
-    /// 同じに効く。
+    /// ファームウェアの版。受信した欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜3 個。`2.4`・`2.4.6`)の
+    /// ときだけ、IPv4 の形での一致を使わない(2〜3 個の中に 4 組の IPv4 は入らない)。4 個以上(`2.4.6.7`・
+    /// `192.168.0.5.1`)は IPv4 の形の検査を通すので、IPv4 と区別できない部分があれば「不明」になる。どの場合も、
+    /// 知っている秘密(IP を含む)との一致・ほかの形・文字の制限は同じに効く。
     pub fn firmware(&self, s: &str) -> Option<String> {
         self.identifier_inner(s, MAX_TEXT_CHARS, true)
     }
@@ -238,11 +238,10 @@ fn is_identifier_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'+' | b'-')
 }
 
-/// `^\d{1,4}(\.\d{1,4}){1,4}$` で、数字のかたまりが 4 つではないもの(4 つは IPv4 と区別できない)。
+/// `^\d{1,4}(\.\d{1,4}){1,2}$`(数字のかたまりが 2〜3 個。4 組の IPv4 を含みえない版の形)。
 fn is_version_shape_without_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
-    (2..=5).contains(&parts.len())
-        && parts.len() != 4
+    (2..=3).contains(&parts.len())
         && parts
             .iter()
             .all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
@@ -2779,7 +2778,8 @@ mod tests {
         // 知っている IP と一致すれば None
         assert_eq!(r.firmware("2.4.6.7"), None);
         assert_eq!(r.firmware("2.4.6").as_deref(), Some("2.4.6"));
-        assert_eq!(r.firmware("2.4.6.7.1").as_deref(), Some("2.4.6.7.1"));
+        assert_eq!(r.firmware("2.4.6.7.1"), None); // 5 個は IPv4 の形の検査を通す(先頭の 4 組が IPv4 の形)
+        assert_eq!(r.firmware("192.168.0.5.1"), None);
         assert_eq!(r.firmware("2.4").as_deref(), Some("2.4"));
         assert_eq!(r.firmware("2.4\n192.168.0.5"), None); // 改行を除くと版の形になっても、除く前の値で見る
         assert_eq!(r.firmware("2.4\u{200b}.6.7"), None);
@@ -2795,9 +2795,10 @@ mod tests {
         assert_eq!(r.firmware("1.0/x"), None);
         assert_eq!(r.firmware("aa:bb:cc:dd:ee:ff"), None);
         // IPv4 の例外は、欄全体が版の形(数字 1〜4 桁を `.` でつないだ 2〜5 個で、4 個ではない)のときだけ
-        assert_eq!(r.firmware("1.2.3.4.5").as_deref(), Some("1.2.3.4.5"));
+        assert_eq!(r.firmware("1.2.3.4.5"), None);
         assert_eq!(r.firmware(" 1.2.3.4 "), None);
         assert_eq!(r.firmware(" 1.2.3 ").as_deref(), Some("1.2.3"));
+        // 4 桁のかたまりを含む 4 個は IPv4 の形ではない(先頭が語の途中)ので、IPv4 の検査を通しても残る
         assert_eq!(r.firmware("1234.5.6.7").as_deref(), Some("1234.5.6.7"));
         assert_eq!(r.firmware("1.2.3.4.5.6"), None); // 6 個は版の形ではない
         assert_eq!(r.firmware("12345.1.2.3.4"), None);
@@ -2806,7 +2807,8 @@ mod tests {
         assert_eq!(r.firmware("2.4.6.7-rc1"), None);
         // 版の形でも、知っている秘密(IP を含む)との一致は伏せる
         assert_eq!(r.firmware("192.0.2.10"), None);
-        assert_eq!(Redactor::new(["6.7"]).firmware("2.4.6.7.1"), None);
+        assert_eq!(Redactor::new(["6.7"]).firmware("2.4.6.7"), None);
+        assert_eq!(Redactor::new(["4.6"]).firmware("2.4.6"), None);
         assert_eq!(Redactor::new(["4"]).firmware("2.4.6"), None);
         // 文字種の検査は、長さで切る前の値に対して行う(上限より後ろの禁止文字も見逃さない)
         assert_eq!(r.identifier(&format!("{}<", "a ".repeat(20)), 16), None);

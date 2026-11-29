@@ -125,6 +125,7 @@ pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrenc
 - 文字列の掃除は `report.rs`(worker の中)で 1 回だけ行い、`PrinterState` には掃除したあとの値だけを入れる。順番は (1) 制御文字・双方向の制御文字・ゼロ幅の文字を除く → (2) 伏せる → (3) 長さで切る(ファイル名 255、`msg` 200、材質 16、ほか 64)
   - 伏せる(`***` に置き換える): worker が知っている実際の値(token・username・password・deviceId・その周期の IP)との一致と、形での一致(IPv4・IPv6・MAC・`://` を含む語・英数字が 16 文字以上続く部分)
   - 機種名・FW・材質は、`[A-Za-z0-9 ._+-]` だけでできているときだけ値として使い、そうでなければ「不明」
+  - FW は、欄全体が数字のかたまり 2〜3 個の版の形(`2.4`・`2.4.6`)のときだけ IPv4 の形の検査を外す。4 個以上(`2.4.6.7` など)は IPv4 と区別できないことがあるので検査を通し、当たれば「不明」(実機の Kobra 3 の `2.4.6.7` も「不明」になる)
 - 探索の文書、`info.urls`、`info.ip` は `PrinterState` に入れない
 - ジョブの終わりの判定(POC-009 §3.2): `state` が `finished` / `stopped` / `stoped` / `failed` / `canceled` / `cancelled`、または `print_status` が 2 / 3。`project = null` はジョブなし。`print_status` が 0 や不明なら前の値のまま
 - 3 つを分けて持つ: **つながり**(`Link`)、**値の鮮度**(最後の `info` からの時間)、**確かめられているエラー**(`Online` で STALE でない間に開いているもの)
@@ -246,7 +247,7 @@ camera = "off"           # off = 映像を出さない(既定)/ auto = プリン
 ## データ
 
 - 保存するものは無い(認証情報・状態・温度の履歴はメモリだけ。認証情報はつなぎ直すたびに作り直して捨てる)
-- 依存の追加(`miharashi-app`): `aes` 0.8、`cbc` 0.1、`md-5` 0.10(cipher 0.4 / digest 0.10 の世代。sha2 0.11 とは別の世代だが共有するものは無い。`cargo tree -d` で重複を確かめて PR に書く)、`base64` 0.22(ureq と同じ版)、`rustls` 0.23(`default-features = false`、`ring`・`std`・`tls12`。ureq と同じもの)、`zip`(deflate だけ読める最小の features)、`roxmltree` 0.20(ロックにある版)
+- 依存の追加(`miharashi-app`): `aes` 0.8、`cbc` 0.1、`md-5` 0.10(cipher 0.4 / digest 0.10 の世代。sha2 0.11 とは別の世代だが共有するものは無い。`cargo tree -d` で重複を確かめて PR に書く)、`base64` 0.23(ureq と同じ版)、`rustls` 0.23(`default-features = false`、`ring`・`std`・`tls12`。ureq と同じもの)、`zip`(deflate だけ読める最小の features)、`roxmltree` 0.20(ロックにある版)
 
 ## 安全面
 
