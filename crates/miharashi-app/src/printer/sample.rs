@@ -2,6 +2,7 @@
 //!
 //! 値はすべて作り物で、実機のファイル名・IP・識別子・カメラの映像は使わない。偽のスナップショットを本番と同じ
 //! `view_of` に通して描くので、状態の表の各行の描き分けも本番と同じ経路になる。
+use super::model3mf::{Limits, fixture, load_archive};
 use super::report::{
     AceBox, AceSlot, Drying, ErrorContext, ErrorSource, Job, JobEnd, PrinterError, PrinterState,
     ReportKind, Temp,
@@ -199,15 +200,30 @@ fn base_snapshot(now: Instant, job: Option<Job>) -> PrinterSnapshot {
     }
 }
 
-/// 見本の作り物のサムネイル(3D の下地)。実際のモデルの絵ではない。
+/// 見本の作り物のサムネイル(3D の下地)。実際のモデルの絵ではない。偽の .gcode.3mf(メモリ上)に PNG として入れ、
+/// 本番と同じ読み込み(`model3mf::load_archive`)を通して取り出す。
 fn fake_thumbnail() -> Arc<Pixmap> {
+    let picture = fake_picture();
+    let bytes = fixture::standard_3mf(Some(&fixture::png_of(&picture)));
+    let loaded = load_archive(
+        std::io::Cursor::new(&bytes[..]),
+        bytes.len() as u64,
+        &Limits::PRODUCTION,
+    );
+    match loaded.ok().and_then(|l| l.thumbnail.ok()) {
+        Some(p) => Arc::new(p),
+        None => Arc::new(picture),
+    }
+}
+
+fn fake_picture() -> Pixmap {
     let mut c = Canvas::new(640, 640);
     c.clear(rgba(40, 52, 70, 255));
     c.fill_rect(0.0, 440.0, 640.0, 200.0, rgba(58, 72, 94, 255));
     c.fill_round_rect(150.0, 250.0, 340.0, 220.0, 24.0, rgba(214, 90, 70, 255));
     c.fill_round_rect(210.0, 150.0, 220.0, 130.0, 20.0, rgba(236, 120, 96, 255));
     c.fill_circle(320.0, 360.0, 56.0, rgba(40, 52, 70, 255));
-    Arc::new(c.pixmap)
+    c.pixmap
 }
 
 fn framed(label: &str, content: FrameContent) -> CenterView {

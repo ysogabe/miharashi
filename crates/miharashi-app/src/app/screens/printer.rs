@@ -5,7 +5,14 @@
 //! (3) エラーのカードを畳んだ発生番号、(4) 1 秒ごとの描き直し、だけ。
 //!
 //! 中央の候補(`CenterMode`)は `candidates()` の 1 か所で作り、描画・`5` キー・ラベル・`page()` が共有する。
-//! T4 では `Plain` だけが候補に出る(3D は T6、カメラは T7 が、`model_ok` / `camera_ok` を立てて足す)。
+//! `Model`(3D かサムネイル)は T6、`Camera` は T7(`camera_ok` を立てて足す)。
+//!
+//! 3D(T6): `[printer] model_dir` があれば `printer-model` スレッドに、いまのジョブのファイル名を要求する
+//! (`sync_model`)。読めた 3D かサムネイルがあって印刷中なら、候補に `Model` が出る。`render_composite` は、いつも
+//! 下地(サムネイルか枠だけ)を描いた Canvas を `base` にして、3D が出せるときだけ `Composite::Gl` で中央の枠に
+//! 重ねる(`PrinterModelScene` は枠の背景で塗ってから描くので、下地のサムネイルは GL が失敗したときだけ見える)。
+//! CPU の経路(`render`)は下地だけ。エラーのカードを開いている間は `Composite::Gl` を返さない(カードが 3D に
+//! 隠れない)。見えていない・覆われている・消灯中は回転を止める(`scene_animating`)。
 //!
 //! `5` キーの優先順: (1) 全画面のアラートが見えていれば、どのキーも閉じる(`ScreenManager` の今の動き。この画面には
 //! 届かない)、(2) 画面の中のエラーのカードを開いていれば畳む(ラベル「たたむ」)、(3) 候補が 2 つ以上なら次の候補へ
@@ -13,14 +20,28 @@
 //! 新しい発生番号で開き直す。
 //!
 //! 描画の値は 1 秒ごと(と、状態・キーで変わったとき)に作り直し、前に描いたものと違うときだけ再描画を求める。
+use super::printer_model::{DEFAULT_COLOR, PrinterModelScene, SceneInput, wrap_secs};
+use crate::printer::model3mf::{ModelData, ModelLink, ModelStatus};
 use crate::printer::view::{Clock, clock_text, shown_error, view_of};
 use crate::printer::{Link, PrinterSnapshot};
-use crate::screen::{KeyLabels, Outcome, RenderContext, Screen, ScreenAction, ScreenId, World};
-use miharashi_render::printer::{CenterView, PrinterView, printer_screen};
+use crate::screen::{
+    Composite, GlComposite, GlScene, KeyLabels, Outcome, Region, RenderContext, Screen,
+    ScreenAction, ScreenId, Top, World,
+};
+use miharashi_glscene::ObjectCount;
+use miharashi_render::printer::{
+    CenterView, FrameContent, FrameView, PrinterView, layout, printer_screen,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 描画の値を作り直す間隔(数字と時計)。
 const REBUILD: Duration = Duration::from_secs(1);
+
+/// 3D が動いている間の描画の間隔(10 fps)。
+const MODEL_FRAME: Duration = Duration::from_millis(100);
 
 /// 中央の表示。候補の並びは `Camera` → `Model` → `Plain`(前のものが既定)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +228,12 @@ struct BuiltFor {
     shown: CenterMode,
     cands: Vec<CenterMode>,
     folded_occ: Option<u64>,
+    /// 中央に出すモデル(読み込みが届いたら作り直す)
+    model_id: Option<u64>,
+    /// 3D の GL が使えなくなった(中身が変わる)
+    released: bool,
+    /// GL の経路か CPU の経路か(下地の中身が変わる)
+    gl_path: bool,
 }
 
 pub struct PrinterScreen {
@@ -220,8 +247,12 @@ pub struct PrinterScreen {
     choice: CenterChoice,
     /// 手の選択を守っているジョブ(替われば手の選択を捨てる)
     job_key: Option<JobKey>,
-    /// 3D かサムネイルが読めている(T6 が立てる)
-    model_ok: bool,
+    /// `printer-model` スレッドとの窓口(`[printer] model_dir` があるときだけ)
+    model_link: Option<ModelLink>,
+    /// 最後に要求したファイル名(替われば要求し直す)
+    requested: Option<String>,
+    /// 読めたモデル(いまのジョブの分)
+    model: Option<Arc<ModelData>>,
     /// カメラが使える(T7 が立てる)
     camera_ok: bool,
     /// 今の候補(`tick` で作り直す)
@@ -233,10 +264,24 @@ pub struct PrinterScreen {
     built: Option<BuiltFor>,
     /// 最後に描いた値
     drawn: Option<PrinterView>,
+    /// 3D の場面と、GL のオブジェクトの数え(`gl_live_objects`)、`release` された印
+    scene: PrinterModelScene,
+    count: Rc<ObjectCount>,
+    released: Rc<Cell<bool>>,
+    /// 回転の時間は、見えていて点灯中で覆われていない間だけ進める
+    active: Duration,
+    active_at: Option<Instant>,
+    running: bool,
+    /// 直近の描画が GL の経路(`render_composite`)か。変わると下地を描き直す
+    gl_path: bool,
+    /// 直近の `render_composite` が `Composite::Gl` を返した(下地の Canvas を manager が書き換えていない)
+    last_gl: bool,
 }
 
 impl PrinterScreen {
     pub fn new(stale_secs: u64) -> Self {
+        let count = Rc::new(ObjectCount::default());
+        let released = Rc::new(Cell::new(false));
         Self {
             stale_secs,
             visible: false,
@@ -250,19 +295,125 @@ impl PrinterScreen {
             },
             choice: CenterChoice::new(),
             job_key: None,
-            model_ok: false,
+            model_link: None,
+            requested: None,
+            model: None,
             camera_ok: false,
             cands: vec![CenterMode::Plain],
             folded_occ: None,
             view: None,
             built: None,
             drawn: None,
+            scene: PrinterModelScene::new(count.clone(), released.clone()),
+            count,
+            released,
+            active: Duration::ZERO,
+            active_at: None,
+            running: false,
+            gl_path: false,
+            last_gl: false,
+        }
+    }
+
+    /// `[printer] model_dir` の 3D を読む(空なら読まない)。スレッドを起こせなければ読まない。
+    pub fn with_model_dir(mut self, dir: &str) -> Self {
+        if !dir.is_empty() {
+            self.model_link = ModelLink::spawn(dir.to_string());
+        }
+        self
+    }
+
+    /// 試験用: スレッドなしの窓口を渡す。
+    #[cfg(test)]
+    pub fn with_model_link(mut self, link: ModelLink) -> Self {
+        self.model_link = Some(link);
+        self
+    }
+
+    /// 試験用: GL が使えなくなった印(`release` が立てる)。
+    #[cfg(test)]
+    pub fn released_flag(&self) -> Rc<Cell<bool>> {
+        self.released.clone()
+    }
+
+    /// 3D かサムネイルが読めている。3D だけ(サムネイルなし)のモデルは、GL が使えなくなったあとは出せない。
+    fn model_ok(&self) -> bool {
+        self.model
+            .as_ref()
+            .is_some_and(|m| m.thumbnail.is_some() || (m.has_3d() && !self.released.get()))
+    }
+
+    /// いまのジョブのファイル名を、読み込みのスレッドに要求する。ジョブが替わったら前のモデルを捨てる。
+    fn sync_model(&mut self, job_name: Option<&str>) {
+        let Some(link) = &self.model_link else {
+            return;
+        };
+        if job_name != self.requested.as_deref() {
+            link.request(job_name);
+            self.requested = job_name.map(str::to_string);
+            self.model = None;
+        }
+        if self.requested.is_some() {
+            match link.status() {
+                Some(ModelStatus::Ready(data)) => self.model = data,
+                Some(ModelStatus::Loading) => self.model = None,
+                None => {}
+            }
+        }
+    }
+
+    /// 3D を GL で出す: `Model` を出していて、印刷中で、3D が読めていて、GL が使えて、エラーのカードを開いていない。
+    fn gl_wanted(&self) -> bool {
+        self.choice.shown == CenterMode::Model
+            && self.state.printing
+            && !self.released.get()
+            && self.model.as_ref().is_some_and(|m| m.has_3d())
+            && self.open_card().is_none()
+    }
+
+    /// 回転の時間を `now` まで進める(動いている間だけ。止まっていた間の分は復帰でまとめて進めない)。
+    fn advance(&mut self, now: Instant) {
+        if self.running
+            && let Some(last) = self.active_at
+        {
+            self.active += now.saturating_duration_since(last);
+        }
+        self.active_at = Some(now);
+    }
+
+    /// GL の経路か CPU の経路かが変わったら、下地を作り直す。
+    fn set_path(&mut self, gl: bool) {
+        if self.gl_path != gl {
+            self.gl_path = gl;
+            self.rebuild_now();
+        }
+    }
+
+    /// 中央の表示。`Model` を出していて、印刷中で、読めたものがあるときだけ枠にする。
+    fn center_view(&self) -> CenterView {
+        let (CenterMode::Model, true, Some(m)) =
+            (self.choice.shown, self.state.printing, &self.model)
+        else {
+            return CenterView::Plain;
+        };
+        let three_d = m.has_3d() && !self.released.get();
+        match &m.thumbnail {
+            Some(t) => CenterView::Framed(FrameView {
+                label: if three_d { "3D" } else { "サムネイル" }.to_string(),
+                content: FrameContent::Image(t.clone()),
+            }),
+            // サムネイルが無い 3D は、GL の経路でだけ枠(中身は GL が描く)。CPU の経路は元の案 2
+            None if three_d && self.gl_path => CenterView::Framed(FrameView {
+                label: "3D".to_string(),
+                content: FrameContent::Message(String::new()),
+            }),
+            None => CenterView::Plain,
         }
     }
 
     /// 中央の候補(描画・`5` キー・ラベル・`page()` が共有する)。
     fn candidates(&self) -> Vec<CenterMode> {
-        candidate_list(self.state.printing, self.camera_ok, self.model_ok)
+        candidate_list(self.state.printing, self.camera_ok, self.model_ok())
     }
 
     /// 確かめられたエラーのカードを開いている(畳んでいない)。畳むとき、その発生番号を返す。
@@ -284,8 +435,8 @@ impl PrinterScreen {
                     now: self.last_now,
                     wall,
                 };
-                // 中央は T4 では `Plain` だけ(`Camera` / `Model` は T6 / T7 が `Framed` を作る)
-                view_of(snap, &clock, self.stale_secs, CenterView::Plain, folded)
+                // `Camera` は T7 が足す
+                view_of(snap, &clock, self.stale_secs, self.center_view(), folded)
             }
             None => PrinterView {
                 clock: clock_text(&wall),
@@ -299,6 +450,53 @@ impl PrinterScreen {
         self.view = None;
         self.built = None;
         self.drawn = None;
+    }
+}
+
+/// 中央の枠(映像・3D)の中、枠線の内側。GL はここに描く。
+pub fn model_region(w: u32, h: u32) -> Region {
+    let (x, y, fw, fh) = layout(w, h).framed().frame;
+    let (x0, y0) = (x.ceil() + 1.0, y.ceil() + 1.0);
+    let (x1, y1) = ((x + fw).floor() - 1.0, (y + fh).floor() - 1.0);
+    Region {
+        x: x0.max(0.0) as u32,
+        y: y0.max(0.0) as u32,
+        w: (x1 - x0).max(0.0) as u32,
+        h: (y1 - y0).max(0.0) as u32,
+    }
+}
+
+/// 印刷済みの割合(`curr_layer / total_layers`)。全層が分からなければ `None`(全部を薄く描く)。
+fn layer_ratio(snap: &PrinterSnapshot) -> Option<f32> {
+    snap.state.job.as_ref().and_then(|j| j.layer_ratio())
+}
+
+/// 給紙中のスロットの色(給紙中が無い・色が無い・空のスロットなら既定の色)。
+fn loaded_color(snap: &PrinterSnapshot) -> [u8; 3] {
+    let boxes = &snap.state.ace;
+    let b = boxes.iter().find(|b| b.loaded_slot.is_some());
+    let slot = b.and_then(|b| {
+        let i = b.loaded_slot?;
+        b.slots.iter().find(|s| s.index == i)
+    });
+    slot.filter(|s| s.status != Some(7))
+        .and_then(|s| s.color)
+        .filter(|c| *c != [0, 0, 0])
+        .unwrap_or(DEFAULT_COLOR)
+}
+
+impl PrinterScreen {
+    /// 画面を Canvas に描く。`reuse` なら、前回描いた絵のまま(同じ値)のとき描き直さない。
+    fn paint(&mut self, ctx: &mut RenderContext<'_>, reuse: bool) {
+        let view = match self.view.take() {
+            Some(v) => v,
+            None => self.build(ctx.world),
+        };
+        if !(reuse && self.drawn.as_ref() == Some(&view)) {
+            printer_screen(ctx.canvas, ctx.text, &view);
+            self.drawn = Some(view.clone());
+        }
+        self.view = Some(view);
     }
 }
 
@@ -321,7 +519,10 @@ impl Screen for PrinterScreen {
         self.visible = false;
     }
 
-    fn set_presentation(&mut self, visible: bool, _covered: bool, display_on: bool, _now: Instant) {
+    fn set_presentation(&mut self, visible: bool, covered: bool, display_on: bool, now: Instant) {
+        // 状態が変わる前の分までを数えてから切り替える
+        self.advance(now);
+        self.running = visible && display_on && !covered;
         self.visible = visible;
         self.display_on = display_on;
         if !(visible && display_on) {
@@ -344,6 +545,7 @@ impl Screen for PrinterScreen {
                 self.job_key = d.job.clone();
             }
         }
+        self.sync_model(d.job.as_ref().and_then(|k| k.0.as_deref()));
         self.state = d;
         self.cands = self.candidates();
         self.choice.settle(&self.cands);
@@ -352,6 +554,7 @@ impl Screen for PrinterScreen {
     fn tick(&mut self, world: &World, now: Instant) -> bool {
         // 状態の導出は、周期の最初に `ScreenManager` が呼ぶ `observe` で済んでいる(同じ周期の `World` と `now`)。
         // ここでもう一度は導出しない(毎周期 2 回走らせない)。呼び出しは必ず `observe` → `tick` の順
+        self.advance(now);
         if !(self.visible && self.display_on) {
             return false;
         }
@@ -361,6 +564,9 @@ impl Screen for PrinterScreen {
             shown: self.choice.shown,
             cands: self.cands.clone(),
             folded_occ: self.folded_occ,
+            model_id: self.model.as_ref().map(|m| m.id),
+            released: self.released.get(),
+            gl_path: self.gl_path,
         };
         let due = match (&self.view, &self.built) {
             (Some(_), Some(b)) => {
@@ -368,6 +574,9 @@ impl Screen for PrinterScreen {
                     || b.shown != want.shown
                     || b.cands != want.cands
                     || b.folded_occ != want.folded_occ
+                    || b.model_id != want.model_id
+                    || b.released != want.released
+                    || b.gl_path != want.gl_path
                     || now.saturating_duration_since(b.at) >= REBUILD
             }
             _ => true,
@@ -413,14 +622,68 @@ impl Screen for PrinterScreen {
         }
     }
 
+    /// CPU の経路: 完成画面を描く(3D は出さない。サムネイルか元の案 2)。
     fn render(&mut self, ctx: &mut RenderContext<'_>) {
-        let view = match self.view.take() {
-            Some(v) => v,
-            None => self.build(ctx.world),
+        self.set_path(false);
+        self.last_gl = false;
+        self.paint(ctx, false);
+    }
+
+    /// GPU の経路: 下地を描いた Canvas を `base` にして、3D を出せるときだけ中央の枠に重ねる。
+    fn render_composite(&mut self, ctx: &mut RenderContext<'_>) -> Composite<'_> {
+        self.set_path(true);
+        let gl = self.gl_wanted();
+        // 3D を重ねる間は、下地の Canvas を manager が書き換えない(位置ずらし・アラートは別の層)ので、
+        // 前回と同じ絵なら描き直さない(10 fps で画面全体を描き直さない)
+        self.paint(ctx, gl && self.last_gl);
+        self.last_gl = gl;
+        if !gl {
+            return Composite::Canvas;
+        }
+        let Some(model) = self.model.clone() else {
+            return Composite::Canvas;
         };
-        printer_screen(ctx.canvas, ctx.text, &view);
-        self.drawn = Some(view.clone());
-        self.view = Some(view);
+        let (w, h) = (ctx.canvas.width(), ctx.canvas.height());
+        let (ratio, color) = ctx
+            .world
+            .printer
+            .as_deref()
+            .map_or((None, DEFAULT_COLOR), |snap| {
+                (layer_ratio(snap), loaded_color(snap))
+            });
+        self.scene.set_input(Some(SceneInput {
+            model,
+            secs: wrap_secs(self.active.as_secs_f64()),
+            ratio,
+            color,
+        }));
+        Composite::Gl(GlComposite {
+            base: Some(Box::new(Composite::Canvas)),
+            scene: &mut self.scene,
+            region: model_region(w, h),
+            top: Top::Off,
+        })
+    }
+
+    fn needs_gl(&self) -> bool {
+        false
+    }
+
+    fn gl_scene(&mut self) -> Option<&mut dyn GlScene> {
+        Some(&mut self.scene)
+    }
+
+    fn scene_animating(&self) -> bool {
+        self.running && self.gl_wanted()
+    }
+
+    fn frame_interval(&self) -> Option<Duration> {
+        Some(MODEL_FRAME)
+    }
+
+    /// GL のオブジェクトの数。3D を読む設定のときだけ出す(設定しなければ stats の行を変えない)。
+    fn gl_live_objects(&self) -> Option<i64> {
+        self.model_link.as_ref().map(|_| self.count.live())
     }
 
     fn invalidate(&mut self) {
@@ -451,7 +714,7 @@ mod tests {
     use crate::printer::{LinkError, TempSample};
     use crate::screen::assert_key_labels_match_actions;
     use chrono::TimeZone;
-    use miharashi_render::{Canvas, TextEngine};
+    use miharashi_render::{Canvas, Pixmap, TextEngine};
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::time::SystemTime;
@@ -625,6 +888,14 @@ mod tests {
         }
     }
 
+    /// 試験用: 読めたモデル(サムネイルだけ)を直接入れる / 外す。
+    fn give_model(s: &mut PrinterScreen, on: bool) {
+        s.model = on
+            .then(|| ModelData::new(None, Pixmap::new(8, 8)))
+            .flatten()
+            .map(Arc::new);
+    }
+
     fn select(s: &mut PrinterScreen, now: Instant) -> Outcome {
         s.handle_action(ScreenAction::Select, now)
     }
@@ -725,7 +996,7 @@ mod tests {
             for card in [false, true] {
                 let mut s = visible_screen(t0);
                 s.camera_ok = camera;
-                s.model_ok = model;
+                give_model(&mut s, model);
                 let snap = if card {
                     with_error(printing(), 1)
                 } else {
@@ -760,7 +1031,7 @@ mod tests {
         // 待機中は、カメラと 3D が出せても候補は Plain だけ
         let mut s = visible_screen(t0);
         s.camera_ok = true;
-        s.model_ok = true;
+        give_model(&mut s, true);
         cycle(&mut s, &world(online(t0, None)), t0);
         assert_eq!(s.cands, [CenterMode::Plain]);
         assert_eq!(s.key_labels().select, None);
@@ -774,7 +1045,7 @@ mod tests {
         let t0 = Instant::now();
         let mut s = visible_screen(t0);
         s.camera_ok = true;
-        s.model_ok = true;
+        give_model(&mut s, true);
         let w = world(online(t0, Some(job("a.gcode", None))));
         cycle(&mut s, &w, t0);
         assert_eq!(s.page(), Some("CAMERA"));
@@ -788,11 +1059,11 @@ mod tests {
         cycle(&mut s, &w, t0);
         assert_eq!(s.page(), Some("MODEL"), "手の選択を守る");
         // 選んだ 3D が消えたら、次の候補(Plain)へ
-        s.model_ok = false;
+        give_model(&mut s, false);
         cycle(&mut s, &w, t0);
         assert_eq!(s.page(), Some("PLAIN"));
         // 3D が戻っても、手の選択(いまは Plain)のまま
-        s.model_ok = true;
+        give_model(&mut s, true);
         cycle(&mut s, &w, t0);
         assert_eq!(s.page(), Some("PLAIN"));
         // ジョブが替われば手の選択を捨て、先頭の候補へ
@@ -985,7 +1256,7 @@ mod tests {
             snap
         };
         let mut s = visible_screen(t0);
-        s.model_ok = true;
+        give_model(&mut s, true);
         cycle(&mut s, &world(printing("a.gcode", 1)), t0);
         assert_eq!(s.page(), Some("MODEL"), "手で選ぶ前は先頭の候補");
         assert_eq!(select(&mut s, t0), Outcome::Consumed);
@@ -1041,7 +1312,7 @@ mod tests {
             snap
         };
         let mut s = visible_screen(t0);
-        s.model_ok = true;
+        give_model(&mut s, true);
         cycle(&mut s, &world(printing(Some("a.gcode"), Some(1))), t0);
         assert_eq!(select(&mut s, t0), Outcome::Consumed);
         assert!(s.choice.manual);
@@ -1149,6 +1420,415 @@ mod tests {
             for (a, b) in [(0, 3), (3, 4), (3, 5), (3, 6), (1, 2)] {
                 assert_ne!(pics[a], pics[b], "{size:?} 行 {a} と {b} が同じ絵");
             }
+        }
+    }
+
+    // ---- 3D(T6) ----
+
+    use crate::printer::model3mf::{Bbox, LinkHandle, Mesh};
+
+    /// 試験用の 3D(三角形 1 つ。bbox の高さ 10)。`thumb` があれば、その色で塗った 40×30 のサムネイルつき。
+    fn model_3d(thumb: Option<[u8; 3]>, mesh: bool) -> Arc<ModelData> {
+        let mesh = mesh.then(|| Mesh {
+            vertices: vec![
+                0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 10.0, 0.0,
+                0.0, 1.0,
+            ],
+            bbox: Bbox {
+                min: [0.0, 0.0, 0.0],
+                max: [10.0, 10.0, 10.0],
+            },
+            triangles: 1,
+        });
+        let thumb = thumb.map(|c| {
+            let mut cv = Canvas::new(40, 30);
+            cv.clear(miharashi_render::canvas::rgba(c[0], c[1], c[2], 255));
+            cv.pixmap
+        });
+        Arc::new(ModelData::new(mesh, thumb).unwrap())
+    }
+
+    fn linked_screen(t0: Instant) -> (PrinterScreen, LinkHandle) {
+        let link = ModelLink::detached();
+        let handle = link.handle();
+        let mut s = PrinterScreen::new(STALE).with_model_link(link);
+        s.on_enter(t0);
+        s.set_presentation(true, false, true, t0);
+        (s, handle)
+    }
+
+    fn printing_world(t0: Instant, name: &str, id: i64) -> World {
+        let mut j = job(name, None);
+        j.task_id = Some(id);
+        world(online(t0, Some(j)))
+    }
+
+    /// AC9/AC11: いまのジョブのファイル名を 1 回だけ要求し、読めたものが候補 `Model` になる。ジョブが替われば前のモデルを
+    /// 捨てて要求し直し、ジョブが終われば取り下げる。印刷中でなくなれば(STALE)候補から外れるが、要求し直さない。
+    #[test]
+    fn the_job_name_is_requested_once_and_the_result_becomes_a_candidate() {
+        let t0 = Instant::now();
+        let sec = Duration::from_secs;
+        let (mut s, h) = linked_screen(t0);
+        assert!(h.idle());
+        let w = printing_world(t0, "a.gcode", 1);
+        cycle(&mut s, &w, t0);
+        assert_eq!(h.requests(), 1);
+        cycle(&mut s, &w, t0 + sec(1));
+        assert_eq!(h.requests(), 1, "同じファイル名では要求し直さない");
+        assert_eq!(s.cands, [CenterMode::Plain], "読み込み中は Plain");
+        // 読めた(サムネイルと 3D): 候補に Model が出て、先頭になる
+        h.deliver(Some(model_3d(Some([1, 2, 3]), true)));
+        cycle(&mut s, &w, t0 + sec(2));
+        assert_eq!(s.cands, [CenterMode::Model, CenterMode::Plain]);
+        assert_eq!(s.page(), Some("MODEL"));
+        assert_eq!(s.key_labels().select, Some("切替"));
+        // STALE(時間だけ進む): 印刷中ではないので候補は Plain だけ。モデルは持ったままで、要求し直さない
+        cycle(&mut s, &w, t0 + sec(STALE));
+        assert_eq!(s.cands, [CenterMode::Plain]);
+        assert_eq!(h.requests(), 1);
+        // ジョブが替わった: 前のモデルを捨てて、新しいファイル名を要求する
+        let w2 = printing_world(t0 + sec(STALE), "b.gcode", 2);
+        cycle(&mut s, &w2, t0 + sec(STALE + 1));
+        assert_eq!(h.requests(), 2);
+        assert!(s.model.is_none());
+        assert_eq!(s.cands, [CenterMode::Plain]);
+        // 読めなかった(None)なら Plain のまま
+        h.deliver(None);
+        cycle(&mut s, &w2, t0 + sec(STALE + 2));
+        assert_eq!(s.cands, [CenterMode::Plain]);
+        assert_eq!(s.page(), Some("PLAIN"));
+        // ジョブが終わった: 取り下げる
+        cycle(
+            &mut s,
+            &world(online(t0 + sec(STALE), None)),
+            t0 + sec(STALE + 3),
+        );
+        assert!(h.idle());
+        assert!(s.model.is_none());
+    }
+
+    /// `model_dir` が無ければ、スレッドも要求も作らない(状態ログの行も変えない)。
+    #[test]
+    fn without_a_model_dir_nothing_is_started_and_the_stats_line_is_unchanged() {
+        let t0 = Instant::now();
+        let s = PrinterScreen::new(STALE).with_model_dir("");
+        assert!(s.model_link.is_none());
+        assert_eq!(s.gl_live_objects(), None);
+        let (s, _) = linked_screen(t0);
+        assert_eq!(s.gl_live_objects(), Some(0));
+    }
+
+    /// `render_composite` の結果の種類(借用を返さないため)。
+    fn kind(s: &mut PrinterScreen, w: &World, c: &mut Canvas, covered: bool) -> &'static str {
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let mut ctx = RenderContext {
+            canvas: c,
+            text: &mut t,
+            world: w,
+            covered,
+            force_overlay: false,
+        };
+        match s.render_composite(&mut ctx) {
+            Composite::Gl(_) => "gl",
+            Composite::Canvas => "canvas",
+            _ => "other",
+        }
+    }
+
+    /// 画素(`Canvas` は premultiplied RGBA8)。
+    fn px(c: &Canvas, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * c.width() + x) * 4) as usize;
+        c.pixmap.data()[i..i + 4].try_into().unwrap()
+    }
+
+    /// 中央の枠の真ん中の画素。
+    fn frame_center(c: &Canvas) -> (u32, u32) {
+        let (x, y, w, h) = layout(c.width(), c.height()).framed().frame;
+        ((x + w / 2.0) as u32, (y + h / 2.0) as u32)
+    }
+
+    /// AC9: `Composite::Gl` を返すのは、Model を出していて・印刷中で・3D が読めていて・エラーのカードを開いていない
+    /// ときだけ。そのほか(サムネイルだけ・カードを開いている・GL が使えなくなった・Plain を選んだ・STALE)は下地だけ。
+    #[test]
+    fn gl_is_returned_only_while_the_3d_is_shown_and_the_error_card_is_closed() {
+        let t0 = Instant::now();
+        let w = printing_world(t0, "a.gcode", 1);
+        let mut c = Canvas::new(1920, 1080);
+        // 3D とサムネイル
+        let (mut s, h) = linked_screen(t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(Some([10, 200, 30]), true)));
+        cycle(&mut s, &w, t0);
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        assert!(s.scene_animating(), "見えていて点灯中で覆われていない");
+        // 覆われていても Gl は返す(メニューの下で絵が消えない)が、回転は止まる
+        s.set_presentation(true, true, true, t0);
+        assert_eq!(kind(&mut s, &w, &mut c, true), "gl");
+        assert!(!s.scene_animating());
+        s.set_presentation(true, false, true, t0);
+        // 手で Plain にすると、3D は出さない(下地はサムネイルでなく Plain)
+        select(&mut s, t0);
+        assert_eq!(s.page(), Some("PLAIN"));
+        assert_eq!(kind(&mut s, &w, &mut c, false), "canvas");
+        assert!(!s.scene_animating());
+        select(&mut s, t0);
+        assert_eq!(s.page(), Some("MODEL"));
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        // GL が使えなくなった(release された): 下地(サムネイル)だけ。3D は出さない
+        s.released.set(true);
+        cycle(&mut s, &w, t0);
+        assert_eq!(kind(&mut s, &w, &mut c, false), "canvas");
+        assert_eq!(
+            s.cands,
+            [CenterMode::Model, CenterMode::Plain],
+            "サムネイルは残る"
+        );
+        s.released.set(false);
+        // エラーのカードを開いている間は Gl を返さない。畳めば戻る
+        let mut err = printing_world(t0, "a.gcode", 1);
+        err = world(with_error((*err.printer.clone().unwrap()).clone(), 1));
+        cycle(&mut s, &err, t0);
+        assert!(s.open_card().is_some());
+        assert_eq!(kind(&mut s, &err, &mut c, false), "canvas");
+        assert!(!s.scene_animating());
+        assert_eq!(select(&mut s, t0), Outcome::Consumed, "たたむ");
+        cycle(&mut s, &err, t0);
+        assert_eq!(kind(&mut s, &err, &mut c, false), "gl");
+        // 消灯中・見えていないときは回転を止める
+        s.set_presentation(true, false, false, t0);
+        assert!(!s.scene_animating());
+        s.set_presentation(false, false, true, t0);
+        assert!(!s.scene_animating());
+        s.set_presentation(true, false, true, t0);
+        // STALE: 印刷中ではないので候補から外れ、下地だけ
+        cycle(&mut s, &w, t0 + Duration::from_secs(STALE));
+        assert_eq!(kind(&mut s, &w, &mut c, false), "canvas");
+        // サムネイルだけのモデル(3D なし)は、いつも下地だけ
+        let (mut s, h) = linked_screen(t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(Some([10, 200, 30]), false)));
+        cycle(&mut s, &w, t0);
+        assert_eq!(s.page(), Some("MODEL"));
+        assert_eq!(kind(&mut s, &w, &mut c, false), "canvas");
+        assert!(!s.scene_animating());
+    }
+
+    /// 下地: サムネイルがあれば中央の枠にサムネイルが出る(Gl を返すときも、CPU の `render` でも)。
+    /// サムネイルが無い 3D は、GL の経路では枠だけ、CPU の経路では元の案 2(Plain)。
+    #[test]
+    fn the_base_shows_the_thumbnail_and_falls_back_to_plain_without_gl() {
+        let t0 = Instant::now();
+        let w = printing_world(t0, "a.gcode", 1);
+        let green = [10, 200, 30, 255];
+        // サムネイルあり: GL の経路(Gl の下地)も CPU の経路も、枠の真ん中がサムネイルの色
+        let (mut s, h) = linked_screen(t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(Some([10, 200, 30]), true)));
+        cycle(&mut s, &w, t0);
+        let mut c = Canvas::new(1920, 1080);
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        let (x, y) = frame_center(&c);
+        assert_eq!(px(&c, x, y), green, "Gl の下地にサムネイル");
+        let mut c2 = Canvas::new(1920, 1080);
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        s.render(&mut RenderContext {
+            canvas: &mut c2,
+            text: &mut t,
+            world: &w,
+            covered: false,
+            force_overlay: false,
+        });
+        assert_eq!(px(&c2, x, y), green, "CPU の経路もサムネイル");
+        // サムネイルなしの 3D
+        let (mut s, h) = linked_screen(t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(None, true)));
+        cycle(&mut s, &w, t0);
+        assert_eq!(s.page(), Some("MODEL"));
+        let mut gl = Canvas::new(1920, 1080);
+        assert_eq!(kind(&mut s, &w, &mut gl, false), "gl");
+        assert_eq!(
+            px(&gl, x, y),
+            [10, 16, 26, 255],
+            "GL の経路: 枠(背景色)だけ。3D は GL が描く"
+        );
+        let mut cpu = Canvas::new(1920, 1080);
+        s.render(&mut RenderContext {
+            canvas: &mut cpu,
+            text: &mut t,
+            world: &w,
+            covered: false,
+            force_overlay: false,
+        });
+        // 基準: モデルを持たない画面を同じ時刻・同じ World で描いたもの
+        let mut base = visible_screen(t0);
+        cycle(&mut base, &w, t0);
+        let mut want = Canvas::new(1920, 1080);
+        base.render(&mut RenderContext {
+            canvas: &mut want,
+            text: &mut t,
+            world: &w,
+            covered: false,
+            force_overlay: false,
+        });
+        assert!(
+            cpu.pixmap.data() == want.pixmap.data(),
+            "CPU の経路は、モデルが無いときの Plain と同じ絵"
+        );
+    }
+
+    /// 3D を重ねている間は、下地の Canvas を 10 fps で描き直さない(同じ絵なら前回のまま)。
+    /// `invalidate`・Canvas を返した直後・描く値が変わったときは描き直す。
+    #[test]
+    fn the_base_canvas_is_not_repainted_every_frame_while_the_3d_runs() {
+        let t0 = Instant::now();
+        let w = printing_world(t0, "a.gcode", 1);
+        let (mut s, h) = linked_screen(t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(Some([10, 200, 30]), true)));
+        cycle(&mut s, &w, t0);
+        let mut c = Canvas::new(640, 360);
+        let mark = |c: &mut Canvas| c.pixmap.data_mut()[..4].copy_from_slice(&[1, 2, 3, 255]);
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        mark(&mut c);
+        for _ in 0..3 {
+            assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        }
+        assert_eq!(px(&c, 0, 0), [1, 2, 3, 255], "描き直していない");
+        // 全部を描き直させる(アラートの演出など)と、描き直す
+        s.invalidate();
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        assert_ne!(px(&c, 0, 0), [1, 2, 3, 255]);
+        // Canvas を返したフレーム(manager が位置をずらす・アラートを描く)のあとは、描き直す
+        mark(&mut c);
+        s.released.set(true);
+        assert_eq!(kind(&mut s, &w, &mut c, false), "canvas");
+        s.released.set(false);
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        assert_ne!(
+            px(&c, 0, 0),
+            [1, 2, 3, 255],
+            "Canvas のあとの Gl は描き直す"
+        );
+        // 描く値が変わった(進捗)ら描き直す
+        mark(&mut c);
+        let mut j = job("a.gcode", None);
+        j.progress = Some(77);
+        let mut p = online(t0, Some(j));
+        p.generation = 2;
+        let w2 = world(p);
+        cycle(&mut s, &w2, t0 + Duration::from_secs(2));
+        assert_eq!(kind(&mut s, &w2, &mut c, false), "gl");
+        assert_ne!(px(&c, 0, 0), [1, 2, 3, 255]);
+    }
+
+    /// 回転の時間は、見えていて点灯中で覆われていない間だけ進む。復帰でまとめて進まない。10 fps。
+    #[test]
+    fn the_rotation_clock_runs_only_while_shown_lit_and_uncovered() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let w = printing_world(t0, "a.gcode", 1);
+        let (mut s, h) = linked_screen(t0);
+        s.set_presentation(false, false, true, t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(Some([1, 2, 3]), true)));
+        cycle(&mut s, &w, at(10));
+        assert_eq!(s.active, Duration::ZERO, "見えていない間は進まない");
+        s.set_presentation(true, false, true, at(10));
+        cycle(&mut s, &w, at(12));
+        assert_eq!(s.active, Duration::from_secs(2));
+        s.set_presentation(true, true, true, at(13)); // 覆われた
+        cycle(&mut s, &w, at(50));
+        assert_eq!(s.active, Duration::from_secs(3));
+        s.set_presentation(true, false, false, at(50)); // 消灯
+        cycle(&mut s, &w, at(90));
+        assert_eq!(s.active, Duration::from_secs(3));
+        s.set_presentation(true, false, true, at(90)); // 復帰: 跳ばない
+        assert_eq!(s.active, Duration::from_secs(3));
+        cycle(&mut s, &w, at(91));
+        assert_eq!(s.active, Duration::from_secs(4));
+        assert_eq!(s.frame_interval(), Some(Duration::from_millis(100)));
+        assert!(!s.needs_gl(), "GL が無くても画面は出す");
+    }
+
+    /// GL が使えなくなったあと(`release`)、サムネイルが無い 3D は候補から外れ、サムネイルがある 3D は残る(ラベルは変わる)。
+    #[test]
+    fn after_gl_is_gone_a_3d_without_a_thumbnail_leaves_the_candidates() {
+        let t0 = Instant::now();
+        let w = printing_world(t0, "a.gcode", 1);
+        for (thumb, stays) in [(None, false), (Some([1, 2, 3]), true)] {
+            let (mut s, h) = linked_screen(t0);
+            cycle(&mut s, &w, t0);
+            h.deliver(Some(model_3d(thumb, true)));
+            cycle(&mut s, &w, t0);
+            assert_eq!(s.cands[0], CenterMode::Model);
+            s.released.set(true);
+            cycle(&mut s, &w, t0 + Duration::from_secs(1));
+            assert_eq!(s.cands[0] == CenterMode::Model, stays, "thumb={thumb:?}");
+        }
+    }
+
+    /// 印刷済みの割合と色: 全層が分からなければ全部を薄く(None)、色は給紙中のスロット(無ければ既定)。
+    #[test]
+    fn the_layer_ratio_and_the_color_come_from_the_job_and_the_loaded_slot() {
+        use crate::printer::report::{AceBox, AceSlot, Drying};
+        let t0 = Instant::now();
+        let mut snap = online(t0, Some(job("a.gcode", None)));
+        assert_eq!(layer_ratio(&snap), Some(0.1));
+        if let Some(j) = snap.state.job.as_mut() {
+            j.total_layers = Some(0);
+        }
+        assert_eq!(layer_ratio(&snap), None, "total_layers = 0 なら全部を薄く");
+        if let Some(j) = snap.state.job.as_mut() {
+            j.total_layers = Some(10);
+            j.curr_layer = Some(99);
+        }
+        assert_eq!(layer_ratio(&snap), Some(1.0), "超えても 1");
+        let slot = |index: u8, color: Option<[u8; 3]>, status: Option<u8>| AceSlot {
+            index,
+            material: None,
+            color,
+            status,
+        };
+        let ace = |loaded: Option<u8>, slots: Vec<AceSlot>| AceBox {
+            id: 0,
+            feed_code: None,
+            loaded_slot: loaded,
+            temp: None,
+            drying: Drying::default(),
+            slots,
+        };
+        assert_eq!(loaded_color(&snap), DEFAULT_COLOR, "箱が無い");
+        snap.state.ace = vec![ace(
+            Some(2),
+            vec![
+                slot(1, Some([9, 9, 9]), None),
+                slot(2, Some([1, 2, 3]), None),
+            ],
+        )];
+        assert_eq!(loaded_color(&snap), [1, 2, 3]);
+        snap.state.ace = vec![ace(None, vec![slot(0, Some([1, 2, 3]), None)])];
+        assert_eq!(loaded_color(&snap), DEFAULT_COLOR, "給紙中が無い");
+        snap.state.ace = vec![ace(Some(0), vec![slot(0, Some([0, 0, 0]), None)])];
+        assert_eq!(loaded_color(&snap), DEFAULT_COLOR, "黒(抜いた直後の値)");
+        snap.state.ace = vec![ace(Some(0), vec![slot(0, Some([1, 2, 3]), Some(7))])];
+        assert_eq!(loaded_color(&snap), DEFAULT_COLOR, "空のスロット");
+        snap.state.ace = vec![ace(Some(3), vec![slot(0, Some([1, 2, 3]), None)])];
+        assert_eq!(loaded_color(&snap), DEFAULT_COLOR, "スロットの情報が無い");
+    }
+
+    /// 3D の領域は、どちらの解像度でも中央の枠の内側に収まる(枠線を覆わない)。
+    #[test]
+    fn the_3d_region_stays_inside_the_center_frame_at_both_resolutions() {
+        for (w, h) in [(2560, 1080), (1920, 1080)] {
+            let r = model_region(w, h);
+            let (fx, fy, fw, fh) = layout(w, h).framed().frame;
+            assert!(r.w > 100 && r.h > 100, "{r:?}");
+            assert!(r.x as f32 > fx && r.y as f32 > fy, "{r:?}");
+            let (right, bottom) = ((r.x + r.w) as f32, (r.y + r.h) as f32);
+            assert!(right < fx + fw && bottom < fy + fh, "{r:?}");
+            assert!(r.x + r.w <= w && r.y + r.h <= h);
         }
     }
 }

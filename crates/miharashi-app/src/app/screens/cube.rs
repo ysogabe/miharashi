@@ -51,10 +51,10 @@ out vec4 o;
 void main() { o = vec4(v_col, 1.0); }
 ";
 
-type Mat4 = [f32; 16];
+pub(crate) type Mat4 = [f32; 16];
 
 /// 列優先の行列の積 `a * b`。
-fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
+pub(crate) fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
     let mut out = [0.0; 16];
     for c in 0..4 {
         for r in 0..4 {
@@ -65,7 +65,7 @@ fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
 }
 
 /// 縦長の領域(`aspect` < 1)では、視野角を幅に合わせて、立方体の角が左右で切れないようにする。
-fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+pub(crate) fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     let f = aspect.min(1.0) / (fovy / 2.0).tan();
     let mut m = [0.0; 16];
     m[0] = f / aspect;
@@ -76,13 +76,13 @@ fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     m
 }
 
-fn translate_z(z: f32) -> Mat4 {
+pub(crate) fn translate_z(z: f32) -> Mat4 {
     let mut m = IDENTITY;
     m[14] = z;
     m
 }
 
-fn rotate_x(a: f32) -> Mat4 {
+pub(crate) fn rotate_x(a: f32) -> Mat4 {
     let (s, c) = a.sin_cos();
     let mut m = IDENTITY;
     (m[5], m[6], m[9], m[10]) = (c, s, -s, c);
@@ -96,7 +96,7 @@ fn rotate_y(a: f32) -> Mat4 {
     m
 }
 
-const IDENTITY: Mat4 = [
+pub(crate) const IDENTITY: Mat4 = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 

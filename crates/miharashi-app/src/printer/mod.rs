@@ -11,6 +11,7 @@
 
 pub mod check;
 pub mod handshake;
+pub mod model3mf;
 pub mod mqtt;
 pub mod report;
 pub mod sample;
