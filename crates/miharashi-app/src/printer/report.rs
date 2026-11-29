@@ -606,7 +606,9 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     pub report: ReportType,
-    /// `info` で `data` がオブジェクトだったもの(「有効な `info`」。STALE の起点・状態が取れた印)
+    /// 「有効な `info`」(STALE の起点・状態が取れた印): `data` がオブジェクトで、`state`(文字列)・`project`
+    /// (null かオブジェクト)・`temp`(値が 1 つでも有効)の少なくとも 1 つが有効に読めたもの。空の `data` や、
+    /// 全部不正な `data` は有効としない
     pub valid_info: bool,
     /// `peripherie` の `camera == 1` か(届かなければ `None`)
     pub camera_present: Option<bool>,
@@ -705,7 +707,8 @@ fn parse_job(v: &Value, prev: Option<&Job>, r: &Redactor) -> Option<Job> {
     let state = text(o.get("state"), r, MAX_TEXT_CHARS);
     // 終わりの判定は、伏せる前の受信値を固定の列挙値にしたもので行う(伏せ字のあとの文字列では判定しない)
     let state_kind = match o.get("state") {
-        Some(Value::String(s)) => Some(JobState::from_raw(s)),
+        // 制御文字・ゼロ幅を除いた値(伏せる前)で変換する。表示の文字列と判定が食い違わない
+        Some(Value::String(s)) => Some(JobState::from_raw(&strip(s))),
         _ => None,
     };
     // 0 や不明な値は「前の値のまま」。ただし同じジョブで、前のジョブが終わっていない間だけ
@@ -1851,7 +1854,7 @@ mod tests {
         assert_eq!(rig.state.errors.len(), 1);
         rig.apply(job_report("finished", 1, "a.gcode.3mf"));
         assert_eq!(rig.state.job.as_ref().unwrap().end, Some(JobEnd::Finished));
-        // 空白・大文字は受信した値の段で畳む。途中に制御文字などが入った語は「その他」
+        // 空白・大文字は受信した値の段で畳む。制御文字・ゼロ幅は除いてから変換する(表示と判定が食い違わない)
         let kind = |state: &str| {
             let mut rig = Rig::new();
             rig.apply(job_report(state, 0, "x"));
@@ -1862,7 +1865,8 @@ mod tests {
         assert_eq!(kind("paused"), Some(JobState::Paused));
         assert_eq!(kind("stoped"), Some(JobState::Stopped));
         assert_eq!(kind("cancelled"), Some(JobState::Canceled));
-        assert_eq!(kind("fai\u{200b}led"), Some(JobState::Other));
+        assert_eq!(kind("fai\u{200b}led"), Some(JobState::Failed));
+        assert_eq!(kind("fai led"), Some(JobState::Other));
         assert_eq!(kind("done"), Some(JobState::Other));
         let mut rig = Rig::new();
         let mut v = info_sample();

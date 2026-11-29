@@ -261,7 +261,7 @@ fn check_broker(broker: &str, ip: Ipv4Addr) -> Result<(), LinkError> {
     }
     let (host, port) = match rest.rsplit_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().map_err(|_| LinkError::Unsupported)?),
-        // port の省略は 9883 とみなす: プロトコル資料(anycubic-lan 0.1.3 の §3.5)に「省略時は 9883」とある
+        // port の省略は 9883 とみなす: プロトコル資料の §3.5 に「省略時は 9883」とある
         None => (rest, BROKER_PORT),
     };
     if host != ip.to_string() || port != BROKER_PORT {
