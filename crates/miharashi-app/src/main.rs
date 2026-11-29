@@ -488,6 +488,8 @@ fn png_with(cli: Cli, open: &OpenGles) -> Result<(), String> {
         }
     }
     agent_png_fixtures(&out, size, &mut text)?;
+    // PRINTER 画面の見本(偽のデータ。状態の表の各行・中央の枠・全画面のアラート)
+    printer::sample::write_fixtures(&out, size, &mut text)?;
     // 3D だけの画面(試験用の場面)。GL が使えない(renderer = cpu や GPU なし)ときは案内の 1 枚になる
     let mut notice = scene_manager(&cfg, true, scene_check::Base::None, false);
     notice.render(&mut c);
@@ -500,7 +502,7 @@ fn png_with(cli: Cli, open: &OpenGles) -> Result<(), String> {
         vrm_gles_fixtures(check, &cfg, &cli, size, &out, fixture_wall())?;
     }
     println!(
-        "wrote {}/{{status,status-details,menu,photo,alert-quake,alert-disaster,trip-card,everyday-card,aircraft,aircraft-trail-short,aircraft-trail-long,aircraft-focus,aircraft-empty,room,room-offline,room-empty,refresh-glitch,refresh-return,scene-notice,agents-overview,agents-busy,agents-new-*,agents-changed-*,agents-stale,agents-empty,agents-multi-two,agents-multi-stale,agents-multi-four,daidai,daidai-working,daidai-milestone,daidai-making,daidai-empty}}.png ({}x{})",
+        "wrote {}/{{status,status-details,menu,photo,alert-quake,alert-disaster,trip-card,everyday-card,aircraft,aircraft-trail-short,aircraft-trail-long,aircraft-focus,aircraft-empty,room,room-offline,room-empty,refresh-glitch,refresh-return,scene-notice,agents-overview,agents-busy,agents-new-*,agents-changed-*,agents-stale,agents-empty,agents-multi-two,agents-multi-stale,agents-multi-four,daidai,daidai-working,daidai-milestone,daidai-making,daidai-empty,printer*,alert-printer}}.png ({}x{})",
         out.display(),
         size.0,
         size.1

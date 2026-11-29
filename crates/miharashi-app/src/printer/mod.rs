@@ -13,6 +13,8 @@ pub mod check;
 pub mod handshake;
 pub mod mqtt;
 pub mod report;
+pub mod sample;
+pub mod view;
 pub mod worker;
 
 use crate::screen::{Provider, World};
