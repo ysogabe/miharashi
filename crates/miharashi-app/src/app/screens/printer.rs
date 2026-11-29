@@ -514,10 +514,13 @@ impl PrinterScreen {
             }),
             // サムネイルが無い 3D は、GL の経路で、覆われていないときだけ枠(中身は GL が描く)。CPU の経路・
             // 覆われている間は、GL が描かないので空の枠を残さない(元の案 2)
-            None if three_d && self.gl_path && !self.covered => CenterView::Framed(FrameView {
-                label: "3D".to_string(),
-                content: FrameContent::Message(String::new()),
-            }),
+            // エラーのカードを開いている間も GL は描かないので、枠を残さず通常の表示に戻す
+            None if three_d && self.gl_path && !self.covered && self.open_card().is_none() => {
+                CenterView::Framed(FrameView {
+                    label: "3D".to_string(),
+                    content: FrameContent::Message(String::new()),
+                })
+            }
             None => CenterView::Plain,
         }
     }
@@ -1872,6 +1875,31 @@ mod tests {
 
     /// AC9: `Composite::Gl` を返すのは、Model を出していて・印刷中で・3D が読めていて・エラーのカードを開いていない
     /// ときだけ。そのほか(サムネイルだけ・カードを開いている・GL が使えなくなった・Plain を選んだ・STALE)は下地だけ。
+    /// サムネイルの無い 3D は、GL が描くので空の枠を出す。エラーのカードが開いたら GL は描かないので、枠を残さず
+    /// 通常の表示に戻る。畳めば枠が戻る。
+    #[test]
+    fn a_model_without_a_thumbnail_returns_to_plain_while_the_error_card_is_open() {
+        let t0 = Instant::now();
+        let w = printing_world(t0, "a.gcode", 1);
+        let mut c = Canvas::new(1920, 1080);
+        let (mut s, h) = linked_screen(t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(None, true)));
+        cycle(&mut s, &w, t0);
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        assert!(matches!(s.center_view(), CenterView::Framed(_)));
+        let mut err = printing_world(t0, "a.gcode", 1);
+        err = world(with_error((*err.printer.clone().unwrap()).clone(), 1));
+        cycle(&mut s, &err, t0);
+        assert!(s.open_card().is_some());
+        assert_eq!(kind(&mut s, &err, &mut c, false), "canvas");
+        assert!(matches!(s.center_view(), CenterView::Plain));
+        assert_eq!(select(&mut s, t0), Outcome::Consumed, "たたむ");
+        cycle(&mut s, &err, t0);
+        assert_eq!(kind(&mut s, &err, &mut c, false), "gl");
+        assert!(matches!(s.center_view(), CenterView::Framed(_)));
+    }
+
     #[test]
     fn gl_is_returned_only_while_the_3d_is_shown_and_the_error_card_is_closed() {
         let t0 = Instant::now();
