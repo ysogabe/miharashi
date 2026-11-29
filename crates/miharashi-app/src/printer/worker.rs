@@ -575,8 +575,11 @@ impl Collector {
                 self.first_info_at = Some(now);
             }
         }
-        if a.remain_read {
-            self.remain_at = Some(now);
+        // 終了予定の基準は、残り時間の値と揃える: `project` を読めた `info` は、有効な残り時間があれば
+        // その時刻に、無ければ(ジョブが無い・`remain_time` が読めない)基準も捨てる。`project` を
+        // 読めなかったレポート(温度など)は動かさない
+        if a.project_read {
+            self.remain_at = a.remain_read.then_some(now);
         }
         if let Some(c) = a.camera_present {
             self.camera_present = c;

@@ -1590,8 +1590,9 @@ fn a_resubscribe_after_a_first_failure_waits_for_the_first_info() {
     ));
 }
 
-/// 終了予定の基準(`remain_at`)は、有効な `remain_time` を持つ `info` が届いたときだけ更新する。
-/// 温度などほかのレポート・`remain_time` の無い `info` では動かさず、panic のあとの復元でも戻る。
+/// 終了予定の基準(`remain_at`)は、残り時間の値と揃える。有効な `remain_time` を持つ `info` で更新し、
+/// `project` を読めて残り時間が無い `info`(`remain_time` なし・`project` が null)では捨てる。
+/// 温度などほかのレポートでは動かさず、panic のあとの復元でも戻る。
 #[test]
 fn the_remain_time_stamp_moves_only_with_a_valid_remain_time() {
     let mut c = collector_with_secrets();
@@ -1611,17 +1612,33 @@ fn the_remain_time_stamp_moves_only_with_a_valid_remain_time() {
     // 温度だけのレポートでは動かさない
     at(&mut c, tempature_report(200), t1 + Duration::from_secs(10));
     assert_eq!(c.remain_at, Some(t1));
-    // `remain_time` が無い(読めない)`info` でも動かさない(残り時間も無くなり、終了予定は出ない)
+    // `remain_time` が無い(読めない)`info` は、残り時間と一緒に基準も捨てる(古い基準に新しい値が
+    // 乗って、終了予定が出続けることがない)
     let mut no_remain = info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3");
     no_remain["data"]["project"]
         .as_object_mut()
         .unwrap()
         .remove("remain_time");
     at(&mut c, no_remain, t1 + Duration::from_secs(20));
-    assert_eq!(c.remain_at, Some(t1));
+    assert_eq!(c.remain_at, None);
     assert_eq!(c.state.job.as_ref().unwrap().remain_time_min, None);
+    // 温度だけのレポートでは、基準が無いままも動かさない
+    at(&mut c, tempature_report(200), t1 + Duration::from_secs(25));
+    assert_eq!(c.remain_at, None);
     // 新しい値で更新する
     let t2 = t1 + Duration::from_secs(30);
+    at(
+        &mut c,
+        info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),
+        t2,
+    );
+    assert_eq!(c.remain_at, Some(t2));
+    // ジョブが無くなった(`project` が null)`info` でも基準を捨てる
+    let mut idle = info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3");
+    idle["data"]["project"] = Value::Null;
+    at(&mut c, idle, t2 + Duration::from_secs(1));
+    assert_eq!(c.remain_at, None);
+    assert!(c.state.job.is_none());
     at(
         &mut c,
         info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),

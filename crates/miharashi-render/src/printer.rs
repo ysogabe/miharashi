@@ -398,21 +398,24 @@ pub fn alert_card_rect(w: u32, h: u32) -> Rect {
 
 // ---- 文字を枠に収める(純粋) ----
 
-/// `0..=max` のうち、`fits(n)` が真になる最大の `n`(`fits` は `n` が増えると偽になる向き。`fits(0)` は
-/// 呼ばずに真とみなす)。二分探索なので、`measure` は文字数の対数回で済む(1 秒ごとの再描画で、
-/// 一文字ずつ測り直さない)。
+/// `0..=max` のうち、`fits(n)` が真になる最大の `n`(上から順に確かめる。`fits(0)` は呼ばずに真と
+/// みなす)。`n` が増えても幅が増えるとは限らない(アラビア文字の `ل` + `ا` は合字で縮む)ので、
+/// 二分探索にはしない。測り直しは `TextEngine::cached_cut` で避ける。
 pub fn largest_fit(max: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
-    let (mut lo, mut hi) = (0, max);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if fits(mid) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
+    (1..=max).rev().find(|&n| fits(n)).unwrap_or(0)
 }
+
+/// 先頭から `fits(1)`, `fits(2)`, … と確かめ、最初に外れる手前までの `n`(`max` まで)。
+fn leading_fit(max: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let mut n = 0;
+    while n < max && fits(n + 1) {
+        n += 1;
+    }
+    n
+}
+
+const CUT_ELLIPSIS: u8 = 1;
+const CUT_LINE: u8 = 2;
 
 /// 幅 `max_w` に収まるまで、末尾を「…」で切る(文字の大きさは変えない)。
 pub fn ellipsize(t: &mut TextEngine, text: &str, size: f32, max_w: f32) -> String {
@@ -420,11 +423,19 @@ pub fn ellipsize(t: &mut TextEngine, text: &str, size: f32, max_w: f32) -> Strin
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
-    let n = largest_fit(chars.len().saturating_sub(1), |n| {
-        let s: String = chars[..n].iter().collect::<String>() + "…";
-        t.measure(&s, size) <= max_w
-    });
+    let n = ellipsis_len(t, &chars, size, max_w);
     chars[..n].iter().collect::<String>() + "…"
+}
+
+/// 末尾を「…」に替えて収まる最大の文字数(全文は収まらない前提)。`status::fit` と共通。
+pub(crate) fn ellipsis_len(t: &mut TextEngine, chars: &[char], size: f32, max_w: f32) -> usize {
+    let text: String = chars.iter().collect();
+    t.cached_cut(CUT_ELLIPSIS, &text, size, max_w, |t| {
+        largest_fit(chars.len().saturating_sub(1), |n| {
+            let s: String = chars[..n].iter().collect::<String>() + "…";
+            t.measure(&s, size) <= max_w
+        })
+    })
 }
 
 /// 行頭に置かない字(句読点・閉じ括弧・小さい字の一部)。
@@ -445,9 +456,12 @@ pub fn wrap_ellipsis(
     let mut i = 0;
     while i < chars.len() && lines.len() < max_lines {
         let last = lines.len() + 1 == max_lines;
-        let n = largest_fit(chars.len() - i, |n| {
-            let cand: String = chars[i..i + n].iter().collect();
-            t.measure(&cand, size) <= max_w
+        let rest: String = chars[i..].iter().collect();
+        let n = t.cached_cut(CUT_LINE, &rest, size, max_w, |t| {
+            leading_fit(chars.len() - i, |n| {
+                let cand: String = chars[i..i + n].iter().collect();
+                t.measure(&cand, size) <= max_w
+            })
         });
         let mut n = n.max(1);
         // 行頭に来てはいけない字(句読点・閉じ括弧)は、前の字ごと次の行へ送る
@@ -1817,35 +1831,101 @@ mod tests {
         }
     }
 
-    /// 二分探索の結果が、一文字ずつ測る素朴な方法と同じ。
+    /// 末尾から一文字ずつ測る素朴な方法(前の版)。
+    fn naive_ellipsize(t: &mut TextEngine, text: &str, size: f32, max_w: f32) -> String {
+        if t.measure(text, size) <= max_w {
+            return text.to_string();
+        }
+        let mut chars: Vec<char> = text.chars().collect();
+        while !chars.is_empty() {
+            chars.pop();
+            let s = chars.iter().collect::<String>() + "…";
+            if t.measure(&s, size) <= max_w {
+                return s;
+            }
+        }
+        "…".to_string()
+    }
+
+    /// 先頭から一文字ずつ測る素朴な折り返し(前の版)。
+    fn naive_wrap(
+        t: &mut TextEngine,
+        text: &str,
+        size: f32,
+        max_w: f32,
+        max_lines: usize,
+    ) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut lines: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() && lines.len() < max_lines {
+            let last = lines.len() + 1 == max_lines;
+            let mut n = 0;
+            while i + n < chars.len() {
+                let cand: String = chars[i..=i + n].iter().collect();
+                if t.measure(&cand, size) > max_w {
+                    break;
+                }
+                n += 1;
+            }
+            let mut n = n.max(1);
+            while n > 1 && i + n < chars.len() && no_line_start(chars[i + n]) {
+                n -= 1;
+            }
+            let mut line: String = chars[i..(i + n).min(chars.len())].iter().collect();
+            i += n;
+            if last && i < chars.len() {
+                let rest: String = chars[i - n..].iter().collect();
+                line = naive_ellipsize(t, &rest, size, max_w);
+                i = chars.len();
+            }
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// 切り詰め・折り返しの結果が、一文字ずつ測る素朴な方法と常に同じ。合字(アラビア文字の
+    /// `ل` + `ا` は 1 つに縮む)で「文字を足すと幅が増える」が崩れても変わらない。
     #[test]
-    fn bisected_text_fitting_matches_the_naive_scan() {
+    fn text_fitting_matches_the_naive_scan_even_when_ligatures_shrink_the_width() {
         let mut t = text();
         let size = 30.0;
-        let text_in = "長い日本語のファイル名の例_PETG_0.2mm.gcode、あいうえお。";
-        let chars: Vec<char> = text_in.chars().collect();
-        for max_w in [1.0, 40.0, 120.0, 333.0, 800.0, 5000.0] {
-            let naive = {
-                if t.measure(text_in, size) <= max_w {
-                    text_in.to_string()
-                } else {
-                    let mut out = "…".to_string();
-                    for n in (0..chars.len()).rev() {
-                        let s: String = chars[..n].iter().collect::<String>() + "…";
-                        if t.measure(&s, size) <= max_w {
-                            out = s;
-                            break;
-                        }
-                    }
-                    out
+        let inputs = [
+            "長い日本語のファイル名の例_PETG_0.2mm.gcode、あいうえお。",
+            "لا_PETG_0.2mm.gcode",
+            "لالالالا abc لا",
+        ];
+        // 合字の前提: 「ل…」より「لا…」のほうが狭い
+        assert!(t.measure("لا…", size) < t.measure("ل…", size));
+        let mut ligature_hit = false;
+        for text_in in inputs {
+            for step in 0..400 {
+                let max_w = 1.0 + step as f32 * 2.0;
+                let naive = naive_ellipsize(&mut t, text_in, size, max_w);
+                let got = ellipsize(&mut t, text_in, size, max_w);
+                assert_eq!(got, naive, "{text_in} {max_w}");
+                // 2 回目(覚えた結果)も同じ
+                assert_eq!(ellipsize(&mut t, text_in, size, max_w), naive);
+                ligature_hit |= got == "لا…";
+                for lines in [1, 2, 3] {
+                    assert_eq!(
+                        wrap_ellipsis(&mut t, text_in, size, max_w, lines),
+                        naive_wrap(&mut t, text_in, size, max_w, lines),
+                        "{text_in} {max_w} {lines}"
+                    );
                 }
-            };
-            assert_eq!(ellipsize(&mut t, text_in, size, max_w), naive, "{max_w}");
+            }
         }
+        assert!(ligature_hit, "「ل」だけでは入らず「لا」なら入る幅を通る");
         assert_eq!(largest_fit(0, |_| false), 0);
         assert_eq!(largest_fit(10, |n| n <= 6), 6);
         assert_eq!(largest_fit(10, |_| true), 10);
         assert_eq!(largest_fit(10, |_| false), 0);
+        // 単調でない(1 だけ外れる)ときも、上から見て最初に収まる長さ
+        assert_eq!(largest_fit(5, |n| n != 1 && n != 5 && n != 4), 3);
+        assert_eq!(largest_fit(3, |n| n == 2), 2);
+        assert_eq!(leading_fit(5, |n| n <= 3 || n == 5), 3);
+        assert_eq!(leading_fit(0, |_| true), 0);
     }
 
     fn job(name: &str) -> JobView {

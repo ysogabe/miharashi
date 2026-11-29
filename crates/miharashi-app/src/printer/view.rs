@@ -97,12 +97,16 @@ fn series(h: &TempHistory, now: Instant) -> TempSeries {
         let mut last: Option<f32> = None;
         let mut out = Vec::new();
         for s in h.iter() {
+            // 描く時刻より後の点(未来)は、期間の外として捨てる(0 秒前に丸めて混ぜない)
+            let Some(ago) = now.checked_duration_since(s.at) else {
+                continue;
+            };
             if let Some(v) = pick(s) {
                 last = Some(v as f32);
             }
             if let Some(value) = last {
                 out.push(TempPoint {
-                    ago_secs: now.saturating_duration_since(s.at).as_secs_f32(),
+                    ago_secs: ago.as_secs_f32(),
                     value,
                 });
             }
@@ -549,6 +553,28 @@ mod tests {
         };
         assert_eq!(ages(&later), [360.0, 350.0, 80.0]);
         assert!(view(&s, &c).temps.bed.is_empty());
+    }
+
+    /// 描く時刻より後の点(時計が戻った・先の時刻の点)は、0 秒前に丸めず、系列から除く。
+    #[test]
+    fn temperature_points_in_the_future_are_dropped() {
+        let c = clock();
+        let mut s = online(&c, None);
+        for (ago, v) in [(20i64, 100), (0, 101), (-5, 150), (-1, 160)] {
+            let at = if ago >= 0 {
+                c.now - Duration::from_secs(ago as u64)
+            } else {
+                c.now + Duration::from_secs(-ago as u64)
+            };
+            s.temps.push(TempSample {
+                at,
+                nozzle: Some(v),
+                bed: None,
+            });
+        }
+        let t = view(&s, &c).temps;
+        let got: Vec<(f32, f32)> = t.nozzle.iter().map(|p| (p.ago_secs, p.value)).collect();
+        assert_eq!(got, [(20.0, 100.0), (0.0, 101.0)]);
     }
 
     #[test]

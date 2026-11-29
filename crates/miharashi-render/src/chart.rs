@@ -66,7 +66,7 @@ pub fn line_chart_ex(
         .fold(0.0, f32::max);
     let max = scale.resolve(peak);
     let legend: Vec<(&str, [u8; 4])> = series.iter().map(|s| (s.name, s.color)).collect();
-    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, max, unit);
+    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, (0.0, max), unit);
     if series.iter().all(|s| s.data.len() < 2) {
         no_data(c, t, (px, py, pw, ph));
     }
@@ -108,7 +108,7 @@ fn frame(
     (x, y, w, h): Rect,
     title: &str,
     legend: &[(&str, [u8; 4])],
-    max: f32,
+    (lo, max): (f32, f32),
     unit: &str,
 ) -> Rect {
     c.fill_rect(x, y, w, h, rgba(16, 24, 36, 255));
@@ -136,11 +136,12 @@ fn frame(
     }
 
     let (px, py, pw, ph) = (x + 84.0, y + 56.0, w - 108.0, h - 80.0);
-    for i in 0..=4 {
-        let gy = py + ph * i as f32 / 4.0;
+    let ticks = axis_ticks(lo, max);
+    let small = max < 10.0;
+    for v in ticks {
+        let gy = py + ph * (1.0 - (v - lo) / (max - lo));
         c.hline(px, gy, pw, rgba(50, 66, 86, 255));
-        let v = max * (4 - i) as f32 / 4.0;
-        let label = if max < 10.0 {
+        let label = if small {
             format!("{v:.1}{unit}")
         } else {
             format!("{v:.0}{unit}")
@@ -148,6 +149,33 @@ fn frame(
         t.draw_right(c, &label, px - 8.0, gy - 11.0, 18.0, [130, 150, 170, 255]);
     }
     (px, py, pw, ph)
+}
+
+/// 縦軸の目盛り(下から上へ)。`lo` が 0 なら 0..=max を 4 等分(従来どおり)。負の下限(`lo < 0`)
+/// があれば、同じ間隔(`max / 4`)で下へ伸ばし、0 も目盛りの上に載せる。
+fn axis_ticks(lo: f32, max: f32) -> Vec<f32> {
+    if lo >= 0.0 || max <= 0.0 {
+        return (0..=4).map(|i| max * i as f32 / 4.0).collect();
+    }
+    let step = max / 4.0;
+    let below = (-lo / step).round() as i32;
+    (-below..=4)
+        .map(|i| {
+            let v = step * i as f32;
+            if v.abs() < step * 1e-3 { 0.0 } else { v }
+        })
+        .collect()
+}
+
+/// 縦軸の下限。値に負があれば(`min_v < 0`)、目盛りの間隔(`max / 4`)の整数倍で切り下げる
+/// (最大 4 目盛り分まで)。負が無ければ 0。
+fn axis_lo(min_v: f32, max: f32) -> f32 {
+    if min_v >= 0.0 || max <= 0.0 || !max.is_finite() {
+        return 0.0;
+    }
+    let step = max / 4.0;
+    let k = ((-min_v / step) - 1e-4).ceil().clamp(1.0, 4.0);
+    -k * step
 }
 
 /// プロット領域の中央に "--"。
@@ -176,9 +204,10 @@ pub struct TimedSeries<'a> {
 }
 
 /// 時間軸に並べた折れ線グラフ。全系列で共通の横軸(右端が今、左端が `window_secs` 秒前)を使い、
-/// 期間の外・有限でない点は捨てる。隣り合う点の間が `gap_secs` を超えて空いていれば(取得できなかった
-/// 区間)、そこで線を切る(欠測を詰めない)。1 点だけで孤立した点は小さな丸で描く。
-/// 縦軸と枠は `line_chart_ex` と同じ。有効な点が 2 つ以上つながった線が 1 本も無ければ "--" を出す。
+/// 期間の外(古すぎる点・未来の点)・有限でない点は捨てる。隣り合う点の間が `gap_secs` を超えて空いて
+/// いれば(取得できなかった区間)、そこで線を切る(欠測を詰めない)。1 点だけで孤立した点は小さな丸で
+/// 描く。縦軸と枠は `line_chart_ex` と同じで、0 始まり(値に負があれば、目盛りの間隔の整数倍だけ
+/// 下限を下げ、目盛りと点の座標の両方に反映する)。有効な点が 2 つ以上つながった線が 1 本も無ければ "--" を出す。
 #[allow(clippy::too_many_arguments)]
 pub fn timed_chart(
     c: &mut Canvas,
@@ -202,8 +231,16 @@ pub fn timed_chart(
         .map(|p| p.1)
         .fold(0.0, f32::max);
     let max = scale.resolve(peak);
+    // 負の温度(レポートは -50°C まで受ける)があれば、縦軸の下限を下げる(無ければ 0 始まり)
+    let lowest = runs
+        .iter()
+        .flatten()
+        .flatten()
+        .map(|p| p.1)
+        .fold(0.0, f32::min);
+    let lo = axis_lo(lowest, max);
     let legend: Vec<(&str, [u8; 4])> = series.iter().map(|s| (s.name, s.color)).collect();
-    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, max, unit);
+    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, (lo, max), unit);
     if runs.iter().flatten().all(|r| r.len() < 2) {
         no_data(c, t, (px, py, pw, ph));
     }
@@ -214,7 +251,7 @@ pub fn timed_chart(
                 .map(|&(ago, v)| {
                     (
                         px + pw * (1.0 - ago / window_secs),
-                        py + ph * (1.0 - (v / max).clamp(0.0, 1.0)),
+                        py + ph * (1.0 - ((v - lo) / (max - lo)).clamp(0.0, 1.0)),
                     )
                 })
                 .collect();
@@ -229,16 +266,16 @@ pub fn timed_chart(
     }
 }
 
-/// 期間内の有限な点だけを残し、`gap_secs` を超えて空いたところで連なりを分ける。
+/// 期間内(`0..=window_secs`。未来の点も捨てる)の有限な点だけを残し、`gap_secs` を超えて空いた
+/// ところで連なりを分ける。
 /// 戻りの点は (秒前, 値) のまま(`0..=window_secs` の範囲)。
 pub fn split_runs(points: &[(f32, f32)], window_secs: f32, gap_secs: f32) -> Vec<Vec<(f32, f32)>> {
     let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
     let mut prev: Option<f32> = None;
     for &(ago, v) in points {
-        if !ago.is_finite() || !v.is_finite() || ago > window_secs {
+        if !ago.is_finite() || !v.is_finite() || !(0.0..=window_secs).contains(&ago) {
             continue;
         }
-        let ago = ago.max(0.0);
         let cut = prev.is_none_or(|p| (p - ago).abs() > gap_secs);
         if cut {
             runs.push(Vec::new());
@@ -279,6 +316,13 @@ mod tests {
         let runs = split_runs(&[(100.0, 1.0), (60.0, 2.0), (19.0, 3.0)], w, 40.0);
         assert_eq!(runs.len(), 2);
         assert!(split_runs(&[], w, 40.0).is_empty());
+        // 未来の点(秒前が負)も期間外として捨てる。ちょうど 0 は残す
+        let runs = split_runs(
+            &[(30.0, 1.0), (0.0, 2.0), (-5.0, 3.0), (-1.0, 4.0)],
+            w,
+            40.0,
+        );
+        assert_eq!(runs, [vec![(30.0, 1.0), (0.0, 2.0)]]);
     }
 
     fn px(c: &Canvas, x: f32, y: f32) -> [u8; 4] {
@@ -342,5 +386,60 @@ mod tests {
         let c = draw(&old);
         assert_ne!(px(&c, at(1795.0), row)[0], 255);
         assert_eq!(px(&c, at(995.0), row)[0], 255);
+    }
+
+    /// 負の値があるとき、縦軸の下限を下げる(目盛りと点の両方に反映)。負が無ければ 0 始まりのまま。
+    #[test]
+    fn timed_chart_extends_the_axis_below_zero_for_negative_values() {
+        assert_eq!(axis_lo(0.0, 100.0), 0.0);
+        assert_eq!(axis_lo(5.0, 100.0), 0.0);
+        assert_eq!(axis_lo(-10.0, 100.0), -25.0);
+        assert_eq!(axis_lo(-25.0, 100.0), -25.0);
+        assert_eq!(axis_lo(-26.0, 100.0), -50.0);
+        assert_eq!(axis_lo(-1e6, 100.0), -100.0);
+        assert_eq!(axis_ticks(0.0, 100.0), [0.0, 25.0, 50.0, 75.0, 100.0]);
+        let ticks = axis_ticks(-25.0, 100.0);
+        assert_eq!(ticks, [-25.0, 0.0, 25.0, 50.0, 75.0, 100.0]);
+
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let (w, h) = (700.0, 300.0);
+        let mut draw = |v: f32| {
+            let mut c = Canvas::new(w as u32, h as u32);
+            c.clear(rgba(0, 0, 0, 255));
+            let pts: Vec<(f32, f32)> = (0..180).map(|i| (1790.0 - i as f32 * 10.0, v)).collect();
+            let s = [TimedSeries {
+                name: "a",
+                points: &pts,
+                color: [255, 0, 0, 255],
+            }];
+            timed_chart(
+                &mut c,
+                &mut t,
+                (0.0, 0.0, w, h),
+                "t",
+                &s,
+                1800.0,
+                40.0,
+                Scale::Fixed(100.0),
+                "",
+            );
+            c
+        };
+        let (px0, pw, py0, ph) = (84.0, w - 108.0, 56.0, h - 80.0);
+        let mid = px0 + pw * 0.5;
+        // 0 と -10: -10 のときは下限が -25 に下がり、-10 の線は底(-25)より上の 0.12 の高さにある
+        let neg = draw(-10.0);
+        let row = py0 + ph * (1.0 - 15.0 / 125.0);
+        assert_eq!(
+            px(&neg, mid, row)[0],
+            255,
+            "-10 は 0 より下の目盛りの間に描く"
+        );
+        assert_ne!(px(&neg, mid, py0 + ph - 2.0)[0], 255);
+        let zero = draw(0.0);
+        let row0 = py0 + ph; // 負が無いので 0 は底
+        assert_eq!(px(&zero, mid, row0 - 1.0)[0], 255);
+        // 同じ 0 始まりのままなら、0 の線と -10 の線は違う絵になる
+        assert_ne!(neg.pixmap.data(), zero.pixmap.data());
     }
 }

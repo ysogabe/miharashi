@@ -111,12 +111,9 @@ pub(crate) fn fit(t: &mut TextEngine, text: &str, size: f32, max_w: f32) -> (Str
     if t.measure(text, small) <= max_w {
         return (text.to_string(), small);
     }
-    // 末尾を「…」に替えて収まる最大の長さを二分探索する(一文字ずつ測り直さない)
+    // 末尾を「…」に替えて収まる最大の長さ(上から順に確かめる。結果は覚えて、毎秒は測り直さない)
     let chars: Vec<char> = text.chars().collect();
-    let n = crate::printer::largest_fit(chars.len().saturating_sub(1), |n| {
-        let s: String = chars[..n].iter().collect::<String>() + "…";
-        t.measure(&s, small) <= max_w
-    });
+    let n = crate::printer::ellipsis_len(t, &chars, small, max_w);
     (chars[..n].iter().collect::<String>() + "…", small)
 }
 
@@ -737,4 +734,51 @@ fn details(c: &mut Canvas, t: &mut TextEngine, s: &Snapshot) {
     }
 
     footer(c, t, "5: 概要    4/6: 画面の切替    0: メニュー", None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 前の版(末尾から一文字ずつ探す)。
+    fn naive_fit(t: &mut TextEngine, text: &str, size: f32, max_w: f32) -> (String, f32) {
+        let w = t.measure(text, size);
+        if w <= max_w {
+            return (text.to_string(), size);
+        }
+        let small = (size * max_w / w).max(size * 0.65);
+        if t.measure(text, small) <= max_w {
+            return (text.to_string(), small);
+        }
+        let mut chars: Vec<char> = text.chars().collect();
+        while chars.len() > 1 {
+            chars.pop();
+            let s: String = chars.iter().collect::<String>() + "…";
+            if t.measure(&s, small) <= max_w {
+                return (s, small);
+            }
+        }
+        ("…".to_string(), small)
+    }
+
+    /// 合字(アラビア文字の `ل` + `ا` は 1 つに縮む)で「文字を足すと幅が増える」が崩れても、
+    /// GPU のプロセス名の切り詰めは前の版と同じ(`لا…` まで出る)。
+    #[test]
+    fn fit_matches_the_naive_scan_even_when_ligatures_shrink_the_width() {
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let size = 34.0;
+        let mut ligature_hit = false;
+        for text in ["لا_python3.11", "لالالالا abc", "python3 — 長いプロセス名"]
+        {
+            for step in 0..300 {
+                let max_w = 20.0 + step as f32 * 1.5;
+                let naive = naive_fit(&mut t, text, size, max_w);
+                let got = fit(&mut t, text, size, max_w);
+                assert_eq!(got, naive, "{text} {max_w}");
+                assert_eq!(fit(&mut t, text, size, max_w), naive, "2 回目も同じ");
+                ligature_hit |= got.0 == "لا…";
+            }
+        }
+        assert!(ligature_hit, "「ل」だけでは入らず「لا」なら入る幅を通る");
+    }
 }

@@ -1,13 +1,19 @@
 use crate::Canvas;
 use cosmic_text::fontdb;
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
+use std::collections::HashMap;
 
 pub struct TextEngine {
     fonts: FontSystem,
     swash: SwashCache,
     family: String,
     weight: u16,
+    /// 「文字を枠に収める」探索の結果(`cached_cut`)
+    cuts: HashMap<(u8, String, u32, u32), usize>,
 }
+
+/// `cached_cut` が覚えておく件数の上限(超えたら捨てて作り直す)。
+const CUT_CACHE_MAX: usize = 512;
 
 impl TextEngine {
     /// `family` は日本語対応フォント名(例: "Noto Sans CJK JP")。
@@ -17,6 +23,7 @@ impl TextEngine {
             swash: SwashCache::new(),
             family: family.to_string(),
             weight: Weight::NORMAL.0,
+            cuts: HashMap::new(),
         }
     }
 
@@ -36,6 +43,7 @@ impl TextEngine {
             swash: SwashCache::new(),
             family: family.to_string(),
             weight: Weight::NORMAL.0,
+            cuts: HashMap::new(),
         })
     }
 
@@ -53,6 +61,29 @@ impl TextEngine {
     pub fn measure(&mut self, text: &str, size: f32) -> f32 {
         let buf = self.buffer(text, size);
         buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
+    }
+
+    /// 原文・文字の大きさ・幅(と呼び分けの `kind`)が同じ探索は、結果を覚えて測り直さない
+    /// (1 秒ごとの再描画で、同じ文字列を一文字ずつ測り直さないため)。探索そのものは `compute`
+    /// が素朴にやる。フォントと太さはこの `TextEngine` で決まっているので、キーに含めなくてよい。
+    pub fn cached_cut(
+        &mut self,
+        kind: u8,
+        text: &str,
+        size: f32,
+        max_w: f32,
+        compute: impl FnOnce(&mut Self) -> usize,
+    ) -> usize {
+        let key = (kind, text.to_string(), size.to_bits(), max_w.to_bits());
+        if let Some(&n) = self.cuts.get(&key) {
+            return n;
+        }
+        let n = compute(self);
+        if self.cuts.len() >= CUT_CACHE_MAX {
+            self.cuts.clear();
+        }
+        self.cuts.insert(key, n);
+        n
     }
 
     /// (x, y) を左上として描画。color は straight RGBA。
