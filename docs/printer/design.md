@@ -130,7 +130,10 @@ pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrenc
 - ジョブの終わりの判定(POC-009 §3.2): `state` が `finished` / `stopped` / `stoped` / `failed` / `canceled` / `cancelled`、または `print_status` が 2 / 3。`project = null` はジョブなし。`print_status` が 0 や不明なら前の値のまま
 - 3 つを分けて持つ: **つながり**(`Link`)、**値の鮮度**(最後の `info` からの時間)、**確かめられているエラー**(`Online` で STALE でない間に開いているもの)
 - **印刷中** = `Online` で STALE でなく、`job` があって終わっていない
-- 新しくつながり直したら、worker は開いているエラーを全部「未確認」にし、つながり直したあとのレポートで確かめ直す(`code` が 0 / 200 以外で届けば確かめられたエラーとして同じ発生番号のまま戻る。最初の `info` で何も無ければ閉じる)
+- 新しくつながり直したら、worker は開いているエラーを全部「未確認」にし、つながり直したあとのレポートで発生元ごとに確かめ直す。同じ元・同じコードで届けば、確かめられたエラーとして同じ発生番号のまま戻る。閉じる根拠は発生元ごとに決める
+  - `info`・`tempature`・`multiColorBox`・`print` 由来: その種類で `code` を読めたレポートが 0 / 200 なら閉じる
+  - ジョブの失敗: `project` を読めた `info`(`null`、または読める項目のあるオブジェクト)で閉じる
+  - ACE の給紙: 箱を 1 つ以上読めた `getInfo` の返事だけで閉じる(部分更新では閉じない)。この接続で `feed_status.code` が届いていない箱の古い値では確かめない
 
 ### 状態ごとの表示と巡回
 
