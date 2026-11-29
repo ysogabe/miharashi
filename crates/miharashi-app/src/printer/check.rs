@@ -1,9 +1,16 @@
-//! `miharashi printer-check [--config FILE] [--seconds N]`: 設定の host につなぎ、N 秒(既定 40)の間に受けた
-//! レポートの要約を出す確認用のサブコマンド(R12)。
+//! `miharashi printer-check [--config FILE] [--seconds N]`: 設定の host につなぎ、受けたレポートの要約を出す
+//! **短い疎通確認**のサブコマンド(R12)。長く見張るものではない。
 //!
-//! 成功は**有効な `info` を受けたこと**(購読できただけでは成功にしない)。期限内に `info` が来なければ `Timeout`、
-//! つながらなければ `LinkError` の種類を出して終了コード 1。引数・設定の誤りは 2。
-//! 取得は worker と同じ部品(`worker::run_once`)で、再試行も待ちもなく 1 回だけつなぐ。カメラのコマンドは送らない。
+//! 終わる条件(どれか早いもの。`--seconds N` は最長の待ち、既定 40 秒):
+//! - 最初の有効な `info` を受けたあと、`tempature`・`multiColorBox`・`peripherie` の最初の返事がそろった
+//! - 最初の有効な `info` から 3 秒たった(そろわなくても、そこまでに届いたものを要約する)
+//! - 接続の 1 回が失敗して終わった(再試行も待ちもしない)
+//! - `--seconds` の期限が来た
+//!
+//! 成功は**期限までに有効な `info` を受けたこと**(購読できただけでは成功にしない)。成否と経過時間は、worker が
+//! 記録した最初の有効な `info` の受信時刻で決める(同じスナップショットで期限の判定と出力をする)。期限内に
+//! `info` が来なければ `Timeout`、つながらなければ `LinkError` の種類を出して終了コード 1。引数・設定の誤りは 2。
+//! 取得は worker と同じ部品(`worker::run_once`)で、カメラのコマンドは送らない。
 //!
 //! 出力は公開の Issue に貼られる前提: 出すのは `report.rs` で掃除した値と数・種類だけで、秘密・識別子・IP・
 //! ファイル名(長さだけ)・エラーの原文は出さない。
@@ -16,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// 既定の待ち(`info` の無応答の判定 30 秒より長い)。
+/// 既定の最長の待ち(`info` の無応答の判定 30 秒より長い)。早く終わる条件は、このファイルの先頭に書く。
 pub const DEFAULT_SECONDS: u64 = 40;
 /// 最初の有効な `info` のあと、`tempature`・`multiColorBox` の返事を待つ長さ。
 const GRACE: Duration = Duration::from_secs(3);
@@ -66,7 +73,6 @@ pub fn run_with(
 ) -> CheckOutput {
     let shared = Shared::new();
     let started = Instant::now();
-    let deadline = started + limit;
     let spawned = {
         let shared = shared.clone();
         let stop = stop.clone();
@@ -80,17 +86,51 @@ pub fn run_with(
             code: 1,
         };
     };
-    let mut first_info: Option<Instant> = None;
-    let mut elapsed_to_info = Duration::ZERO;
-    loop {
-        let snap = shared.load();
-        let now = Instant::now();
+    let snap = loop {
+        // 取得のスレッドが終わったかを先に読み、そのあとにスナップショットを読む(終わっていれば、
+        // 切れた理由の公開まで入っている)。期限の判定も出力も、このスナップショット 1 つで行う
         let attempt_over = handle.is_finished();
-        if snap.last_info_at.is_some() {
-            if first_info.is_none() {
-                first_info = Some(now);
-                elapsed_to_info = now.saturating_duration_since(started);
-            }
+        let snap = shared.load();
+        if is_done(&snap, started, Instant::now(), limit, attempt_over) {
+            break snap;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // 取得のスレッドは待たない(つなぐ途中で止まっていても、期限で終える)
+    stop.store(true, Ordering::Relaxed);
+    render_snapshot(&snap, started, limit)
+}
+
+/// スナップショット 1 つから、成否と経過時間を決めて要約を作る。
+pub(crate) fn render_snapshot(
+    snap: &PrinterSnapshot,
+    started: Instant,
+    limit: Duration,
+) -> CheckOutput {
+    render(snap, info_after(snap, started, limit))
+}
+
+/// 最初の有効な `info` までにかかった時間。期限(`limit`)を過ぎて受けたものは `None`(失敗)。
+pub(crate) fn info_after(
+    snap: &PrinterSnapshot,
+    started: Instant,
+    limit: Duration,
+) -> Option<Duration> {
+    let after = snap.first_info_at?.saturating_duration_since(started);
+    (after <= limit).then_some(after)
+}
+
+/// このスナップショットで、確認を終えてよいか。
+pub(crate) fn is_done(
+    snap: &PrinterSnapshot,
+    started: Instant,
+    now: Instant,
+    limit: Duration,
+    attempt_over: bool,
+) -> bool {
+    let deadline = started + limit;
+    match (info_after(snap, started, limit), snap.first_info_at) {
+        (Some(_), Some(first)) => {
             let have_all = [
                 ReportType::Tempature,
                 ReportType::MultiColorBox,
@@ -98,24 +138,16 @@ pub fn run_with(
             ]
             .iter()
             .all(|t| snap.report_counts.contains_key(t));
-            let waited = first_info.is_some_and(|f| now.saturating_duration_since(f) >= GRACE);
-            if have_all || waited || attempt_over || now >= deadline {
-                break;
-            }
-        } else if attempt_over || now >= deadline {
-            break;
+            let waited = now.saturating_duration_since(first) >= GRACE;
+            have_all || waited || attempt_over || now >= deadline
         }
-        std::thread::sleep(Duration::from_millis(50));
+        _ => attempt_over || now >= deadline,
     }
-    // 取得のスレッドは待たない(つなぐ途中で止まっていても、期限で終える)
-    stop.store(true, Ordering::Relaxed);
-    let snap = shared.load();
-    render(&snap, first_info.map(|_| elapsed_to_info))
 }
 
-/// 要約の文。`info_after` は最初の有効な `info` までにかかった時間。
+/// 要約の文。`info_after` は最初の有効な `info` までにかかった時間(期限内に受けていなければ `None` で失敗)。
 fn render(snap: &PrinterSnapshot, info_after: Option<Duration>) -> CheckOutput {
-    let Some(after) = info_after.filter(|_| snap.last_info_at.is_some()) else {
+    let Some(after) = info_after else {
         // 失敗: 切れた理由か、期限までに info が来なかった(Timeout)
         let reason = match snap.link {
             Link::Offline { reason, .. } => reason,

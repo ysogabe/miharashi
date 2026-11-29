@@ -1,7 +1,7 @@
 //! プリンタの取得の worker(設計書「取得の流れ(worker)」)。
 //!
 //! 1 周期 = 名前解決(IPv4 だけ、1 回)→ ハンドシェイク(`handshake` + プリンタ専用の ureq の Agent)→
-//! TCP(5 秒)→ TLS(10 秒)→ CONNECT → CONNACK(15 秒)→ SUBSCRIBE → SUBACK の検証 → 問い合わせと受信。
+//! TCP(5 秒)→ TLS(ハンドシェイク全体で 10 秒。読み書き 1 回ごとに残り時間を入れる)→ CONNECT → CONNACK(15 秒)→ SUBSCRIBE → SUBACK の検証 → 問い合わせと受信。
 //! 購読できただけでは `Online` にせず、有効な `info` を受けて `Online` にする。切れたら認証情報と接続の
 //! バッファを捨て、待ってからハンドシェイクからやり直す(待ちは 5 秒から倍、最大 60 秒。5 秒に戻すのは
 //! 有効な `info` を受けたときだけ)。
@@ -20,7 +20,8 @@ use super::mqtt::{
     encode_outgoing,
 };
 use super::report::{
-    Applied, ApplyCtx, ErrorSource, Outcome, PrinterState, Redactor, ReportType, apply_report,
+    Applied, ApplyCtx, ErrorSource, Outcome, PrinterState, Redactor, ReportKind, ReportType,
+    apply_report,
 };
 use super::{Link, LinkError, PrinterSnapshot, Shared, TempHistory, TempSample};
 use crate::config::ConfigPrinter;
@@ -167,28 +168,71 @@ impl Connector for TlsConnector {
         })?;
         // 失敗しても動く(遅くなるだけ)ものは無視する
         let _ = sock.set_nodelay(true);
-        sock.set_read_timeout(Some(t.tls_handshake))
-            .and_then(|()| sock.set_write_timeout(Some(t.write_timeout)))
-            .map_err(|_| LinkError::Internal)?;
         let name = rustls::pki_types::ServerName::IpAddress(IpAddr::V4(ip).into());
         let mut conn =
             rustls::ClientConnection::new(self.config.clone(), name).map_err(|_| LinkError::Tls)?;
+        // TLS の 10 秒は、ハンドシェイク全体の期限。1 回の読み書きごとに残り時間をタイムアウトに入れ、
+        // 1 回ごとに期限を見る(`complete_io` は内部で何度も読み書きするので、少しずつ返す相手に期限が効かない)
         let deadline = Instant::now() + t.tls_handshake;
-        while conn.is_handshaking() {
-            conn.complete_io(&mut sock).map_err(|e| {
-                if is_timeout(&e) {
-                    LinkError::Timeout
-                } else {
-                    LinkError::Tls
-                }
-            })?;
-            if conn.is_handshaking() && Instant::now() >= deadline {
-                return Err(LinkError::Timeout);
-            }
-        }
+        handshake_tls(&mut conn, &mut sock, deadline, t.write_timeout)?;
         sock.set_read_timeout(Some(t.read_tick))
+            .and_then(|()| sock.set_write_timeout(Some(t.write_timeout)))
             .map_err(|_| LinkError::Internal)?;
         Ok(Box::new(rustls::StreamOwned::new(conn, sock)))
+    }
+}
+
+/// TLS のハンドシェイクを `deadline` までに終える。読み書きの 1 回ごとに、残り時間をソケットのタイムアウトにする。
+/// 終わったときにも期限を過ぎていれば失敗(`Timeout`)にする。
+fn handshake_tls(
+    conn: &mut rustls::ClientConnection,
+    sock: &mut TcpStream,
+    deadline: Instant,
+    write_timeout: Duration,
+) -> Result<(), LinkError> {
+    let left = || deadline.saturating_duration_since(Instant::now());
+    while conn.is_handshaking() || conn.wants_write() {
+        if left().is_zero() {
+            return Err(LinkError::Timeout);
+        }
+        if conn.wants_write() {
+            sock.set_write_timeout(Some(
+                left().min(write_timeout).max(Duration::from_millis(1)),
+            ))
+            .map_err(|_| LinkError::Internal)?;
+            match conn.write_tls(sock) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(tls_io_error(&e)),
+            }
+        } else if conn.wants_read() {
+            sock.set_read_timeout(Some(left().max(Duration::from_millis(1))))
+                .map_err(|_| LinkError::Internal)?;
+            match conn.read_tls(sock) {
+                // 相手が閉じた
+                Ok(0) => return Err(LinkError::Tls),
+                Ok(_) => {
+                    conn.process_new_packets().map_err(|_| LinkError::Tls)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(tls_io_error(&e)),
+            }
+        } else {
+            // 読みも書きもいらないのにハンドシェイク中(起きないはずの状態)
+            return Err(LinkError::Tls);
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(LinkError::Timeout);
+    }
+    Ok(())
+}
+
+fn tls_io_error(e: &io::Error) -> LinkError {
+    if is_timeout(e) {
+        LinkError::Timeout
+    } else {
+        LinkError::Tls
     }
 }
 
@@ -243,6 +287,8 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
 pub struct Collector {
     pub state: PrinterState,
     pub last_info_at: Option<Instant>,
+    /// 最初の有効な `info` を受けた時刻(一度入れたら変えない。`printer-check` の成否と経過時間の元)
+    pub first_info_at: Option<Instant>,
     pub camera_present: bool,
     /// つなぎ直したあと、まだ確かめられていないエラーの発生番号
     pub unconfirmed: BTreeSet<u64>,
@@ -250,15 +296,8 @@ pub struct Collector {
     /// 発生番号のカウンタ(やり直しでも戻さない)
     occurrences: Arc<AtomicU64>,
     redactor: Redactor,
-    sweep: Sweep,
-}
-
-/// つなぎ直したあとの「確かめ直し」の進み具合。
-#[derive(Default)]
-struct Sweep {
-    active: bool,
-    seen: BTreeSet<ReportType>,
-    valid_infos: u32,
+    /// この接続のレポートで `feed_status.code` が届いた箱(古い接続の値で、箱のエラーを確かめない)
+    fresh_feed: BTreeSet<u8>,
 }
 
 /// 1 つのレポートを合成した結果。
@@ -270,17 +309,26 @@ pub struct ApplyResult {
     pub changed: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 試験用: このスレッドで、`n` 回目に合成するレポートの途中(状態を書き換えたあと)で panic する(1 から数える)。
+    /// 本番のビルドには無い。スレッドごとなので、並列に動く別の試験に影響しない。
+    pub(crate) static PANIC_AT_APPLY: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Collector {
     pub fn new(occurrences: Arc<AtomicU64>) -> Self {
         Self {
             state: PrinterState::default(),
             last_info_at: None,
+            first_info_at: None,
             camera_present: false,
             unconfirmed: BTreeSet::new(),
             counts: BTreeMap::new(),
             occurrences,
             redactor: Redactor::without_secrets(),
-            sweep: Sweep::default(),
+            fresh_feed: BTreeSet::new(),
         }
     }
 
@@ -289,18 +337,13 @@ impl Collector {
         self.unconfirmed = self.state.errors.iter().map(|e| e.occurrence).collect();
     }
 
-    /// 新しい接続の始まり(認証情報ができたあと)。伏せる値を差し替え、エラーを未確認にし、確かめ直しを始める。
-    /// 箱ごとの直近の `feed_status.code` は、新しい接続のレポートで届いたものだけを信じる(古い値で確かめない)。
+    /// 新しい接続の始まり(認証情報ができたあと)。伏せる値を差し替え、エラーを未確認にする。箱ごとの
+    /// `feed_status.code` は残す(別の箱の部分更新で、まだ確かめていない箱のエラーが閉じないように)が、
+    /// この接続で届いた箱の印は空に戻す(古い値では確かめない)。
     pub fn begin_session(&mut self, redactor: Redactor) {
         self.redactor = redactor;
         self.mark_unconfirmed();
-        for b in &mut self.state.ace {
-            b.feed_code = None;
-        }
-        self.sweep = Sweep {
-            active: !self.unconfirmed.is_empty(),
-            ..Sweep::default()
-        };
+        self.fresh_feed.clear();
     }
 
     /// 新しい接続が終わった(認証情報を捨てる)。
@@ -312,11 +355,12 @@ impl Collector {
     pub fn restore_from(&mut self, snap: &PrinterSnapshot) {
         self.state = snap.state.clone();
         self.last_info_at = snap.last_info_at;
+        self.first_info_at = snap.first_info_at;
         self.camera_present = snap.camera_present;
         self.unconfirmed = snap.unconfirmed.clone();
         self.counts = snap.report_counts.clone();
         self.end_session();
-        self.sweep = Sweep::default();
+        self.fresh_feed.clear();
     }
 
     /// 受けた PUBLISH の本文を合成する。
@@ -329,18 +373,28 @@ impl Collector {
         let Outcome::Applied(a) = apply_report(&mut self.state, payload, &ctx) else {
             return ApplyResult::default();
         };
+        #[cfg(test)]
+        PANIC_AT_APPLY.with(|c| match c.get() {
+            Some(n) if n <= 1 => {
+                c.set(None);
+                panic!("test: panic while composing a report");
+            }
+            Some(n) => c.set(Some(n - 1)),
+            None => {}
+        });
         let n = self.counts.entry(a.report).or_insert(0);
         *n = n.saturating_add(1);
         if a.valid_info {
             self.last_info_at = Some(now);
+            if self.first_info_at.is_none() {
+                self.first_info_at = Some(now);
+            }
         }
         if let Some(c) = a.camera_present {
             self.camera_present = c;
         }
-        for o in a.confirmed.iter().chain(a.closed.iter()) {
-            self.unconfirmed.remove(o);
-        }
-        self.step_sweep(&a);
+        self.fresh_feed.extend(a.feed_seen.iter().copied());
+        self.settle(&a);
         // 合成できたレポートは、状態が変わらなくても公開する(`peripherie` は `camera_present` と届いた数だけ、
         // 値が同じ `tempature` は届いた数だけが変わる。公開が次の `info` や温度の点まで遅れないようにする)
         ApplyResult {
@@ -349,37 +403,88 @@ impl Collector {
         }
     }
 
-    /// 確かめ直しの規則: つなぎ直したあと、有効な `info`・`tempature`・`multiColorBox` がそろった(または有効な
-    /// `info` が 2 回届いた)時点で、それでも確かめられていないエラーを閉じる。途中では閉じない(別の元の
-    /// エラーを、そのレポートが届く前に閉じて、同じエラーを新しい発生番号で開き直させない)。
-    fn step_sweep(&mut self, a: &Applied) {
-        if !self.sweep.active {
+    /// 給紙のエラー(`AceFeed`)の発生番号か。
+    fn is_ace_feed(&self, occurrence: u64) -> bool {
+        self.state
+            .errors
+            .iter()
+            .any(|e| e.occurrence == occurrence && e.source == ErrorSource::AceFeed)
+    }
+
+    /// 給紙のエラーの元の箱(エラーの code を持つ箱のうち id が最小。`report.rs` の合成と同じ)が、この接続で
+    /// 値を届けたか。
+    fn ace_error_box_is_fresh(&self) -> bool {
+        self.state
+            .ace
+            .iter()
+            .find(|b| b.feed_code.is_some_and(|c| !matches!(c, 0 | 200)))
+            .is_some_and(|b| self.fresh_feed.contains(&b.id))
+    }
+
+    /// つなぎ直したあとの「確かめ直し」。発生元ごとに、確かめる・閉じる根拠を決める。
+    ///
+    /// - 確かめる: このレポートで「いま開いている」と読めたエラー(`confirmed`)。ただし給紙(`AceFeed`)は、
+    ///   元の箱がこの接続で値を届けたときだけ(別の箱の部分更新や、古い `feed_status.code` では確かめない)
+    /// - 閉じる(確かめられなかった未確認のエラーだけ):
+    ///   - `info` 由来: 有効な `info`(または `code` を読めた `info`)が届いたとき
+    ///   - `tempature` / `multiColorBox` / `print` 由来: その種類で `code` を読めたレポートが届いたとき
+    ///   - ジョブの失敗: `project` を読めた `info` が届いたとき
+    ///   - 給紙: `getInfo` の返事(箱を合成できたもの)が届いたとき。部分更新では閉じない
+    ///
+    /// 根拠が届かないエラーは、未確認のまま残す(そのレポートが届く前に閉じて、同じエラーを新しい発生番号で
+    /// 開き直させない)。
+    fn settle(&mut self, a: &Applied) {
+        for o in &a.closed {
+            self.unconfirmed.remove(o);
+        }
+        for &o in &a.confirmed {
+            if self.is_ace_feed(o) && !self.ace_error_box_is_fresh() {
+                // 古い値で続きに見えただけ(新しく開いた番号でも、確かめられるまで未確認で持つ)
+                self.unconfirmed.insert(o);
+            } else {
+                self.unconfirmed.remove(&o);
+            }
+        }
+        if self.unconfirmed.is_empty() {
             return;
         }
-        if a.valid_info {
-            self.sweep.valid_infos += 1;
-            self.sweep.seen.insert(ReportType::Info);
-        } else if a.report != ReportType::Info {
-            self.sweep.seen.insert(a.report);
-        }
-        let all = [
-            ReportType::Info,
-            ReportType::Tempature,
-            ReportType::MultiColorBox,
-        ]
-        .iter()
-        .all(|t| self.sweep.seen.contains(t));
-        if all || self.sweep.valid_infos >= 2 {
-            self.sweep.active = false;
-            let stale = std::mem::take(&mut self.unconfirmed);
-            let closing_job_failed = self
-                .state
-                .errors
-                .iter()
-                .any(|e| stale.contains(&e.occurrence) && e.source == ErrorSource::JobFailed);
-            self.state.errors.retain(|e| !stale.contains(&e.occurrence));
-            if closing_job_failed {
-                self.state.failed_job = None;
+        let closing: Vec<(u64, ErrorSource)> = self
+            .state
+            .errors
+            .iter()
+            .filter(|e| self.unconfirmed.contains(&e.occurrence))
+            .filter(|e| match e.source {
+                ErrorSource::Report(ReportKind::Info) => {
+                    a.report == ReportType::Info && (a.valid_info || a.code_read)
+                }
+                ErrorSource::Report(ReportKind::Tempature) => {
+                    a.report == ReportType::Tempature && a.code_read
+                }
+                ErrorSource::Report(ReportKind::MultiColorBox) => {
+                    a.report == ReportType::MultiColorBox && a.code_read
+                }
+                ErrorSource::Report(ReportKind::Print) => {
+                    a.report == ReportType::Print && a.code_read
+                }
+                ErrorSource::JobFailed => a.report == ReportType::Info && a.project_read,
+                ErrorSource::AceFeed => a.report == ReportType::MultiColorBox && a.ace_whole,
+            })
+            .map(|e| (e.occurrence, e.source))
+            .collect();
+        for (o, source) in closing {
+            self.unconfirmed.remove(&o);
+            self.state.errors.retain(|e| e.occurrence != o);
+            match source {
+                ErrorSource::JobFailed => self.state.failed_job = None,
+                // 返事に入っていなかった箱の古い値は捨てる(次の部分更新で、同じエラーを新しい番号で開き直さない)
+                ErrorSource::AceFeed => {
+                    for b in &mut self.state.ace {
+                        if !self.fresh_feed.contains(&b.id) {
+                            b.feed_code = None;
+                        }
+                    }
+                }
+                ErrorSource::Report(_) => {}
             }
         }
     }
@@ -504,6 +609,7 @@ impl Publisher {
             subscribed: self.subscribed,
             reached_subscribe: self.reached_subscribe,
             last_info_at: col.last_info_at,
+            first_info_at: col.first_info_at,
             state: col.state.clone(),
             unconfirmed: col.unconfirmed.clone(),
             temps: self.temps.clone(),
@@ -530,6 +636,8 @@ struct Wire {
     framer: Framer,
     buf: Vec<u8>,
     queue: VecDeque<Packet>,
+    /// 読み取りの途中で見つけた失敗(同じ読み取りの前半の正常なパケットを先に処理してから返す)
+    deferred: Option<LinkError>,
 }
 
 impl Wire {
@@ -539,6 +647,7 @@ impl Wire {
             framer: Framer::new(),
             buf: vec![0u8; 16 * 1024],
             queue: VecDeque::new(),
+            deferred: None,
         }
     }
 
@@ -550,14 +659,29 @@ impl Wire {
     }
 
     /// 1 回読む。読み取りがタイムアウトしたら `true`。パケットがそろえば `queue` に積む。
+    /// 受け取ったパケットが `queue` に残っているあいだは読まない(先に処理させる)。読み取りの失敗は、
+    /// 同じ読み取りで取り出せた正常なパケットを `queue` に積んでから返す(`queue` が空のときだけすぐ返し、
+    /// 空でなければ次の呼び出しで返す)。
     fn fill(&mut self) -> Result<bool, LinkError> {
+        if !self.queue.is_empty() {
+            return Ok(false);
+        }
+        if let Some(e) = self.deferred.take() {
+            return Err(e);
+        }
         match self.conn.read(&mut self.buf) {
             Ok(0) => Err(LinkError::Unreachable),
             Ok(n) => {
                 let mut got = Vec::new();
                 let bytes = self.buf.get(..n).unwrap_or(&[]);
-                self.framer.feed(bytes, |p| got.push(p))?;
+                let fed = self.framer.feed(bytes, |p| got.push(p));
                 self.queue.extend(got);
+                if let Err(e) = fed {
+                    if self.queue.is_empty() {
+                        return Err(e);
+                    }
+                    self.deferred = Some(e);
+                }
                 Ok(false)
             }
             Err(e) if is_timeout(&e) || e.kind() == io::ErrorKind::Interrupted => Ok(true),
@@ -686,6 +810,8 @@ impl Worker {
         let ports = self.wiring.ports;
         let body = self.http(&Discovery::info_url_at(ip, ports.discovery), false)?;
         let disc = Discovery::parse_with_ports(&body, ip, ports)?;
+        // 終わるときに、制御(認証情報を作らせる POST)まで進まない
+        self.check_stop()?;
         let nonce = handshake::random_string(handshake::NONCE_ALPHABET, handshake::NONCE_LEN)?;
         let did = handshake::random_string(handshake::DID_ALPHABET, handshake::DID_LEN)?;
         let url = disc.signed_ctrl_url(handshake::now_ms()?, &nonce, &did)?;
@@ -744,6 +870,8 @@ impl Worker {
         let (disc, creds) = self.handshake(ip)?;
         let ids = TopicIds::new(disc.model_id(), &creds.device_id)?;
         col.begin_session(Redactor::new(handshake::known_secrets(&disc, &creds, ip)));
+        // MQTT の接続に進む前にも、停止の印を確かめる
+        self.check_stop()?;
         let conn = self
             .wiring
             .connector
@@ -760,17 +888,29 @@ impl Worker {
         wire.send(&mqtt::subscribe(&ids.subscribe_filter())?)?;
         self.await_ack(&mut wire, Ack::SubAck, t.suback_wait, col, obs)?;
         obs(Event::Subscribed, col);
-        // つながった直後だけ peripherie(カメラの有無)も問い合わせる
-        for kind in [
-            QueryKind::Info,
-            QueryKind::Tempature,
-            QueryKind::MultiColorBox,
-            QueryKind::Peripherie,
-        ] {
-            self.query(&mut wire, &ids, kind)?;
-        }
         let started = Instant::now();
         let mut last_valid_info = started;
+        // つながった直後だけ peripherie(カメラの有無)も問い合わせる。送れなかった失敗は、SUBACK と同じ読み取りで
+        // 届いていたパケット(`info` など)を先に処理してから返す
+        let sent = self.send_queries(
+            &mut wire,
+            &ids,
+            &[
+                QueryKind::Info,
+                QueryKind::Tempature,
+                QueryKind::MultiColorBox,
+                QueryKind::Peripherie,
+            ],
+        );
+        self.handle_queue(
+            &mut wire,
+            &ids,
+            col,
+            obs,
+            Instant::now(),
+            &mut last_valid_info,
+        )?;
+        sent?;
         let mut last_ping = started;
         let mut next_poll = started + t.poll_every;
         loop {
@@ -779,45 +919,24 @@ impl Worker {
                 let _ = wire.send(&mqtt::disconnect());
                 return Err(LinkError::Internal);
             }
-            wire.fill()?;
+            // 受け取ったパケットは、読み取りの失敗(切断・フレームの不正)より先に処理する
+            let read = wire.fill();
             let now = Instant::now();
-            while let Some(p) = wire.queue.pop_front() {
-                match decode_incoming(&p)? {
-                    Incoming::Publish { topic, payload } => {
-                        // 購読の下ではないトピックは捨てる
-                        if ids.is_under_subscription(&topic) {
-                            let r = col.apply(&payload, now, SystemTime::now());
-                            if r.valid_info {
-                                last_valid_info = now;
-                                // 5 秒に戻すのは、有効な info を受けたときだけ
-                                self.backoff.reset();
-                            }
-                            if r.changed {
-                                obs(
-                                    Event::Changed {
-                                        valid_info: r.valid_info,
-                                    },
-                                    col,
-                                );
-                            }
-                        }
-                    }
-                    // ack と PINGRESP は、生きているとはみなさない(info の期限を延ばさない)
-                    Incoming::PingResp | Incoming::Ignored => {}
-                    Incoming::ConnAck | Incoming::SubAck => return Err(LinkError::Mqtt),
-                }
-            }
+            self.handle_queue(&mut wire, &ids, col, obs, now, &mut last_valid_info)?;
+            read?;
             if now.saturating_duration_since(last_valid_info) >= t.info_dead {
                 return Err(LinkError::Timeout);
             }
             if now >= next_poll {
-                for kind in [
-                    QueryKind::Info,
-                    QueryKind::Tempature,
-                    QueryKind::MultiColorBox,
-                ] {
-                    self.query(&mut wire, &ids, kind)?;
-                }
+                self.send_queries(
+                    &mut wire,
+                    &ids,
+                    &[
+                        QueryKind::Info,
+                        QueryKind::Tempature,
+                        QueryKind::MultiColorBox,
+                    ],
+                )?;
                 next_poll = now + t.poll_every;
             }
             if now.saturating_duration_since(last_ping) >= t.ping_every {
@@ -827,6 +946,57 @@ impl Worker {
             // カメラのコマンド(Outgoing::CameraStart / CameraStop)の送信は、ここに足す(T7)
             obs(Event::Tick, col);
         }
+    }
+
+    fn send_queries(
+        &self,
+        wire: &mut Wire,
+        ids: &TopicIds,
+        kinds: &[QueryKind],
+    ) -> Result<(), LinkError> {
+        for &kind in kinds {
+            self.query(wire, ids, kind)?;
+        }
+        Ok(())
+    }
+
+    /// 受け取って溜まっているパケットを全部処理する。
+    fn handle_queue(
+        &mut self,
+        wire: &mut Wire,
+        ids: &TopicIds,
+        col: &mut Collector,
+        obs: &mut dyn FnMut(Event, &Collector),
+        now: Instant,
+        last_valid_info: &mut Instant,
+    ) -> Result<(), LinkError> {
+        while let Some(p) = wire.queue.pop_front() {
+            match decode_incoming(&p)? {
+                Incoming::Publish { topic, payload } => {
+                    // 購読の下ではないトピックは捨てる
+                    if ids.is_under_subscription(&topic) {
+                        let r = col.apply(&payload, now, SystemTime::now());
+                        if r.valid_info {
+                            *last_valid_info = now;
+                            // 5 秒に戻すのは、有効な info を受けたときだけ
+                            self.backoff.reset();
+                        }
+                        if r.changed {
+                            obs(
+                                Event::Changed {
+                                    valid_info: r.valid_info,
+                                },
+                                col,
+                            );
+                        }
+                    }
+                }
+                // ack と PINGRESP は、生きているとはみなさない(info の期限を延ばさない)
+                Incoming::PingResp | Incoming::Ignored => {}
+                Incoming::ConnAck | Incoming::SubAck => return Err(LinkError::Mqtt),
+            }
+        }
+        Ok(())
     }
 
     /// `attempt` を `catch_unwind` で包む。panic したら `Internal` を返し、状態を最後に公開した値へ戻す。

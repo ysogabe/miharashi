@@ -700,6 +700,15 @@ pub struct Applied {
     /// このレポートで「いま開いている」と確かめられたエラーの発生番号(開いたものと、同じ元・同じコードの続き)。
     /// つなぎ直したあとの「未確認」を確かめるのに使う
     pub confirmed: Vec<u64>,
+    /// レポートの `code` が整数で読めた(エラーの開閉をその `code` で決められた)
+    pub code_read: bool,
+    /// `info` の `project` が読めた(null か、有効な項目のあるオブジェクト)。ジョブの失敗の開閉の根拠
+    pub project_read: bool,
+    /// `multiColorBox` の `getInfo` の返事で、箱を 1 つ以上合成できた(箱全体の状態がわかる応答)。部分更新
+    /// (`autoUpdateInfo` など)や、箱が読めなかったものは含めない
+    pub ace_whole: bool,
+    /// このレポートで `feed_status.code` を読めた箱の `id`
+    pub feed_seen: Vec<u8>,
 }
 
 /// 合成に要るもの。
@@ -975,7 +984,7 @@ fn merge_slot(slots: &mut Vec<AceSlot>, v: &Value, r: &Redactor) {
 /// 箱 1 つを合成する。`id` の鍵が無い(または null の)箱は、`sole` が真(そのレポートの箱がこの 1 つだけ)で、
 /// 今わかっている箱がちょうど 1 つのときだけ、その箱に当てる。それ以外は対象が一意に決まらないので捨てる。
 /// `id` があって範囲外・型違いのものも捨てる。
-fn merge_box(ace: &mut Vec<AceBox>, v: &Value, r: &Redactor, sole: bool) {
+fn merge_box(ace: &mut Vec<AceBox>, v: &Value, r: &Redactor, sole: bool, merged: &mut Merged) {
     let Some(o) = v.as_object() else {
         return;
     };
@@ -1011,6 +1020,7 @@ fn merge_box(ace: &mut Vec<AceBox>, v: &Value, r: &Redactor, sole: bool) {
     let Some(b) = ace.get_mut(pos) else {
         return;
     };
+    merged.boxes += 1;
     if let Some(n) = int_in(o.get("loaded_slot"), -1, MAX_SLOT_INDEX) {
         b.loaded_slot = u8::try_from(n).ok();
     }
@@ -1031,7 +1041,15 @@ fn merge_box(ace: &mut Vec<AceBox>, v: &Value, r: &Redactor, sole: bool) {
         .and_then(strict_int)
     {
         b.feed_code = Some(code);
+        merged.feed_seen.push(b.id);
     }
+}
+
+/// `merge_ace` が合成した箱の数と、`feed_status.code` を読めた箱の `id`。
+#[derive(Default)]
+struct Merged {
+    boxes: usize,
+    feed_seen: Vec<u8>,
 }
 
 const BOX_KEYS: [&str; 5] = [
@@ -1043,23 +1061,27 @@ const BOX_KEYS: [&str; 5] = [
 ];
 
 /// `data` から箱を取り出して合成する(箱は id 順に並べる)。
-fn merge_ace(ace: &mut Vec<AceBox>, data: &Value, r: &Redactor) {
+fn merge_ace(ace: &mut Vec<AceBox>, data: &Value, r: &Redactor) -> Merged {
+    let mut merged = Merged::default();
     let Some(o) = data.as_object() else {
-        return;
+        return merged;
     };
     match o.get("multi_color_box") {
         Some(Value::Array(boxes)) => {
             let sole = boxes.len() == 1;
             for b in boxes.iter().take(MAX_BOXES * 2) {
-                merge_box(ace, b, r, sole);
+                merge_box(ace, b, r, sole, &mut merged);
             }
         }
-        Some(b @ Value::Object(_)) => merge_box(ace, b, r, true),
+        Some(b @ Value::Object(_)) => merge_box(ace, b, r, true, &mut merged),
         // 箱が `data` そのものの形(部分の鍵だけ。`id` はあってもなくてもよい)
-        _ if BOX_KEYS.iter().any(|k| o.contains_key(*k)) => merge_box(ace, data, r, true),
+        _ if BOX_KEYS.iter().any(|k| o.contains_key(*k)) => {
+            merge_box(ace, data, r, true, &mut merged);
+        }
         _ => {}
     }
     ace.sort_by_key(|b| b.id);
+    merged
 }
 
 /// 箱ごとの直近の `feed_status.code` を合成した結果から、`AceFeed` の元の code を決める。エラーの code があれば、
@@ -1298,6 +1320,10 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
         opened: vec![],
         closed: vec![],
         confirmed: vec![],
+        code_read: code.is_some(),
+        project_read: false,
+        ace_whole: false,
+        feed_seen: vec![],
     };
 
     match report {
@@ -1307,6 +1333,7 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
                 match d.get("project") {
                     Some(Value::Null) => {
                         valid = true;
+                        out.project_read = true;
                         state.job = None;
                         close_job_failed(state, ctx, &mut out);
                     }
@@ -1315,6 +1342,7 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
                     Some(v @ Value::Object(_)) => {
                         if let Some(j) = parse_job(v, state.job.as_ref(), r) {
                             valid = true;
+                            out.project_read = true;
                             track_job_failed(state, &j, ctx, &mut out);
                             state.job = Some(j);
                         }
@@ -1348,7 +1376,10 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
         }
         ReportType::MultiColorBox => {
             if let Some(d) = data {
-                merge_ace(&mut state.ace, d, r);
+                let merged = merge_ace(&mut state.ace, d, r);
+                out.ace_whole = merged.boxes > 0
+                    && obj.get("action").and_then(Value::as_str) == Some("getInfo");
+                out.feed_seen = merged.feed_seen;
             }
             // 箱ごとの直近の code を合成した結果から決める(届いた箱だけで再計算しない)
             let feed = ace_feed_code(&state.ace);

@@ -107,7 +107,65 @@ enum Sc {
     AcksOnly,
     /// 問い合わせに本物のレポートを返す。`true` なら、最初の問い合わせの組(peripherie まで)に答えたあと切る
     Serve(ReportFn, bool),
+    /// `Serve` と同じだが、ブローカーが送るパケット(CONNACK・SUBACK・PUBLISH)を途中で分けて送る
+    ServeSplit(ReportFn, Split),
+    /// `Serve` と同じだが、最初の問い合わせに答えるまで遅らせる(`info` の到着を遅らせる)
+    Delayed(Duration, ReportFn),
+    /// SUBACK と有効な `info` を 1 回の書き込みで送り、続けて `Tail` を送る
+    SubAckWithInfo(Tail),
 }
+
+/// パケットの分け方(TCP の 1 回の読み取りに、パケットの途中までしか入らない状況を作る)。
+#[derive(Clone, Copy)]
+enum Split {
+    /// 1 バイトずつ
+    OneByte,
+    /// ヘッダの途中(固定ヘッダ・残りの長さ・トピックの長さ・トピックの途中)と本文の途中で分ける
+    Header,
+}
+
+/// `SubAckWithInfo` のあとに続けるもの。
+#[derive(Clone, Copy)]
+enum Tail {
+    /// 問い合わせを読んだあと、何も送らずに切る
+    Eof,
+    /// 不正なパケット(種類 0)
+    Garbage,
+}
+
+/// `bytes` を `split` に従って送る(送るたびに少し待つので、相手は別々の読み取りで受ける)。
+fn put(s: &mut TcpStream, bytes: &[u8], split: Option<Split>) {
+    match split {
+        None => {
+            let _ = s.write_all(bytes);
+        }
+        Some(Split::OneByte) => {
+            for b in bytes {
+                if s.write_all(&[*b]).is_err() {
+                    return;
+                }
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_micros(300));
+            }
+        }
+        Some(Split::Header) => {
+            let mut cuts = vec![0usize, 1, 2, 3, 5, bytes.len() / 2, bytes.len()];
+            cuts.retain(|c| *c <= bytes.len());
+            cuts.sort_unstable();
+            cuts.dedup();
+            for w in cuts.windows(2) {
+                if s.write_all(&bytes[w[0]..w[1]]).is_err() {
+                    return;
+                }
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+}
+
+/// HTTP のパスの前置きと、そのとき立てる停止の印。
+type StopHook = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
 
 struct Rig {
     http_port: u16,
@@ -118,6 +176,8 @@ struct Rig {
     other_hits: Arc<AtomicUsize>,
     other_url: String,
     mode: Arc<Mutex<HttpMode>>,
+    /// HTTP のパスがこの前置きで始まる要求を受けたら、(応答の前に)この停止の印を立てる
+    stop_hook: StopHook,
     done: Arc<AtomicBool>,
 }
 
@@ -174,6 +234,11 @@ fn publish_packet(kind: &str, payload: &str) -> Vec<u8> {
 
 fn broker_session(mut s: TcpStream, sc: Sc, done: Arc<AtomicBool>) {
     let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = s.set_nodelay(true);
+    let split = match &sc {
+        Sc::ServeSplit(_, sp) => Some(*sp),
+        _ => None,
+    };
     let Some((first, _)) = read_packet(&mut s, &done) else {
         return;
     };
@@ -191,9 +256,7 @@ fn broker_session(mut s: TcpStream, sc: Sc, done: Arc<AtomicBool>) {
             let _ = s.write_all(&[0x20, 0x02, 0x00, 0x05]);
             return;
         }
-        _ => {
-            let _ = s.write_all(&[0x20, 0x02, 0x00, 0x00]);
-        }
+        _ => put(&mut s, &[0x20, 0x02, 0x00, 0x00], split),
     }
     let Some((sub, body)) = read_packet(&mut s, &done) else {
         return;
@@ -207,10 +270,36 @@ fn broker_session(mut s: TcpStream, sc: Sc, done: Arc<AtomicBool>) {
         Sc::SubAckWrongId => (id_lo.wrapping_add(1), 0),
         _ => (id_lo, 0),
     };
-    let _ = s.write_all(&[0x90, 0x03, id_hi, id_lo, code]);
+    if let Sc::SubAckWithInfo(tail) = &sc {
+        // SUBACK・有効な info・続きを、1 回の書き込みで送る
+        let mut all = vec![0x90, 0x03, id_hi, id_lo, 0];
+        let info = info_report(200, "done", "example-part.gcode.3mf", "Anycubic Kobra 3");
+        all.extend(publish_packet("info", &info.to_string()));
+        if matches!(tail, Tail::Garbage) {
+            all.extend([0x00, 0x00]);
+        }
+        let _ = s.write_all(&all);
+        match tail {
+            // 問い合わせ 4 つを読んだあと、切る
+            Tail::Eof => {
+                for _ in 0..4 {
+                    if read_packet(&mut s, &done).is_none() {
+                        return;
+                    }
+                }
+                return;
+            }
+            Tail::Garbage => {
+                while read_packet(&mut s, &done).is_some() {}
+                return;
+            }
+        }
+    }
+    put(&mut s, &[0x90, 0x03, id_hi, id_lo, code], split);
     if code != 0 || matches!(sc, Sc::SubAckWrongId) {
         return;
     }
+    let mut delayed = matches!(sc, Sc::Delayed(..));
     while let Some((first, body)) = read_packet(&mut s, &done) {
         match first >> 4 {
             // PUBLISH: トピックの最後の語が問い合わせの種類
@@ -228,6 +317,20 @@ fn broker_session(mut s: TcpStream, sc: Sc, done: Arc<AtomicBool>) {
                         }
                         if *drop_after && kind == "peripherie" {
                             return;
+                        }
+                    }
+                    Sc::ServeSplit(reports, sp) => {
+                        for r in reports(&kind) {
+                            put(&mut s, &publish_packet(&kind, &r.to_string()), Some(*sp));
+                        }
+                    }
+                    Sc::Delayed(delay, reports) => {
+                        if delayed {
+                            std::thread::sleep(*delay);
+                            delayed = false;
+                        }
+                        for r in reports(&kind) {
+                            let _ = s.write_all(&publish_packet(&kind, &r.to_string()));
                         }
                     }
                     _ => {}
@@ -293,13 +396,15 @@ impl Rig {
         let info_hits = Arc::new(AtomicUsize::new(0));
         let ctrl_hits = Arc::new(AtomicUsize::new(0));
         let mode = Arc::new(Mutex::new(HttpMode::Normal));
+        let stop_hook: StopHook = Arc::new(Mutex::new(None));
         let other_url = format!("http://{LOCAL}:{other_port}/stolen");
         {
-            let (info_hits, ctrl_hits, mode, done) = (
+            let (info_hits, ctrl_hits, mode, done, stop_hook) = (
                 info_hits.clone(),
                 ctrl_hits.clone(),
                 mode.clone(),
                 done.clone(),
+                stop_hook.clone(),
             );
             std::thread::spawn(move || {
                 while !done.load(Ordering::Relaxed) {
@@ -307,6 +412,11 @@ impl Rig {
                         continue;
                     };
                     let mode = mode.lock().unwrap().clone();
+                    if let Some((prefix, flag)) = stop_hook.lock().unwrap().clone()
+                        && req.url().starts_with(&prefix)
+                    {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                     if req.url().starts_with("/info") {
                         info_hits.fetch_add(1, Ordering::Relaxed);
                         let doc = |ctrl_host: &str| {
@@ -360,8 +470,14 @@ impl Rig {
             other_hits,
             other_url,
             mode,
+            stop_hook,
             done,
         }
+    }
+
+    /// `prefix` で始まる HTTP の要求を受けたら、`flag` を立てる(探索・制御の途中で止める試験に使う)。
+    fn stop_on(&self, prefix: &str, flag: Arc<AtomicBool>) {
+        *self.stop_hook.lock().unwrap() = Some((prefix.to_string(), flag));
     }
 
     fn set_mode(&self, m: HttpMode) {
@@ -377,6 +493,7 @@ impl Rig {
             connector: Box::new(TestConnector {
                 calls: 0,
                 panic_on: t.panic_on,
+                panic_apply: t.panic_apply,
             }),
             ports: Ports {
                 discovery: self.http_port,
@@ -399,6 +516,8 @@ impl Rig {
 struct TestConnector {
     calls: usize,
     panic_on: Option<usize>,
+    /// 1 回目の接続のあと、worker のスレッドで `n` 番目のレポートの合成の途中で panic させる
+    panic_apply: Option<usize>,
 }
 
 impl Connector for TestConnector {
@@ -409,6 +528,12 @@ impl Connector for TestConnector {
         t: &Timings,
     ) -> Result<Box<dyn Conn>, LinkError> {
         self.calls += 1;
+        if self.calls == 1
+            && let Some(n) = self.panic_apply
+        {
+            // この関数は worker のスレッドで動く。`Collector::apply` の試験用の差し込みはスレッドごと
+            super::PANIC_AT_APPLY.with(|c| c.set(Some(n)));
+        }
         if self.panic_on == Some(self.calls) {
             panic!("test: connect panics with {TOKEN} {PASS} {DEVICE_ID}");
         }
@@ -427,6 +552,7 @@ struct Harness {
     stop: Arc<AtomicBool>,
     stop_after: usize,
     panic_on: Option<usize>,
+    panic_apply: Option<usize>,
 }
 
 impl Harness {
@@ -437,6 +563,7 @@ impl Harness {
             stop: Arc::new(AtomicBool::new(false)),
             stop_after: usize::MAX,
             panic_on: None,
+            panic_apply: None,
         }
     }
 
@@ -464,8 +591,18 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
 
 /// 接続を 1 回だけ試す(再試行なし)。戻りは (切れた理由、途中経過、最後の公開)。
 fn one_attempt(rig: &Rig) -> (LinkError, Vec<Event>, Arc<PrinterSnapshot>) {
-    let h = Harness::new();
-    let wiring = rig.wiring(&h);
+    one_attempt_with(rig, &Harness::new())
+}
+
+fn one_attempt_with(rig: &Rig, h: &Harness) -> (LinkError, Vec<Event>, Arc<PrinterSnapshot>) {
+    let wiring = rig.wiring(h);
+    one_attempt_wiring(wiring, h.stop.clone())
+}
+
+fn one_attempt_wiring(
+    wiring: Wiring,
+    stop: Arc<AtomicBool>,
+) -> (LinkError, Vec<Event>, Arc<PrinterSnapshot>) {
     let shared = Shared::new();
     let mut publisher = Publisher::new(
         shared.clone(),
@@ -474,7 +611,7 @@ fn one_attempt(rig: &Rig) -> (LinkError, Vec<Event>, Arc<PrinterSnapshot>) {
         Duration::from_secs(10),
     );
     let mut col = Collector::new(Arc::new(AtomicU64::new(0)));
-    let mut worker = Worker::new(LOCAL.into(), wiring, h.stop.clone());
+    let mut worker = Worker::new(LOCAL.into(), wiring, stop);
     let mut events = Vec::new();
     let reason = worker.attempt(&mut col, &mut |ev, c| {
         events.push(ev);
@@ -488,10 +625,14 @@ fn one_attempt(rig: &Rig) -> (LinkError, Vec<Event>, Arc<PrinterSnapshot>) {
 // ---- レポートの見本 ----
 
 fn info_report(code: i64, msg: &str, file: &str, model: &str) -> Value {
+    info_report_fw(code, msg, file, model, "2.4.6")
+}
+
+fn info_report_fw(code: i64, msg: &str, file: &str, model: &str, fw: &str) -> Value {
     json!({
         "type": "info", "action": "report", "code": code, "msg": msg,
         "data": {
-            "printerName": "Anycubic Kobra 3", "model": model, "version": "2.4.6", "state": "busy",
+            "printerName": "Anycubic Kobra 3", "model": model, "version": fw, "state": "busy",
             "project": {
                 "filename": file, "progress": 38, "state": "printing", "print_status": 1,
                 "curr_layer": 231, "total_layers": 712, "remain_time": 536, "print_time": 288,
@@ -525,11 +666,12 @@ fn peripherie_report() -> Value {
 }
 
 /// 問い合わせの種類ごとに返すレポートの組。
-fn reports(info: Value, temp: Value, material: &'static str) -> ReportFn {
+fn reports(info: Value, temp: Value, material: &str) -> ReportFn {
+    let material = material.to_string();
     Arc::new(move |kind| match kind {
         "info" => vec![info.clone()],
         "tempature" => vec![temp.clone()],
-        "multiColorBox" => vec![box_report(material)],
+        "multiColorBox" => vec![box_report(&material)],
         "peripherie" => vec![peripherie_report()],
         _ => vec![],
     })
@@ -831,24 +973,30 @@ fn a_reconnect_marks_open_errors_unconfirmed_and_the_same_report_confirms_them_w
     assert_eq!(c.state.errors.len(), 1);
 }
 
+/// 発生元ごとの根拠: `tempature` 由来のエラーは、`tempature` で `code` を読めたレポートでだけ閉じる。
+/// `info`・`multiColorBox`・`peripherie` が届いても、`code` の無い `tempature` が届いても閉じない。
 #[test]
-fn an_error_that_is_not_confirmed_by_the_first_round_of_reports_is_closed() {
+fn a_tempature_error_is_closed_only_by_a_tempature_report_that_has_a_code() {
     let mut c = collector_with_secrets();
     apply(&mut c, tempature_report(7));
     let occ = c.state.errors[0].occurrence;
     c.mark_unconfirmed();
     c.begin_session(Redactor::without_secrets());
-    // info だけでは閉じない(tempature の元のレポートがまだ届いていない)
     apply(
         &mut c,
         no_code(info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3")),
     );
-    assert!(c.unconfirmed.contains(&occ));
-    assert_eq!(c.state.errors.len(), 1);
-    // tempature に code が無い(確かめられない)・multiColorBox が届いて、3 つがそろうと閉じる
-    apply(&mut c, no_code(tempature_report(200)));
-    assert_eq!(c.state.errors.len(), 1);
+    apply(
+        &mut c,
+        info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),
+    );
     apply(&mut c, box_report("PLA"));
+    apply(&mut c, peripherie_report());
+    apply(&mut c, no_code(tempature_report(200)));
+    assert!(c.unconfirmed.contains(&occ));
+    assert_eq!(c.state.errors.len(), 1, "根拠が届くまで閉じない");
+    // code を読めた tempature(正常)で閉じる
+    apply(&mut c, tempature_report(200));
     assert!(c.state.errors.is_empty());
     assert!(c.unconfirmed.is_empty());
     // もう一度 7 で届けば、新しい発生(番号は進む)
@@ -856,24 +1004,113 @@ fn an_error_that_is_not_confirmed_by_the_first_round_of_reports_is_closed() {
     assert_ne!(c.state.errors[0].occurrence, occ);
 }
 
+/// `tempature` 由来のエラーが同じコードで届けば、同じ発生番号のまま確かめられる。
 #[test]
-fn two_valid_infos_settle_the_unconfirmed_errors_and_a_failed_job_is_forgotten() {
+fn a_tempature_error_with_the_same_code_keeps_its_number() {
+    let mut c = collector_with_secrets();
+    apply(&mut c, tempature_report(7));
+    let occ = c.state.errors[0].occurrence;
+    c.mark_unconfirmed();
+    c.begin_session(Redactor::without_secrets());
+    apply(&mut c, tempature_report(7));
+    assert!(c.unconfirmed.is_empty());
+    assert_eq!(c.state.errors[0].occurrence, occ);
+}
+
+/// `info` 由来のエラーは、有効な `info` で閉じる(`code` が無くても、有効なら閉じる)。有効でない `info`
+/// (読める項目が無い)では閉じない。
+#[test]
+fn an_info_error_is_closed_by_a_valid_info_only() {
+    let mut c = collector_with_secrets();
+    apply(
+        &mut c,
+        info_report(5, "e", "f.gcode.3mf", "Anycubic Kobra 3"),
+    );
+    let occ = c.state.errors[0].occurrence;
+    c.mark_unconfirmed();
+    c.begin_session(Redactor::without_secrets());
+    apply(&mut c, tempature_report(200));
+    apply(&mut c, box_report("PLA"));
+    // 読める項目が 1 つも無い info(有効ではない)・code の無い空の data
+    apply(&mut c, json!({"type": "info", "data": {}}));
+    apply(&mut c, json!({"type": "info", "data": "x"}));
+    assert!(c.unconfirmed.contains(&occ));
+    apply(
+        &mut c,
+        no_code(info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3")),
+    );
+    assert!(c.state.errors.is_empty(), "{:?}", c.state.errors);
+    assert!(c.unconfirmed.is_empty());
+}
+
+/// `print` 由来のエラーは、`print` で `code` を読めたレポートでだけ閉じる。
+#[test]
+fn a_print_error_is_closed_only_by_a_print_report_with_a_code() {
+    let mut c = collector_with_secrets();
+    apply(&mut c, json!({"type": "print", "code": 9, "msg": ""}));
+    let occ = c.state.errors[0].occurrence;
+    c.mark_unconfirmed();
+    c.begin_session(Redactor::without_secrets());
+    apply(
+        &mut c,
+        info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),
+    );
+    apply(&mut c, tempature_report(200));
+    apply(&mut c, box_report("PLA"));
+    apply(&mut c, json!({"type": "print", "msg": ""}));
+    assert!(c.unconfirmed.contains(&occ) && c.state.errors.len() == 1);
+    apply(&mut c, json!({"type": "print", "code": 200}));
+    assert!(c.state.errors.is_empty() && c.unconfirmed.is_empty());
+}
+
+/// ジョブの失敗は、`project` を読めた `info` で確かめる・閉じる。`project` の無い `info` や `project: {}` では動かさない。
+#[test]
+fn a_failed_job_is_settled_only_by_an_info_whose_project_is_readable() {
+    let failed = json!({"type": "info", "action": "report", "code": 200, "data": {
+        "state": "free",
+        "project": {"filename": "f.gcode.3mf", "state": "failed", "print_status": 3, "progress": 10, "task_id": 3}}});
+    let mut c = collector_with_secrets();
+    apply(&mut c, failed);
+    assert_eq!(c.state.errors.len(), 1);
+    c.mark_unconfirmed();
+    c.begin_session(Redactor::without_secrets());
+    // project の鍵が無い・空・型違いの info は有効でも、ジョブの失敗は動かさない
+    for data in [
+        json!({"state": "free"}),
+        json!({"state": "free", "project": {}}),
+        json!({"state": "free", "project": 5}),
+    ] {
+        let r = apply(
+            &mut c,
+            json!({"type": "info", "action": "report", "code": 200, "data": data}),
+        );
+        assert!(r.valid_info);
+        assert_eq!(c.state.errors.len(), 1, "{:?}", c.state.errors);
+        assert!(!c.unconfirmed.is_empty());
+    }
+    // project が null(ジョブなし)なら閉じる
+    apply(
+        &mut c,
+        json!({"type": "info", "action": "report", "code": 200, "data": {"state": "free", "project": null}}),
+    );
+    assert!(c.state.errors.is_empty());
+    assert!(c.state.failed_job.is_none());
+    assert!(c.unconfirmed.is_empty());
+}
+
+#[test]
+fn a_new_job_after_reconnecting_closes_the_failed_job() {
     let mut c = collector_with_secrets();
     let failed = json!({"type": "info", "action": "report", "code": 200, "data": {
         "state": "free",
         "project": {"filename": "f.gcode.3mf", "state": "failed", "print_status": 3, "progress": 10, "task_id": 3}}});
-    apply(&mut c, failed.clone());
-    assert_eq!(c.state.errors.len(), 1);
-    assert!(c.state.failed_job.is_some());
+    apply(&mut c, failed);
     c.mark_unconfirmed();
     c.begin_session(Redactor::without_secrets());
-    // 1 回目の info は別のジョブ(終わっていない)なので、失敗は確かめられない
     let other = json!({"type": "info", "action": "report", "code": 200, "data": {
         "state": "busy",
         "project": {"filename": "other.gcode.3mf", "state": "printing", "print_status": 1, "progress": 1, "task_id": 4}}});
-    apply(&mut c, other.clone());
     apply(&mut c, other);
-    // 別のジョブの開始で、ジョブの失敗は閉じる(あるいは 2 回目の info で確かめ直しが終わって閉じる)
     assert!(c.state.errors.is_empty(), "{:?}", c.state.errors);
     assert!(c.state.failed_job.is_none());
     assert!(c.unconfirmed.is_empty());
@@ -896,28 +1133,201 @@ fn a_failed_job_that_is_reported_again_after_reconnecting_keeps_its_occurrence()
     assert!(c.state.failed_job.is_some());
 }
 
-#[test]
-fn a_new_session_forgets_the_feed_codes_of_the_old_one() {
+fn ace_get_info(boxes: Value) -> Value {
+    json!({"type": "multiColorBox", "action": "getInfo", "code": 200, "data": {"multi_color_box": boxes}})
+}
+
+fn ace_partial(action: &str, boxes: Value) -> Value {
+    json!({"type": "multiColorBox", "action": action, "code": 200, "data": {"multi_color_box": boxes}})
+}
+
+fn ace_feed_error(c: &Collector) -> Option<(u64, i64)> {
+    c.state
+        .errors
+        .iter()
+        .find(|e| e.source == ErrorSource::AceFeed)
+        .map(|e| (e.occurrence, e.code))
+}
+
+/// 給紙のエラーのあとでつなぎ直す。箱の値(古い接続のもの)は残るが、この接続で届くまで確かめたことにしない。
+fn reconnected_with_ace_error(boxes: Value) -> (Collector, u64) {
     let mut c = collector_with_secrets();
-    let bad_box = json!({"type": "multiColorBox", "action": "getInfo", "code": 200, "data": {
-        "multi_color_box": [{"id": 0, "feed_status": {"code": 31}, "slots": []}]}});
-    apply(&mut c, bad_box);
-    assert!(
-        c.state
-            .errors
-            .iter()
-            .any(|e| e.source == ErrorSource::AceFeed)
-    );
+    apply(&mut c, ace_get_info(boxes));
+    let (occ, _) = ace_feed_error(&c).expect("給紙のエラーが開く");
     c.mark_unconfirmed();
     c.begin_session(Redactor::without_secrets());
-    assert!(c.state.ace.iter().all(|b| b.feed_code.is_none()));
-    // feed_status を含まない部分更新では、古い code で確かめられた扱いにならない
+    assert!(c.unconfirmed.contains(&occ));
+    (c, occ)
+}
+
+#[test]
+fn an_ace_partial_update_does_not_settle_the_feed_error_before_get_info() {
+    let (mut c, occ) = reconnected_with_ace_error(json!([{"id": 0, "feed_status": {"code": 31}}]));
+    // feed_status を含まない部分更新(autoUpdateInfo・autoUpdateDryStatus・id なし)・読めない箱
+    for r in [
+        ace_partial("autoUpdateInfo", json!([{"id": 0, "loaded_slot": 2}])),
+        ace_partial("autoUpdateDryStatus", json!([{"id": 0, "temp": 40}])),
+        ace_partial("autoUpdateInfo", json!([{"loaded_slot": 1}])),
+        ace_partial("autoUpdateInfo", json!([{"id": "x"}])),
+        // 箱が 1 つも読めない getInfo(箱全体の状態はわからない)
+        ace_get_info(json!([])),
+        json!({"type": "multiColorBox", "action": "getInfo", "code": 200, "data": {}}),
+        json!({"type": "multiColorBox", "action": "getInfo", "code": 200}),
+        // 返事の形が違う(action が getInfo でない)箱の一覧
+        ace_partial("setInfo", json!([{"id": 0, "slots": []}])),
+    ] {
+        apply(&mut c, r);
+        assert_eq!(
+            ace_feed_error(&c).map(|e| e.0),
+            Some(occ),
+            "閉じない・番号が変わらない"
+        );
+        assert!(c.unconfirmed.contains(&occ), "未確認のまま");
+    }
+    // getInfo が同じコードを返せば、同じ発生番号のまま確かめられる
     apply(
         &mut c,
-        json!({"type": "multiColorBox", "action": "autoUpdateInfo", "code": 200,
-        "data": {"multi_color_box": [{"id": 0, "loaded_slot": 2}]}}),
+        ace_get_info(json!([{"id": 0, "feed_status": {"code": 31}}])),
     );
-    assert_eq!(c.unconfirmed.len(), 1);
+    assert_eq!(ace_feed_error(&c), Some((occ, 31)));
+    assert!(c.unconfirmed.is_empty());
+}
+
+#[test]
+fn an_ace_partial_update_with_the_old_error_code_confirms_it_for_that_box() {
+    // 給紙の部分更新(feedFilament)が、同じ箱の feed_status.code を同じ値で届けた: 確かめられる
+    let (mut c, occ) = reconnected_with_ace_error(json!([{"id": 0, "feed_status": {"code": 31}}]));
+    apply(
+        &mut c,
+        ace_partial(
+            "feedFilament",
+            json!([{"id": 0, "feed_status": {"code": 31}}]),
+        ),
+    );
+    assert_eq!(ace_feed_error(&c), Some((occ, 31)));
+    assert!(c.unconfirmed.is_empty());
+}
+
+#[test]
+fn a_get_info_without_the_error_closes_it_and_old_codes_do_not_reopen_it() {
+    let (mut c, occ) = reconnected_with_ace_error(json!([{"id": 0, "feed_status": {"code": 31}}]));
+    // 返事に feed_status が無い(箱は読めた): 箱全体の状態がわかる返事なので、確かめられなかったエラーは閉じる
+    apply(&mut c, ace_get_info(json!([{"id": 0, "loaded_slot": 1}])));
+    assert!(ace_feed_error(&c).is_none(), "{:?}", c.state.errors);
+    assert!(c.unconfirmed.is_empty());
+    // 古い code は捨てている: 次の部分更新で、同じエラーを新しい番号で開き直さない
+    apply(
+        &mut c,
+        ace_partial("autoUpdateInfo", json!([{"id": 0, "loaded_slot": 2}])),
+    );
+    assert!(ace_feed_error(&c).is_none(), "{occ}: {:?}", c.state.errors);
+    // 明示的な正常値(200)で届いたときも閉じる
+    let (mut c, _) = reconnected_with_ace_error(json!([{"id": 0, "feed_status": {"code": 31}}]));
+    apply(
+        &mut c,
+        ace_partial(
+            "feedFilament",
+            json!([{"id": 0, "feed_status": {"code": 200}}]),
+        ),
+    );
+    assert!(ace_feed_error(&c).is_none());
+    assert!(c.unconfirmed.is_empty());
+}
+
+/// 複数の箱: 正常な箱だけ更新されても、別の箱のエラーは閉じない・確かめられない。
+#[test]
+fn a_normal_box_update_does_not_close_another_boxs_feed_error() {
+    for (bad, ok) in [(0u8, 1u8), (1, 0)] {
+        let boxes = json!([
+            {"id": bad, "feed_status": {"code": 31}},
+            {"id": ok, "feed_status": {"code": 200}},
+        ]);
+        let (mut c, occ) = reconnected_with_ace_error(boxes);
+        // 正常な箱の部分更新(feed_status.code = 200 を明示)
+        apply(
+            &mut c,
+            ace_partial(
+                "feedFilament",
+                json!([{"id": ok, "feed_status": {"code": 200}}]),
+            ),
+        );
+        assert_eq!(ace_feed_error(&c), Some((occ, 31)), "bad={bad}");
+        assert!(
+            c.unconfirmed.contains(&occ),
+            "bad={bad}: 確かめられていない"
+        );
+        // 正常な箱が feed_status を含まない部分更新でも同じ
+        apply(
+            &mut c,
+            ace_partial("autoUpdateInfo", json!([{"id": ok, "loaded_slot": 0}])),
+        );
+        assert_eq!(ace_feed_error(&c).map(|e| e.0), Some(occ), "bad={bad}");
+        assert!(c.unconfirmed.contains(&occ));
+        // エラーの箱が明示的な正常値を届けたら閉じる
+        apply(
+            &mut c,
+            ace_partial(
+                "feedFilament",
+                json!([{"id": bad, "feed_status": {"code": 200}}]),
+            ),
+        );
+        assert!(
+            ace_feed_error(&c).is_none(),
+            "bad={bad}: {:?}",
+            c.state.errors
+        );
+        assert!(c.unconfirmed.is_empty());
+    }
+}
+
+/// 2 つの箱がどちらもエラー: 片方が正常になると、残ったもう片方のコードで新しい発生になる(確かめられるまで未確認)。
+#[test]
+fn when_one_of_two_failing_boxes_recovers_the_remaining_error_is_not_confirmed_by_old_values() {
+    let boxes = json!([
+        {"id": 0, "feed_status": {"code": 31}},
+        {"id": 1, "feed_status": {"code": 32}},
+    ]);
+    let (mut c, occ) = reconnected_with_ace_error(boxes);
+    apply(
+        &mut c,
+        ace_partial(
+            "feedFilament",
+            json!([{"id": 0, "feed_status": {"code": 200}}]),
+        ),
+    );
+    // 残るのは箱 1 の古い値(32)。新しい発生でも、確かめられるまでは未確認
+    let (new_occ, code) = ace_feed_error(&c).expect("箱 1 のエラーが残る");
+    assert_eq!(code, 32);
+    assert_ne!(new_occ, occ);
+    assert!(c.unconfirmed.contains(&new_occ));
+    // 箱 1 が同じコードを届ければ確かめられる
+    apply(
+        &mut c,
+        ace_partial(
+            "feedFilament",
+            json!([{"id": 1, "feed_status": {"code": 32}}]),
+        ),
+    );
+    assert_eq!(ace_feed_error(&c), Some((new_occ, 32)));
+    assert!(c.unconfirmed.is_empty());
+}
+
+#[test]
+fn the_first_valid_info_time_is_recorded_once() {
+    let mut c = collector_with_secrets();
+    let t0 = Instant::now();
+    c.apply(
+        tempature_report(200).to_string().as_bytes(),
+        t0,
+        SystemTime::UNIX_EPOCH,
+    );
+    assert!(c.first_info_at.is_none());
+    let t1 = t0 + Duration::from_millis(5);
+    let t2 = t0 + Duration::from_millis(9);
+    let info = info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3").to_string();
+    c.apply(info.as_bytes(), t1, SystemTime::UNIX_EPOCH);
+    c.apply(info.as_bytes(), t2, SystemTime::UNIX_EPOCH);
+    assert_eq!((c.first_info_at, c.last_info_at), (Some(t1), Some(t2)));
 }
 
 #[test]
@@ -1036,20 +1446,15 @@ fn a_tls_connection_to_a_plaintext_peer_or_a_closed_port_fails_with_a_kind_only(
 
 // ---- AC12: 秘密を出さない ----
 
-#[test]
-fn nothing_the_printer_sends_leaks_into_logs_debug_snapshots_or_check_output() {
-    // 認証の欄に加えて、msg・filename・機種名・材質にも秘密と IP・MAC・URL を混ぜる
-    let mixed =
-        format!("{TOKEN} {PASS} {USER} {DEVICE_ID} {LOCAL} {MAC} http://{LOCAL}:9/x?k={TOKEN}");
+/// 偽の秘密(token・password・user・deviceId・IP・MAC・URL)を混ぜた値を返すブローカーで worker を動かし、取り込んだ値
+/// (`PrinterState`・`PrinterSnapshot` の `Debug`)と出力(ログ・`LinkError`・`ConfigPrinter` の `Debug`・
+/// `printer-check`)のどちらにも出ないことを確かめる。混ぜる場所は、エラーの原文(`msg`)に加えて、
+/// ファイル名・機種名・FW・材質。
+fn ac12_case(name: &str, msg: &str, file: &str, model: &str, fw: &str, material: &str) {
     let dirty = reports(
-        info_report(
-            5,
-            &mixed,
-            &format!("{TOKEN}-{DEVICE_ID}.gcode.3mf"),
-            &format!("Model {TOKEN}"),
-        ),
+        info_report_fw(5, msg, file, model, fw),
         tempature_report(200),
-        "PLA",
+        material,
     );
     let rig = Rig::new(true, vec![Sc::Serve(dirty.clone(), false)]);
     let h = Harness::new();
@@ -1068,13 +1473,38 @@ fn nothing_the_printer_sends_leaks_into_logs_debug_snapshots_or_check_output() {
     h.stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
     let snap = shared.load();
-    // 取り込んだ状態の時点で消えている
-    let state = format!("{:?}", snap.state);
-    assert_no_secret("PrinterState の Debug", &state);
-    assert_no_secret("PrinterSnapshot の Debug", &format!("{snap:?}"));
-    // 秘密を含む機種名(`model`)は使わず、次の候補(`printerName`)になる
-    assert_eq!(snap.state.model_name.as_deref(), Some("Anycubic Kobra 3"));
-    assert!(snap.state.errors[0].msg.contains("***"));
+    // 取り込んだ状態の時点で消えている(値そのものを調べる。Debug だけに頼らない)
+    let st = &snap.state;
+    let fields: Vec<String> = [
+        st.model_name.clone(),
+        st.firmware.clone(),
+        st.printer_state.clone(),
+        st.job.as_ref().and_then(|j| j.filename.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(st.errors.iter().map(|e| e.msg.clone()))
+    .chain(
+        st.ace
+            .iter()
+            .flat_map(|b| b.slots.iter().filter_map(|s| s.material.clone())),
+    )
+    .collect();
+    for f in &fields {
+        assert_no_secret(&format!("{name}: 取り込んだ値"), f);
+    }
+    assert_no_secret(
+        &format!("{name}: PrinterState の Debug"),
+        &format!("{:?}", snap.state),
+    );
+    assert_no_secret(
+        &format!("{name}: PrinterSnapshot の Debug"),
+        &format!("{snap:?}"),
+    );
+    assert!(
+        !st.errors[0].msg.is_empty(),
+        "{name}: エラーの原文は伏せて残す"
+    );
     for l in h.log_lines() {
         assert_no_secret("ログ", &l);
     }
@@ -1091,6 +1521,8 @@ fn nothing_the_printer_sends_leaks_into_logs_debug_snapshots_or_check_output() {
     ] {
         assert_no_secret("LinkError", &format!("{e:?} {e}"));
     }
+    // 設定の Debug は host を出さない
+    assert_no_secret("ConfigPrinter の Debug", &format!("{:?}", local_config()));
 
     // printer-check の出力
     let rig = Rig::new(true, vec![Sc::Serve(dirty, false)]);
@@ -1102,8 +1534,8 @@ fn nothing_the_printer_sends_leaks_into_logs_debug_snapshots_or_check_output() {
         h.stop.clone(),
         Duration::from_secs(10),
     );
-    assert_eq!(out.code, 0, "{}", out.text);
-    assert_no_secret("printer-check の出力", &out.text);
+    assert_eq!(out.code, 0, "{name}: {}", out.text);
+    assert_no_secret(&format!("{name}: printer-check の出力"), &out.text);
     assert!(
         out.text.contains("error source=info code=5 confirmed=yes"),
         "{}",
@@ -1114,6 +1546,43 @@ fn nothing_the_printer_sends_leaks_into_logs_debug_snapshots_or_check_output() {
         !out.text.contains(".gcode.3mf"),
         "ファイル名は出さない: {}",
         out.text
+    );
+    for h in h.log_lines() {
+        assert_no_secret("ログ(printer-check)", &h);
+    }
+}
+
+#[test]
+fn nothing_the_printer_sends_leaks_into_logs_debug_snapshots_or_check_output() {
+    // 認証の欄に加えて、msg・filename・機種名・FW・材質のすべてに、秘密と IP・MAC・URL を混ぜる
+    let url = format!("http://{LOCAL}:9/x?k={TOKEN}");
+    let mixed = format!("{TOKEN} {PASS} {USER} {DEVICE_ID} {LOCAL} {MAC} {url}");
+    ac12_case(
+        "全部混ぜる",
+        &mixed,
+        &format!("{TOKEN}-{DEVICE_ID}-{MAC}.gcode.3mf"),
+        &format!("Model {TOKEN}"),
+        &format!("2.4.6 {PASS} {mixed}"),
+        &format!("PLA {mixed}"),
+    );
+    // 秘密の値そのものではなく、IP・MAC・URL だけが入ったもの(値ではなく形で伏せる)
+    let net = format!("{LOCAL} {MAC} http://{LOCAL}:9/x");
+    ac12_case(
+        "IP・MAC・URL だけ",
+        &net,
+        &format!("{LOCAL}-{MAC}.gcode.3mf"),
+        &format!("Model {net}"),
+        &format!("2.4.6 {net}"),
+        &format!("PLA {net}"),
+    );
+    // 材質・FW・機種名だけが秘密そのもの
+    ac12_case(
+        "FW・材質・機種名だけ",
+        "ok",
+        "plain.gcode.3mf",
+        TOKEN,
+        DEVICE_ID,
+        USER,
     );
 }
 
@@ -1198,15 +1667,19 @@ fn printer_check_stops_at_its_own_deadline_even_when_the_attempt_is_stuck() {
     // 無応答のブローカー。接続の期限(試験では 250ms)より先に、check の期限(100ms)が来る
     let rig = Rig::new(true, vec![Sc::Silent]);
     let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    // 接続の期限(CONNACK 待ち)は check の期限より十分長くして、止めるのは check の期限だけにする
+    wiring.timings.connack_wait = Duration::from_secs(30);
+    let limit = Duration::from_millis(300);
     let started = Instant::now();
-    let out = check::run_with(
-        LOCAL.into(),
-        60,
-        rig.wiring(&h),
-        h.stop.clone(),
-        Duration::from_millis(100),
+    let out = check::run_with(LOCAL.into(), 60, wiring, h.stop.clone(), limit);
+    let elapsed = started.elapsed();
+    // 期限ちょうどから、確認の間隔(50ms)と実行の揺れを足した上限までに戻る
+    assert!(elapsed >= limit, "期限より早く終わった: {elapsed:?}");
+    assert!(
+        elapsed < limit + Duration::from_millis(800),
+        "期限に近い時間で戻る: {elapsed:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(out.code, 1);
     assert!(out.text.contains("failed reason=timeout"), "{}", out.text);
 }
@@ -1338,4 +1811,547 @@ fn printer_check_rejects_a_bad_config_before_touching_the_network() {
     cfg.host = LOCAL.into();
     cfg.poll_secs = 1;
     assert_eq!(check::run(&cfg, 1), 2);
+}
+
+// ---- printer-check の期限(最初の有効な info の受信時刻で決める) ----
+
+fn snap_with_first_info(at: Option<Instant>) -> PrinterSnapshot {
+    PrinterSnapshot {
+        first_info_at: at,
+        last_info_at: at,
+        link: if at.is_some() {
+            Link::Online
+        } else {
+            Link::Connecting
+        },
+        ..PrinterSnapshot::initial()
+    }
+}
+
+/// 期限の直前・ちょうど・直後(時計は渡した `Instant`)。経過時間も受信時刻から出す。
+#[test]
+fn printer_check_decides_by_the_time_the_first_valid_info_was_received() {
+    let started = Instant::now();
+    let limit = Duration::from_secs(10);
+    let ms = Duration::from_millis;
+    let before = snap_with_first_info(Some(started + limit - ms(1)));
+    let at = snap_with_first_info(Some(started + limit));
+    let after = snap_with_first_info(Some(started + limit + ms(1)));
+    assert_eq!(
+        check::info_after(&before, started, limit),
+        Some(limit - ms(1))
+    );
+    assert_eq!(check::info_after(&at, started, limit), Some(limit));
+    assert_eq!(check::info_after(&after, started, limit), None);
+    assert_eq!(
+        check::info_after(&snap_with_first_info(None), started, limit),
+        None
+    );
+    // 期限のあとに読んだスナップショットでも、受信が期限の直前なら成功の出力、直後なら失敗の出力
+    let late = started + limit + ms(30);
+    assert!(check::is_done(&before, started, late, limit, false));
+    assert!(check::is_done(&after, started, late, limit, false));
+    // 期限の前に info を受けていて、まだ猶予(3 秒)も返事の組もそろわないあいだは終わらない
+    let early = snap_with_first_info(Some(started + ms(100)));
+    assert!(!check::is_done(
+        &early,
+        started,
+        started + ms(200),
+        limit,
+        false
+    ));
+    assert!(check::is_done(
+        &early,
+        started,
+        started + ms(200),
+        limit,
+        true
+    ));
+    assert!(check::is_done(
+        &early,
+        started,
+        started + ms(100) + Duration::from_secs(3),
+        limit,
+        false
+    ));
+    // info がまだ無いときは、期限か接続の終わりまで待つ
+    let none = snap_with_first_info(None);
+    assert!(!check::is_done(
+        &none,
+        started,
+        started + limit - ms(1),
+        limit,
+        false
+    ));
+    assert!(check::is_done(
+        &none,
+        started,
+        started + limit,
+        limit,
+        false
+    ));
+    assert!(check::is_done(&none, started, started + ms(1), limit, true));
+    // 期限のあとに届いた info は、読んだ時点で何があっても失敗の出力になる
+    let out = check::render_snapshot(&after, started, limit);
+    assert_eq!(out.code, 1, "{}", out.text);
+    let out = check::render_snapshot(&before, started, limit);
+    assert_eq!(out.code, 0, "{}", out.text);
+    assert!(
+        out.text
+            .contains(&format!("elapsed_ms={}", (limit - ms(1)).as_millis())),
+        "{}",
+        out.text
+    );
+}
+
+/// 遅れて返すブローカー: 期限より前に届けば成功し、経過時間はおおよそその遅れ。期限より後なら失敗。
+#[test]
+fn printer_check_with_a_delayed_info_succeeds_before_the_limit_and_fails_after_it() {
+    let delay = Duration::from_millis(400);
+    let rig = Rig::new(true, vec![Sc::Delayed(delay, good())]);
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.timings.info_dead = Duration::from_secs(20);
+    wiring.timings.connack_wait = Duration::from_secs(20);
+    let out = check::run_with(
+        LOCAL.into(),
+        60,
+        wiring,
+        h.stop.clone(),
+        Duration::from_secs(15),
+    );
+    assert_eq!(out.code, 0, "{}", out.text);
+    let ms: u64 = out
+        .text
+        .split("elapsed_ms=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .expect("elapsed_ms");
+    assert!(
+        (400..=5_000).contains(&ms),
+        "遅れの分だけかかった(受信時刻から出す): {ms}ms"
+    );
+    // 期限(300ms)より遅れて届く
+    let rig = Rig::new(true, vec![Sc::Delayed(Duration::from_millis(900), good())]);
+    let h = Harness::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.timings.info_dead = Duration::from_secs(20);
+    wiring.timings.connack_wait = Duration::from_secs(20);
+    let started = Instant::now();
+    let out = check::run_with(
+        LOCAL.into(),
+        60,
+        wiring,
+        h.stop.clone(),
+        Duration::from_millis(300),
+    );
+    assert!(started.elapsed() < Duration::from_millis(300 + 800));
+    assert_eq!(out.code, 1, "{}", out.text);
+    assert!(out.text.contains("failed reason=timeout"), "{}", out.text);
+    assert!(!out.text.contains("printer-check: ok"), "{}", out.text);
+}
+
+// ---- TLS の期限: ハンドシェイク全体 ----
+
+/// 平文の TCP で ClientHello を受け、(a) 何も返さない (b) TLS のレコードのヘッダを送って本文を 1 バイトずつ
+/// 遅らせて返す。どちらも、1 回の読み取りのタイムアウトではなく、ハンドシェイク全体の期限(`tls_handshake`)で戻る。
+#[test]
+fn the_tls_deadline_covers_the_whole_handshake() {
+    for (name, drip) in [
+        ("何も返さない", None),
+        ("1 バイトずつ遅らせる", Some(Duration::from_millis(50))),
+    ] {
+        let l = TcpListener::bind((LOCAL, 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        let server = std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else {
+                return;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = s.set_nodelay(true);
+            let mut buf = [0u8; 4096];
+            // ClientHello を 1 回読む
+            while !d.load(Ordering::Relaxed) {
+                match s.read(&mut buf) {
+                    Ok(_) => break,
+                    Err(e) if is_timeout(&e) => {}
+                    Err(_) => return,
+                }
+            }
+            match drip {
+                None => {
+                    while !d.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Some(gap) => {
+                    // handshake のレコード(長さ 16000)のヘッダ。本文は 1 バイトずつ、`tls_handshake` より短い間隔で
+                    let mut bytes = vec![0x16, 0x03, 0x03, 0x3E, 0x80];
+                    bytes.extend(std::iter::repeat_n(0x02u8, 4000));
+                    for b in bytes {
+                        if d.load(Ordering::Relaxed) || s.write_all(&[b]).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(gap);
+                    }
+                }
+            }
+        });
+        let t = Timings {
+            tls_handshake: Duration::from_millis(400),
+            ..test_timings()
+        };
+        let started = Instant::now();
+        let r = TlsConnector::new()
+            .unwrap()
+            .connect(Ipv4Addr::LOCALHOST, port, &t)
+            .err();
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(r, Some(LinkError::Timeout), "{name}");
+        assert!(elapsed >= Duration::from_millis(350), "{name}: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(400 + 700),
+            "{name}: 期限に近い時間で戻る: {elapsed:?}"
+        );
+    }
+}
+
+// ---- AC4: panic はレポートの合成の途中でも Offline(Internal) になり、次の試行へ進む ----
+
+/// 待ちに入る時点ごとの公開(`Offline` の理由を見る)を集めながら、`rounds` 回の「試す → 待つ」を回す。
+fn run_rounds(rig: &Rig, h: &Harness, rounds: usize) -> Vec<Arc<PrinterSnapshot>> {
+    let shared = Shared::new();
+    let mut wiring = rig.wiring(h);
+    let seen: Arc<Mutex<Vec<Arc<PrinterSnapshot>>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (shared, seen, stop, sleeps) = (
+            shared.clone(),
+            seen.clone(),
+            h.stop.clone(),
+            h.sleeps.clone(),
+        );
+        wiring.sleep = Box::new(move |d| {
+            sleeps.lock().unwrap().push(d);
+            let mut v = seen.lock().unwrap();
+            v.push(shared.load());
+            if v.len() >= rounds {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    let handle = spawn(&local_config(), wiring, shared, h.stop.clone()).unwrap();
+    handle.join().unwrap();
+    seen.lock().unwrap().clone()
+}
+
+#[test]
+fn a_panic_while_composing_a_report_restores_the_state_and_the_next_round_hits_discovery_and_control()
+ {
+    install_panic_hook();
+    // 1 つ目(info)は公開され、2 つ目(tempature: ノズル 111 度)の合成の途中で panic する
+    let temp = json!({"type": "tempature", "action": "query", "code": 200, "msg": "",
+        "data": {"curr_hotbed_temp": 50, "curr_nozzle_temp": 111, "target_hotbed_temp": 50, "target_nozzle_temp": 111}});
+    let reports_ = reports(
+        info_report(200, "done", "example-part.gcode.3mf", "Anycubic Kobra 3"),
+        temp,
+        "PLA",
+    );
+    let rig = Rig::new(true, vec![Sc::Serve(reports_, true)]);
+    let mut h = Harness::new();
+    h.panic_apply = Some(2);
+    let seen = run_rounds(&rig, &h, 2);
+    assert_eq!(seen.len(), 2);
+    // 待ちに入る時点: Offline(Internal)。途中まで書き換えた値(ノズル 111・tempature の数)は公開に残らない
+    let first = &seen[0];
+    assert!(
+        matches!(
+            first.link,
+            Link::Offline {
+                reason: LinkError::Internal,
+                ..
+            }
+        ),
+        "{:?}",
+        first.link
+    );
+    assert_eq!(
+        first.state.nozzle.current,
+        Some(240),
+        "info の値に戻っている"
+    );
+    assert_eq!(first.report_counts.get(&ReportType::Info), Some(&1));
+    assert!(!first.report_counts.contains_key(&ReportType::Tempature));
+    assert!(first.last_info_at.is_some());
+    // 次の探索の GET と制御の POST が来て、次の試行は最後まで動く(panic の差し込みは 1 回だけ)
+    assert_eq!(rig.info_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(rig.ctrl_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(rig.broker_conns.load(Ordering::Relaxed), 2);
+    assert_eq!(seen[1].state.nozzle.current, Some(111));
+    assert!(matches!(
+        seen[1].link,
+        Link::Offline {
+            reason: LinkError::Unreachable,
+            ..
+        }
+    ));
+    // 待ちは「ふつうの切断」と同じ通り道(どちらの試行も有効な info を受けているので、5 秒に戻っている)
+    assert_eq!(h.sleeps(), [5, 5]);
+    assert!(
+        h.log_lines()
+            .contains(&"printer: 内部のエラーでやり直す".to_string())
+    );
+}
+
+/// 単発の失敗(不正な SUBACK など)も、本番のループで「待ちに入る時点の Offline」と「次の探索・制御」まで確かめる。
+#[test]
+fn every_failure_kind_goes_offline_at_the_wait_and_the_loop_tries_discovery_and_control_again() {
+    let cases: Vec<(&str, Sc, LinkError)> = vec![
+        ("途中の切断", Sc::Drop, LinkError::Unreachable),
+        ("CONNACK の拒否", Sc::ConnAckRefused, LinkError::Rejected),
+        ("SUBACK の拒否(0x80)", Sc::SubAck(0x80), LinkError::Rejected),
+        ("SUBACK の戻り値が QoS 1", Sc::SubAck(0x01), LinkError::Mqtt),
+        (
+            "SUBACK のパケット ID 違い",
+            Sc::SubAckWrongId,
+            LinkError::Mqtt,
+        ),
+        ("無応答", Sc::Silent, LinkError::Timeout),
+        ("ack と PINGRESP だけ", Sc::AcksOnly, LinkError::Timeout),
+        (
+            "info のあと不正なパケット",
+            Sc::SubAckWithInfo(Tail::Garbage),
+            LinkError::Mqtt,
+        ),
+    ];
+    for (name, sc, want) in cases {
+        let rig = Rig::new(true, vec![sc]);
+        let h = Harness::new();
+        let seen = run_rounds(&rig, &h, 2);
+        assert_eq!(seen.len(), 2, "{name}");
+        for (i, s) in seen.iter().enumerate() {
+            assert!(
+                matches!(s.link, Link::Offline { reason, .. } if reason == want),
+                "{name} {i} 回目: {:?}",
+                s.link
+            );
+            assert!(!s.subscribed, "{name}");
+        }
+        assert_eq!(
+            rig.info_hits.load(Ordering::Relaxed),
+            2,
+            "{name}: 探索の GET"
+        );
+        assert_eq!(
+            rig.ctrl_hits.load(Ordering::Relaxed),
+            2,
+            "{name}: 制御の POST"
+        );
+        assert_eq!(rig.broker_conns.load(Ordering::Relaxed), 2, "{name}");
+        // 待ちは 5 秒から倍(有効な info を受けた試行のあとだけ 5 秒に戻る)
+        let want: [u64; 2] = if matches!(want, LinkError::Mqtt) && name.starts_with("info") {
+            [5, 5]
+        } else {
+            [5, 10]
+        };
+        assert_eq!(h.sleeps(), want, "{name}");
+    }
+}
+
+// ---- パケットの分割 ----
+
+/// ブローカーが CONNACK・SUBACK・PUBLISH を途中で分けて送る(1 バイトずつ、ヘッダの途中・本文の途中)。
+/// どちらも、分けなかったときと同じ状態になり、`Offline` にならない。
+#[test]
+fn packets_split_across_reads_are_assembled_into_the_same_state() {
+    for (name, split) in [
+        ("1 バイトずつ", Split::OneByte),
+        ("ヘッダの途中", Split::Header),
+    ] {
+        let rig = Rig::new(true, vec![Sc::ServeSplit(good(), split)]);
+        let h = Harness::new();
+        let mut wiring = rig.wiring(&h);
+        wiring.timings.connack_wait = Duration::from_secs(10);
+        wiring.timings.suback_wait = Duration::from_secs(10);
+        wiring.timings.info_dead = Duration::from_secs(20);
+        wiring.timings.ping_every = Duration::from_secs(60);
+        wiring.timings.poll_every = Duration::from_secs(60);
+        let shared = Shared::new();
+        let handle = spawn(&local_config(), wiring, shared.clone(), h.stop.clone()).unwrap();
+        wait_until(name, || {
+            let s = shared.load();
+            matches!(s.link, Link::Online)
+                && s.camera_present
+                && s.state.ace.len() == 1
+                && s.report_counts.len() == 4
+        });
+        let snap = shared.load();
+        h.stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert_eq!(snap.state.nozzle.current, Some(240), "{name}");
+        assert_eq!(
+            snap.state.model_name.as_deref(),
+            Some("Anycubic Kobra 3"),
+            "{name}"
+        );
+        assert_eq!(snap.state.ace[0].slots.len(), 2, "{name}");
+        assert_eq!(
+            rig.broker_conns.load(Ordering::Relaxed),
+            1,
+            "{name}: 切れていない"
+        );
+        assert_eq!(h.log_lines(), ["printer: つながった"], "{name}");
+    }
+}
+
+/// SUBACK と有効な `info` が同じ読み取りに入り、そのあとすぐ切れても、受け取った `info` は捨てない
+/// (先にパケットを処理し、そのあとで EOF を反映する)。
+#[test]
+fn an_info_that_arrives_with_the_suback_is_kept_when_the_peer_closes_right_after() {
+    let rig = Rig::new(true, vec![Sc::SubAckWithInfo(Tail::Eof)]);
+    let (reason, events, snap) = one_attempt(&rig);
+    assert_eq!(reason, LinkError::Unreachable);
+    assert!(events.contains(&Event::Subscribed));
+    assert!(
+        events.contains(&Event::Changed { valid_info: true }),
+        "{events:?}"
+    );
+    assert!(snap.last_info_at.is_some() && snap.first_info_at.is_some());
+    assert_eq!(snap.state.model_name.as_deref(), Some("Anycubic Kobra 3"));
+    assert!(matches!(
+        snap.link,
+        Link::Offline {
+            reason: LinkError::Unreachable,
+            ..
+        }
+    ));
+}
+
+/// 同じ読み取りの後半でフレームが壊れていても、前半の正常なパケット(SUBACK と `info`)は先に処理する。
+#[test]
+fn a_broken_frame_after_good_packets_in_one_read_does_not_drop_them() {
+    let rig = Rig::new(true, vec![Sc::SubAckWithInfo(Tail::Garbage)]);
+    let (reason, events, snap) = one_attempt(&rig);
+    assert_eq!(reason, LinkError::Mqtt);
+    assert!(events.contains(&Event::Subscribed), "{events:?}");
+    assert!(
+        events.contains(&Event::Changed { valid_info: true }),
+        "{events:?}"
+    );
+    assert!(snap.last_info_at.is_some());
+}
+
+/// `Wire::fill` 単体: 良いパケットのあとに壊れたフレームが続く読み取りは、良いパケットを `queue` に積み、
+/// 失敗は `queue` が空になってから返す。
+#[test]
+fn wire_fill_queues_the_good_packets_before_reporting_a_broken_frame() {
+    struct Once(Option<Vec<u8>>);
+    impl Read for Once {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.take() {
+                Some(b) => {
+                    buf[..b.len()].copy_from_slice(&b);
+                    Ok(b.len())
+                }
+                None => Ok(0),
+            }
+        }
+    }
+    impl Write for Once {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = vec![0x90, 0x03, 0x00, 0x01, 0x00];
+    bytes.extend(publish_packet("info", r#"{"type":"info"}"#));
+    bytes.extend([0x00, 0x00]);
+    let mut w = Wire::new(Box::new(Once(Some(bytes))));
+    assert_eq!(
+        w.fill(),
+        Ok(false),
+        "良いパケットがあるので、失敗はまだ返さない"
+    );
+    assert_eq!(w.queue.len(), 2);
+    // 溜まっているあいだは読まない(先に処理させる)
+    assert_eq!(w.fill(), Ok(false));
+    assert_eq!(w.queue.len(), 2);
+    w.queue.clear();
+    assert_eq!(
+        w.fill(),
+        Err(LinkError::Mqtt),
+        "queue が空になってから失敗を返す"
+    );
+    // 壊れたものだけなら、すぐ返す
+    let mut w = Wire::new(Box::new(Once(Some(vec![0x00, 0x00]))));
+    assert_eq!(w.fill(), Err(LinkError::Mqtt));
+    // 切断(EOF)は queue が空のときだけ返す
+    let mut w = Wire::new(Box::new(Once(None)));
+    assert_eq!(w.fill(), Err(LinkError::Unreachable));
+}
+
+// ---- 停止の印(探索・制御・接続の前に確かめる) ----
+
+#[test]
+fn a_stop_flag_set_during_discovery_stops_before_control_and_before_mqtt() {
+    let rig = Rig::new(true, vec![Sc::Serve(good(), false)]);
+    let h = Harness::new();
+    rig.stop_on("/info", h.stop.clone());
+    let (reason, events, _) = one_attempt_with(&rig, &h);
+    assert_eq!(reason, LinkError::Internal);
+    assert!(events.is_empty());
+    assert_eq!(rig.info_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        rig.ctrl_hits.load(Ordering::Relaxed),
+        0,
+        "制御の POST は送らない"
+    );
+    assert_eq!(rig.broker_conns.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_stop_flag_set_during_control_stops_before_the_mqtt_connection() {
+    let rig = Rig::new(true, vec![Sc::Serve(good(), false)]);
+    let h = Harness::new();
+    rig.stop_on("/ctrl", h.stop.clone());
+    let (reason, events, _) = one_attempt_with(&rig, &h);
+    assert_eq!(reason, LinkError::Internal);
+    assert!(events.is_empty());
+    assert_eq!(rig.ctrl_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        rig.broker_conns.load(Ordering::Relaxed),
+        0,
+        "MQTT にはつながない"
+    );
+}
+
+/// Provider(キオスクと同じ寿命)を捨てると、worker の停止の印が立ち、worker のスレッドが終わる。
+#[test]
+fn dropping_the_provider_stops_the_worker() {
+    let rig = Rig::new(true, vec![Sc::Serve(good(), false)]);
+    let h = Harness::new();
+    let shared = Shared::new();
+    let handle = spawn(
+        &local_config(),
+        rig.wiring(&h),
+        shared.clone(),
+        h.stop.clone(),
+    )
+    .unwrap();
+    let provider = crate::printer::PrinterProvider::with_stop(shared.clone(), h.stop.clone());
+    wait_until("つながる", || {
+        matches!(shared.load().link, Link::Online)
+    });
+    assert!(!h.stop.load(Ordering::Relaxed));
+    drop(provider);
+    assert!(h.stop.load(Ordering::Relaxed));
+    let t = Instant::now();
+    handle.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(5));
 }

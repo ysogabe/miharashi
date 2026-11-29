@@ -18,6 +18,7 @@ pub mod worker;
 use crate::screen::{Provider, World};
 use report::{PrinterError, PrinterState, ReportType};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,8 @@ pub struct PrinterSnapshot {
     pub reached_subscribe: bool,
     /// 最後に有効な `info` を受けた時刻(STALE の判定に使う)
     pub last_info_at: Option<Instant>,
+    /// 最初の有効な `info` を受けた時刻(一度入れたら変わらない。`printer-check` の成否と経過時間の元)
+    pub first_info_at: Option<Instant>,
     pub state: PrinterState,
     /// つなぎ直したあと、まだ確かめられていないエラーの発生番号(`state.errors` の一部)
     pub unconfirmed: BTreeSet<u64>,
@@ -153,6 +156,7 @@ impl PrinterSnapshot {
             subscribed: false,
             reached_subscribe: false,
             last_info_at: None,
+            first_info_at: None,
             state: PrinterState::default(),
             unconfirmed: BTreeSet::new(),
             temps: TempHistory::default(),
@@ -238,14 +242,29 @@ impl Default for Shared {
 }
 
 /// 取得した最新値を毎周期 `World::printer` に写す。ブロックしない。世代が変わったときだけ `Arc` を差し替える
-/// (中身は複製しない)。
+/// (中身は複製しない)。キオスクと同じ寿命で、捨てられるときに worker の停止の印を立てる(待たない)。
 pub struct PrinterProvider {
     shared: Shared,
+    stop: Arc<AtomicBool>,
 }
 
 impl PrinterProvider {
+    /// 停止の印を持たない(worker を起動していない)Provider。
+    #[cfg(test)]
     pub fn new(shared: Shared) -> Self {
-        Self { shared }
+        Self::with_stop(shared, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// worker と共有する停止の印を持つ。捨てられたとき(キオスクの終わり)に印を立てる。
+    pub fn with_stop(shared: Shared, stop: Arc<AtomicBool>) -> Self {
+        Self { shared, stop }
+    }
+}
+
+impl Drop for PrinterProvider {
+    fn drop(&mut self) {
+        // worker は探索・制御・接続・読み取りの間に印を見て終わる。join はしない(終了を遅らせない)
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -264,6 +283,8 @@ impl Provider for PrinterProvider {
 /// 取得の開始結果。
 pub struct Started {
     pub shared: Shared,
+    /// worker の停止の印(`PrinterProvider::with_stop` に渡す)
+    pub stop: Arc<AtomicBool>,
 }
 
 /// 取得を始める。無効なら `None`(スレッドも作らない)。始められなければ `None`(画面も出さない)。
@@ -273,7 +294,7 @@ pub fn start(cfg: &crate::config::ConfigPrinter) -> Option<Started> {
     }
     worker::install_panic_hook();
     let shared = Shared::new();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let wiring = match worker::Wiring::production(cfg, stop.clone()) {
         Ok(w) => w,
         Err(e) => {
@@ -281,8 +302,8 @@ pub fn start(cfg: &crate::config::ConfigPrinter) -> Option<Started> {
             return None;
         }
     };
-    match worker::spawn(cfg, wiring, shared.clone(), stop) {
-        Ok(_) => Some(Started { shared }),
+    match worker::spawn(cfg, wiring, shared.clone(), stop.clone()) {
+        Ok(_) => Some(Started { shared, stop }),
         Err(_) => {
             eprintln!("printer: スレッドを起動できない");
             None

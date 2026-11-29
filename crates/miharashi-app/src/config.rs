@@ -1010,7 +1010,7 @@ pub struct ConfigDaidai {
 /// 3D プリンタの印刷状況(画面 `printer`。Issue #105、設計は docs/printer/design.md)。既定は無効。
 /// 検証は `enabled` のときだけ。エラー文に `host` と `model_dir` の値は入れない(`check-config` の出力は公開の
 /// Issue に貼られうる)。管理ページの上書き(`admin.toml`)では変えられない(つなぐ先と読む場所を変えさせない)。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConfigPrinter {
     pub enabled: bool,
@@ -1026,6 +1026,20 @@ pub struct ConfigPrinter {
     pub camera: String,
 }
 
+/// `host`(プリンタの場所)と `model_dir`(ファイルの場所)は、`Debug` に出さない(ログや panic の文に載らない)。
+impl std::fmt::Debug for ConfigPrinter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigPrinter")
+            .field("enabled", &self.enabled)
+            .field("host", &"(伏せる)")
+            .field("poll_secs", &self.poll_secs)
+            .field("stale_secs", &self.stale_secs)
+            .field("model_dir", &"(伏せる)")
+            .field("camera", &self.camera)
+            .finish()
+    }
+}
+
 impl Default for ConfigPrinter {
     fn default() -> Self {
         Self {
@@ -1039,12 +1053,20 @@ impl Default for ConfigPrinter {
     }
 }
 
-/// プリンタの host として使える文字列か: `[A-Za-z0-9.-]` の 1〜253 文字。
+/// プリンタの host として使える文字列か。IPv4 として読めればよい。そうでなければホスト名で、全体 1〜253 文字、
+/// ラベル(`.` で区切った部分)は 1〜63 文字・空でない・英数字で始まり英数字で終わる・中は英数字と `-` だけ。
 pub fn is_printer_host(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
     (1..=253).contains(&host.len())
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && host.split('.').all(|label| {
+            let b = label.as_bytes();
+            (1..=63).contains(&b.len())
+                && b.first().is_some_and(u8::is_ascii_alphanumeric)
+                && b.last().is_some_and(u8::is_ascii_alphanumeric)
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        })
 }
 
 impl ConfigPrinter {
@@ -1052,7 +1074,7 @@ impl ConfigPrinter {
     pub fn check(&self) -> Result<(), String> {
         if !is_printer_host(&self.host) {
             return Err(
-                "printer.host は必須(ホスト名か IPv4。英数字・ . ・ - の 1〜253 文字)".into(),
+                "printer.host は必須(IPv4 か、ラベルを . で区切ったホスト名。ラベルは英数字と - の 1〜63 文字で、先頭と末尾は英数字。全体 253 文字まで)".into(),
             );
         }
         if !(2..=60).contains(&self.poll_secs) {
@@ -1698,20 +1720,169 @@ fn validate_extra_servers(c: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// 設定の読み込みの失敗の文。TOML のエラー文(`Display`)は、間違った行の原文を引用する。`[printer]` の
-/// `host` などの値が `check-config` の出力(公開の Issue に貼られうる)に出ないよう、位置(行・列)と
-/// 種類の説明だけにする。
+/// 設定の鍵とセクションの名前(設定の構造体の項目名)。エラー文に項目名を添えるとき、ここにあるものだけを使う
+/// (利用者が書いた未知の名前や値は、エラー文に出さない)。`config/example.toml` の鍵が全部あることを試験で確かめる。
+const KNOWN_CONFIG_NAMES: &[&str] = &[
+    "admin",
+    "agents",
+    "aircraft",
+    "alert",
+    "alerts",
+    "allowed_hosts",
+    "avatar_dir",
+    "camera",
+    "card",
+    "card_secs",
+    "connector",
+    "cube",
+    "daidai",
+    "demo_after_secs",
+    "devices",
+    "disaster",
+    "disaster_poll_secs",
+    "disaster_radius_km",
+    "display",
+    "enabled",
+    "entity",
+    "every_photos",
+    "extra_servers",
+    "feed_path",
+    "font",
+    "forecast_area",
+    "forecast_minutes",
+    "fps",
+    "geoframe",
+    "gl_check",
+    "gpu",
+    "history_hours",
+    "history_minutes",
+    "home_assistant",
+    "home_radius_km",
+    "host",
+    "id",
+    "idle_minutes",
+    "input",
+    "interval_secs",
+    "label",
+    "layout",
+    "listen",
+    "max_rate_per_sec",
+    "max_seconds",
+    "metrics",
+    "mode",
+    "mode_entity",
+    "model",
+    "model_dir",
+    "notice_state_path",
+    "overlay_file",
+    "override_decay_minutes",
+    "panel",
+    "pause_after_input_secs",
+    "photo_interval_secs",
+    "poll_secs",
+    "power",
+    "presence_entity",
+    "price_per_kwh",
+    "printer",
+    "quake",
+    "quake_poll_secs",
+    "radius_km",
+    "rapl_helper_file",
+    "recent_hours",
+    "reconnect_max_secs",
+    "reconnect_min_secs",
+    "refresh_minutes",
+    "refresh_screens",
+    "region",
+    "renderer",
+    "room",
+    "rotation",
+    "rotation_state_dir",
+    "runtime",
+    "screen",
+    "screen_power",
+    "screens",
+    "seat",
+    "second",
+    "secs",
+    "show_minutes",
+    "show_secs",
+    "skip_if_empty",
+    "source",
+    "stale_secs",
+    "start_screen",
+    "state_file",
+    "stats_interval_secs",
+    "steps",
+    "tiles",
+    "timeout_secs",
+    "token_file",
+    "trend_hours",
+    "ui",
+    "url",
+    "video_max_fps",
+    "vrm",
+    "warn",
+];
+
+/// `a.b` の形の名前の各部分がすべて既知なら、そのまま返す。
+fn known_config_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty()
+        && name
+            .split('.')
+            .all(|p| KNOWN_CONFIG_NAMES.contains(&p.trim())))
+    .then_some(name)
+}
+
+/// 間違いの位置(バイトの位置)にある項目の名前。位置の行の `=` の左と、その上にある `[セクション]` から、
+/// 既知の名前のものだけを `printer.poll_secs` の形で返す(値は読まない)。
+fn config_item_name(text: &str, at: usize) -> Option<String> {
+    let before = text.get(..at)?;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line = text.get(line_start..)?.lines().next().unwrap_or("");
+    let key = known_config_name(line.split_once('=')?.0)?;
+    let section = before
+        .get(..line_start)?
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('['))
+        .and_then(|l| {
+            let inner = l.trim_start_matches('[');
+            known_config_name(inner.split(']').next().unwrap_or(""))
+        });
+    Some(match section {
+        Some(s) => format!("{}.{}", s.trim(), key),
+        None => key.to_string(),
+    })
+}
+
+/// 設定の読み込みの失敗の文。TOML のエラーの文(`message()` も `Display` も)は、間違った値や行を引用する。
+/// `[printer]` の `host` などの値が `check-config` の出力(公開の Issue に貼られうる)に出ないよう、エラーの文は
+/// 使わず、固定の説明(構文の誤りか、値の型・形の不一致か)と位置(行・列)、既知の項目名だけで組み立てる。
 fn toml_error_text(text: &str, e: &toml::de::Error) -> String {
-    let place = e.span().map(|r| {
+    let syntax_ok = text.parse::<toml::Table>().is_ok();
+    let what = if syntax_ok {
+        "値の型・形が合わない、または未知の項目がある"
+    } else {
+        "TOML の構文の誤り"
+    };
+    let span = e.span();
+    let place = span.as_ref().map(|r| {
         let before = text.get(..r.start).unwrap_or("");
         let line = before.matches('\n').count() + 1;
         let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
         format!("{line} 行 {col} 列: ")
     });
+    let item = (syntax_ok)
+        .then(|| span.and_then(|r| config_item_name(text, r.start)))
+        .flatten()
+        .map(|n| format!("(項目 {n})"))
+        .unwrap_or_default();
     format!(
-        "設定の読み込みに失敗: {}{}",
-        place.unwrap_or_default(),
-        e.message()
+        "設定の読み込みに失敗: {}{what}{item}",
+        place.unwrap_or_default()
     )
 }
 
@@ -2167,17 +2338,52 @@ mod tests {
             "日本語",
             "a\\u0007b",
             &"a".repeat(254),
+            "a..b",
+            ".a",
+            "a.",
+            "-host",
+            "host-",
+            "a.-b.c",
+            "a.b-.c",
+            "a_b",
+            &"a".repeat(64),
+            &format!("x.{}", "a".repeat(64)),
         ] {
             let text = format!("[printer]\nenabled = true\nhost = \"{host}\"\n");
             assert!(Config::parse(&text).is_err(), "{host:?}");
         }
+        // 全体 253 文字ちょうどの複数ラベル(63 + 1 + 63 + 1 + 63 + 1 + 61)と、63 文字のラベル
+        let long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long.len(), 253);
+        for host in [
+            long.as_str(),
+            &"a".repeat(63),
+            "a-b.c-d.example",
+            "a.b",
+            "x",
+            "192.0.2.10",
+            "255.255.255.255",
+            "1.2.3.4.example",
+            "a--b",
+        ] {
+            let text = format!("[printer]\nenabled = true\nhost = \"{host}\"\n");
+            assert!(Config::parse(&text).is_ok(), "{host:?}");
+        }
         assert!(
             Config::parse(&format!(
-                "[printer]\nenabled = true\nhost = \"{}\"\n",
-                "a".repeat(253)
+                "[printer]\nenabled = true\nhost = \"{}.a\"\n",
+                long
             ))
-            .is_ok()
+            .is_err(),
+            "254 文字"
         );
+        assert!(is_printer_host("192.0.2.10") && !is_printer_host("192.0.2."));
         assert!(
             Config::parse("[printer]\nnope = 1\n").is_err(),
             "未知のキーは不可"
@@ -2201,6 +2407,133 @@ mod tests {
                 "位置だけで原文の引用が無い: {e}"
             );
         }
+    }
+
+    /// TOML の構文・型のエラーの文は、`toml` の `message()` を使わず(そこにも入力の値が入る)、位置と固定の説明と
+    /// 既知の項目名だけ。どの項目かが行・列と名前で分かる。
+    #[test]
+    fn toml_errors_name_the_item_and_place_but_never_the_value() {
+        // (設定の文面, 出してはいけない値, 入っていてほしい文)
+        let cases: Vec<(String, &str, Vec<&str>)> = vec![
+            (
+                "[printer]\nenabled = true\nhost = \"192.0.2.10\"\npoll_secs = \"192.0.2.77\"\n"
+                    .into(),
+                "192.0.2.77",
+                vec!["4 行 13 列", "printer.poll_secs", "値の型・形"],
+            ),
+            (
+                "[printer]\nenabled = true\nhost = 5\n".into(),
+                "host = 5",
+                vec!["3 行 8 列", "printer.host"],
+            ),
+            (
+                "[printer]\nenabled = true\nhost = \"192.0.2.10\"\ncamera = [\"SECRETCAMERA\"]\n"
+                    .into(),
+                "SECRETCAMERA",
+                vec!["4 行 10 列", "printer.camera"],
+            ),
+            (
+                "[printer]\nenabled = true\nhost = \"192.0.2.77\n".into(),
+                "192.0.2.77",
+                vec!["構文の誤り", " 行 "],
+            ),
+            (
+                "[printer]\nenabled = true\nmodel_dir = \"/SECRETDIR\nhost = \"x\"\n".into(),
+                "SECRETDIR",
+                vec!["構文の誤り"],
+            ),
+            (
+                "[printer]\nSECRETKEY = 3\n".into(),
+                "SECRETKEY",
+                vec!["2 行 1 列", "未知の項目"],
+            ),
+            // ほかのセクションも同じ組み立て
+            (
+                "[runtime]\nmax_seconds = \"SECRETVALUE\"\n".into(),
+                "SECRETVALUE",
+                vec!["2 行 15 列", "runtime.max_seconds"],
+            ),
+            (
+                "[display]\nmode = [\"SECRETVALUE\"]\n".into(),
+                "SECRETVALUE",
+                vec!["2 行 8 列", "display.mode"],
+            ),
+            (
+                "[daidai]\nenabled = \"SECRETVALUE\"\n".into(),
+                "SECRETVALUE",
+                vec!["2 行 11 列", "daidai.enabled"],
+            ),
+            (
+                "[rotation]\nsteps = [{ screen = \"daidai\", secs = \"SECRETVALUE\" }]\n".into(),
+                "SECRETVALUE",
+                vec!["2 行", "rotation.steps"],
+            ),
+            // 未知のセクションは名前を出さない
+            (
+                "[SECRETSECTION]\nenabled = 1\n".into(),
+                "SECRETSECTION",
+                vec!["1 行 2 列"],
+            ),
+        ];
+        for (text, secret, wants) in cases {
+            let e = Config::parse(&text).unwrap_err();
+            assert!(e.starts_with("設定の読み込みに失敗: "), "{e}");
+            assert!(!e.contains(secret), "値が出ている: {e}");
+            assert!(!e.contains('|') && !e.contains('`'), "原文の引用: {e}");
+            for want in wants {
+                assert!(e.contains(want), "{want} が無い: {e}");
+            }
+        }
+    }
+
+    /// 項目名の許可の一覧(`KNOWN_CONFIG_NAMES`)に、設定の構造体の項目が全部ある。未知の鍵を 1 つ入れたときの
+    /// 拒否の文(`expected one of ...`)から、構造体が実際に持つ項目名を取り出して比べる(試験だけで文を読む)。
+    #[test]
+    fn known_config_names_cover_every_struct_field() {
+        fn fields_of(text: &str) -> Vec<String> {
+            let e = toml::from_str::<Config>(text).unwrap_err();
+            let m = e.message();
+            let m = m.split("expected").nth(1).unwrap_or("");
+            m.split('`').skip(1).step_by(2).map(String::from).collect()
+        }
+        let top = fields_of("zzz_unknown = 1\n");
+        assert!(top.len() >= 20, "{top:?}");
+        let mut seen: Vec<String> = top.clone();
+        for sec in &top {
+            seen.extend(fields_of(&format!("[{sec}]\nzzz_unknown = 1\n")));
+        }
+        // 配列のテーブル(`[[...]]`)の中身
+        for sec in ["agents.extra_servers", "rotation.steps", "room.tiles"] {
+            seen.extend(fields_of(&format!("[[{sec}]]\nzzz_unknown = 1\n")));
+        }
+        let missing: Vec<&String> = seen
+            .iter()
+            .filter(|k| !KNOWN_CONFIG_NAMES.contains(&k.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "一覧に無い項目: {missing:?}");
+        assert!(seen.iter().any(|k| k == "poll_secs") && seen.iter().any(|k| k == "model_dir"));
+    }
+
+    #[test]
+    fn config_printer_debug_hides_host_and_model_dir() {
+        let cfg = ConfigPrinter {
+            enabled: true,
+            host: "192.0.2.77".into(),
+            model_dir: "/SECRETDIR/models".into(),
+            ..ConfigPrinter::default()
+        };
+        let s = format!("{cfg:?} {:?}", Config::parse("").unwrap().printer);
+        assert!(!s.contains("192.0.2.77") && !s.contains("SECRETDIR"), "{s}");
+        assert!(
+            s.contains("poll_secs: 5") && s.contains("camera: \"off\""),
+            "{s}"
+        );
+        let all = Config {
+            printer: cfg,
+            ..Config::default()
+        };
+        let s = format!("{all:?}");
+        assert!(!s.contains("192.0.2.77") && !s.contains("SECRETDIR"));
     }
 
     #[test]
@@ -3599,11 +3932,10 @@ mod tests {
             "{e}"
         );
         // 知らないキー・必須キーの欠落
-        assert!(ms_err("[[agents.extra_servers]]\nid = \"a\"\nurl = \"http://192.0.2.11:3773\"\ntoken_file = \"/t\"\nenabled = true\n").contains("unknown field"));
-        assert!(
-            ms_err("[[agents.extra_servers]]\nid = \"a\"\nurl = \"http://192.0.2.11:3773\"\n")
-                .contains("token_file")
-        );
+        assert!(ms_err("[[agents.extra_servers]]\nid = \"a\"\nurl = \"http://192.0.2.11:3773\"\ntoken_file = \"/t\"\nenabled = true\n").contains("未知の項目"));
+        // 必須の項目(token_file)が無い: 文は固定で、位置(テーブルの行)だけを示す
+        let e = ms_err("[[agents.extra_servers]]\nid = \"a\"\nurl = \"http://192.0.2.11:3773\"\n");
+        assert!(e.contains(" 行 ") && e.contains("値の型・形"), "{e}");
     }
 
     #[test]
