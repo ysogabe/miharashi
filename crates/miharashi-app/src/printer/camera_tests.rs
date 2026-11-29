@@ -563,7 +563,10 @@ fn no_debug_or_error_text_contains_the_printer_ip() {
 fn production_builds_nothing_unless_auto_and_video() {
     assert!(production(false).is_none());
     assert_eq!(production(true).is_some(), available());
-    assert_eq!(available(), cfg!(all(feature = "video", target_os = "linux")));
+    assert_eq!(
+        available(),
+        cfg!(all(feature = "video", target_os = "linux"))
+    );
 }
 
 // ---- 本番の映像の元(`video` 付きのビルドだけ。ローカルの HTTP サーバーから FLV を流す) ----

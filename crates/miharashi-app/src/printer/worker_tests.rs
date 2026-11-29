@@ -1854,11 +1854,26 @@ fn production_timings_match_the_design() {
     assert_eq!(t.info_dead, Duration::from_secs(90));
     assert!(t.info_dead > Duration::from_secs(60));
     assert_eq!(Timings::production(2, 4).info_dead, Duration::from_secs(34));
-    assert_eq!(Timings::production(5, 10).info_dead, Duration::from_secs(40));
-    assert_eq!(Timings::production(5, 10).poll_every, Duration::from_secs(5));
-    assert_eq!(Timings::production(10, 20).info_dead, Duration::from_secs(60));
-    assert_eq!(Timings::production(60, 120).info_dead, Duration::from_secs(360));
-    assert_eq!(Timings::production(60, 3600).info_dead, Duration::from_secs(3630));
+    assert_eq!(
+        Timings::production(5, 10).info_dead,
+        Duration::from_secs(40)
+    );
+    assert_eq!(
+        Timings::production(5, 10).poll_every,
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        Timings::production(10, 20).info_dead,
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        Timings::production(60, 120).info_dead,
+        Duration::from_secs(360)
+    );
+    assert_eq!(
+        Timings::production(60, 3600).info_dead,
+        Duration::from_secs(3630)
+    );
 }
 
 /// AC5: どの `poll_secs` と `stale_secs`(検証を通る組)でも、無応答の切断は STALE より後。
@@ -1866,7 +1881,8 @@ fn production_timings_match_the_design() {
 fn info_dead_is_always_after_stale() {
     let d = crate::config::ConfigPrinter::default();
     assert!(
-        Timings::production(d.poll_secs, d.stale_secs).info_dead > Duration::from_secs(d.stale_secs)
+        Timings::production(d.poll_secs, d.stale_secs).info_dead
+            > Duration::from_secs(d.stale_secs)
     );
     for poll in 2..=60u64 {
         for stale in [poll * 2, 60.max(poll * 2), 600, 3600] {

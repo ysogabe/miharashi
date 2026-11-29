@@ -229,8 +229,8 @@ impl Redactor {
         }
         // 版の形かどうかは、受信した値そのもの(制御文字を除く前)で見る。除くと版の形になる値
         // (`2.4\n192.168.0.5`)に例外を使わない
-        let ipv4_shape =
-            !(firmware && (is_version_shape_without_ipv4(s.trim()) || KNOWN_FIRMWARE.contains(&s.trim())));
+        let ipv4_shape = !(firmware
+            && (is_version_shape_without_ipv4(s.trim()) || KNOWN_FIRMWARE.contains(&s.trim())));
         let cleaned = self.clean_inner(s, max_chars, ipv4_shape);
         let t = cleaned.trim();
         let ok = !t.is_empty() && t.bytes().all(is_identifier_byte);
