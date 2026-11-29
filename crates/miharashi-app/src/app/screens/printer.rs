@@ -268,6 +268,10 @@ pub struct PrinterScreen {
     scene: PrinterModelScene,
     count: Rc<ObjectCount>,
     released: Rc<Cell<bool>>,
+    /// 場面の `draw` が成功した回数
+    draws: Rc<Cell<u64>>,
+    /// 直近の `render_composite` が `Composite::Gl` を返した時点の `draws`
+    draws_at_return: u64,
     /// 回転の時間は、見えていて点灯中で覆われていない間だけ進める
     active: Duration,
     active_at: Option<Instant>,
@@ -282,6 +286,7 @@ impl PrinterScreen {
     pub fn new(stale_secs: u64) -> Self {
         let count = Rc::new(ObjectCount::default());
         let released = Rc::new(Cell::new(false));
+        let draws = Rc::new(Cell::new(0));
         Self {
             stale_secs,
             visible: false,
@@ -304,9 +309,11 @@ impl PrinterScreen {
             view: None,
             built: None,
             drawn: None,
-            scene: PrinterModelScene::new(count.clone(), released.clone()),
+            scene: PrinterModelScene::new(count.clone(), released.clone(), draws.clone()),
             count,
             released,
+            draws,
+            draws_at_return: 0,
             active: Duration::ZERO,
             active_at: None,
             running: false,
@@ -328,6 +335,18 @@ impl PrinterScreen {
     pub fn with_model_link(mut self, link: ModelLink) -> Self {
         self.model_link = Some(link);
         self
+    }
+
+    /// 試験用: 前に返した `Composite::Gl` が描かれたことにする(場面の `draw` の成功の代わり)。
+    #[cfg(test)]
+    pub fn mark_drawn(&self) {
+        self.draws.set(self.draws.get() + 1);
+    }
+
+    /// 試験用: 場面が持っている入力(古いモデルを持ち続けないことの確認)。
+    #[cfg(test)]
+    pub fn scene_has_input(&self) -> bool {
+        self.scene.has_input()
     }
 
     /// 試験用: GL が使えなくなった印(`release` が立てる)。
@@ -634,15 +653,19 @@ impl Screen for PrinterScreen {
         self.set_path(true);
         let gl = self.gl_wanted();
         // 3D を重ねる間は、下地の Canvas を manager が書き換えない(位置ずらし・アラートは別の層)ので、
-        // 前回と同じ絵なら描き直さない(10 fps で画面全体を描き直さない)
-        self.paint(ctx, gl && self.last_gl);
+        // 前回と同じ絵なら描き直さない(10 fps で画面全体を描き直さない)。ただし前のフレームの `Composite::Gl` が
+        // 実際に描かれたとき(場面の `draw` が成功したとき)だけ。GL が外されたフレームは manager が下地の Canvas を
+        // 位置ずらしするので、描き直さずに使い回すとずれが積み重なる
+        let drawn = self.draws.get() != self.draws_at_return;
+        self.paint(ctx, gl && self.last_gl && drawn);
         self.last_gl = gl;
-        if !gl {
-            return Composite::Canvas;
-        }
-        let Some(model) = self.model.clone() else {
+        let model = if gl { self.model.clone() } else { None };
+        let Some(model) = model else {
+            // 古いモデルの頂点(最大 22 MB)を場面に持たせ続けない
+            self.scene.set_input(None);
             return Composite::Canvas;
         };
+        self.draws_at_return = self.draws.get();
         let (w, h) = (ctx.canvas.width(), ctx.canvas.height());
         let (ratio, color) = ctx
             .world
@@ -1691,19 +1714,38 @@ mod tests {
         let mut c = Canvas::new(640, 360);
         let mark = |c: &mut Canvas| c.pixmap.data_mut()[..4].copy_from_slice(&[1, 2, 3, 255]);
         assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        s.mark_drawn();
         mark(&mut c);
         for _ in 0..3 {
             assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+            s.mark_drawn();
         }
         assert_eq!(px(&c, 0, 0), [1, 2, 3, 255], "描き直していない");
+        // 前の Gl が実際に描かれなかった(GL が外された)なら、描き直す
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl"); // 前が描かれたので、描き直さない
+        assert_eq!(px(&c, 0, 0), [1, 2, 3, 255]);
+        assert_eq!(kind(&mut s, &w, &mut c, false), "gl"); // 前が描かれていない(draw の成功が無い)
+        assert_ne!(
+            px(&c, 0, 0),
+            [1, 2, 3, 255],
+            "描かれたことが確かめられないフレームのあとは描き直す"
+        );
+        s.mark_drawn();
+        mark(&mut c);
         // 全部を描き直させる(アラートの演出など)と、描き直す
         s.invalidate();
         assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
+        s.mark_drawn();
         assert_ne!(px(&c, 0, 0), [1, 2, 3, 255]);
         // Canvas を返したフレーム(manager が位置をずらす・アラートを描く)のあとは、描き直す
         mark(&mut c);
+        assert!(s.scene_has_input(), "Gl を返している間は入力を持つ");
         s.released.set(true);
         assert_eq!(kind(&mut s, &w, &mut c, false), "canvas");
+        assert!(
+            !s.scene_has_input(),
+            "Gl を返さないときは、古いモデルを場面に持たせない"
+        );
         s.released.set(false);
         assert_eq!(kind(&mut s, &w, &mut c, false), "gl");
         assert_ne!(

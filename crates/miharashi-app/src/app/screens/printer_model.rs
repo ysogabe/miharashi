@@ -168,6 +168,8 @@ pub struct PrinterModelScene {
     count: Rc<ObjectCount>,
     /// `release` が呼ばれた(GL が失敗した、または終了)。画面はこれを見て 3D を出すのをやめる
     released: Rc<Cell<bool>>,
+    /// `draw` が成功した回数(画面が、前に返した `Composite::Gl` が実際に描かれたかを知るため)
+    draws: Rc<Cell<u64>>,
     program: Option<glow::Program>,
     locs: Option<Locs>,
     vao: Option<glow::VertexArray>,
@@ -179,10 +181,11 @@ pub struct PrinterModelScene {
 }
 
 impl PrinterModelScene {
-    pub fn new(count: Rc<ObjectCount>, released: Rc<Cell<bool>>) -> Self {
+    pub fn new(count: Rc<ObjectCount>, released: Rc<Cell<bool>>, draws: Rc<Cell<u64>>) -> Self {
         Self {
             count,
             released,
+            draws,
             program: None,
             locs: None,
             vao: None,
@@ -191,6 +194,12 @@ impl PrinterModelScene {
             vertex_count: 0,
             input: None,
         }
+    }
+
+    /// 入力を持っているか(試験用)。
+    #[cfg(test)]
+    pub fn has_input(&self) -> bool {
+        self.input.is_some()
     }
 
     /// 次の `draw` の入力。
@@ -307,6 +316,7 @@ impl GlScene for PrinterModelScene {
             gl.bind_vertex_array(None);
             gl.use_program(None);
         }
+        self.draws.set(self.draws.get().wrapping_add(1));
         Ok(())
     }
 

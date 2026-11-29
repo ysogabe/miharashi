@@ -203,17 +203,20 @@ fn base_snapshot(now: Instant, job: Option<Job>) -> PrinterSnapshot {
 /// 見本の作り物のサムネイル(3D の下地)。実際のモデルの絵ではない。偽の .gcode.3mf(メモリ上)に PNG として入れ、
 /// 本番と同じ読み込み(`model3mf::load_archive`)を通して取り出す。
 fn fake_thumbnail() -> Arc<Pixmap> {
-    let picture = fake_picture();
-    let bytes = fixture::standard_3mf(Some(&fixture::png_of(&picture)));
-    let loaded = load_archive(
+    Arc::new(thumbnail_via_loader().unwrap_or_else(fake_picture))
+}
+
+/// 偽の .gcode.3mf を作って本番の読み込みに通し、サムネイルを取り出す(失敗したら `None`)。
+fn thumbnail_via_loader() -> Option<Pixmap> {
+    let bytes = fixture::standard_3mf(Some(&fixture::png_of(&fake_picture())));
+    load_archive(
         std::io::Cursor::new(&bytes[..]),
         bytes.len() as u64,
         &Limits::PRODUCTION,
-    );
-    match loaded.ok().and_then(|l| l.thumbnail.ok()) {
-        Some(p) => Arc::new(p),
-        None => Arc::new(picture),
-    }
+    )
+    .ok()?
+    .thumbnail
+    .ok()
 }
 
 fn fake_picture() -> Pixmap {
@@ -436,6 +439,16 @@ pub fn write_fixtures(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `printer-3d-thumb` のサムネイルは、偽の 3MF を本番の読み込みに通して取り出したもの(元の絵への黙った
+    /// 切り替えではない)。
+    #[test]
+    fn the_thumbnail_sample_comes_through_the_real_loader() {
+        let via = thumbnail_via_loader().expect("偽の 3MF から読める");
+        let picture = fake_picture();
+        assert_eq!((via.width(), via.height()), (640, 640));
+        assert!(via.data() == picture.data(), "PNG を通しても同じ絵(可逆)");
+    }
 
     #[test]
     fn fixtures_cover_every_state_row_and_come_from_the_real_conversion() {

@@ -1605,14 +1605,8 @@ mod tests {
             i += 1;
         }
         let e = mesh_err(&lying, &Limits::PRODUCTION.with_xml_entry(1_000_000));
-        eprintln!("偽の size での結果: {e:?}");
-        assert!(
-            matches!(
-                e,
-                MeshError::TooLarge | MeshError::Unreadable | MeshError::Xml
-            ),
-            "{e:?}"
-        );
+        // zip crate(版を固定)は、見出しより長い中身を読もうとするとエラーにする
+        assert_eq!(e, MeshError::Unreadable);
         // サムネイルの PNG の大きさ
         let png = tiny_png(16, 16);
         let with_png = zip_of(&[entry("Metadata/plate_1.png", &png)]);
@@ -1638,6 +1632,18 @@ mod tests {
                 ..self
             }
         }
+    }
+
+    /// XML のノードの数の上限(roxmltree の `nodes_limit`)。超えたら XML が読めない扱い。
+    #[test]
+    fn the_xml_node_limit_is_enforced() {
+        let bytes = only_root(&model_with_triangles(50));
+        let at = |nodes: u32| Limits {
+            xml_nodes: nodes,
+            ..Limits::PRODUCTION
+        };
+        assert!(load(&bytes, &at(1_000)).unwrap().mesh.is_ok());
+        assert_eq!(mesh_err(&bytes, &at(40)), MeshError::Xml);
     }
 
     /// AC9: PNG は IHDR の寸法を先に確かめる(デコードしない)。上限を超えたら読まない。
