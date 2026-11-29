@@ -3,7 +3,8 @@
 //! 値はすべて作り物で、実機のファイル名・IP・識別子・カメラの映像は使わない。偽のスナップショットを本番と同じ
 //! `view_of` に通して描くので、状態の表の各行の描き分けも本番と同じ経路になる。
 use super::report::{
-    AceBox, AceSlot, Drying, ErrorSource, Job, JobEnd, PrinterError, PrinterState, ReportKind, Temp,
+    AceBox, AceSlot, Drying, ErrorContext, ErrorSource, Job, JobEnd, PrinterError, PrinterState,
+    ReportKind, Temp,
 };
 use super::view::{Clock, view_of};
 use super::{Link, LinkError, PrinterSnapshot, TempSample};
@@ -20,6 +21,12 @@ use std::time::{Duration, Instant, SystemTime};
 const SAMPLE_NAME: &str = "長い日本語のファイル名の例_PETG_0.2mm.gcode";
 /// 見本のエラーの原文(作り物。長くて折り返す)。
 const SAMPLE_MESSAGE: &str = "ノズルの温度が上がりません(見本の文言です)。ヒーターの断線の可能性があります。電源を切って内部の配線を確認してください。";
+/// 長いジョブ名の見本(作り物。1920×1080 の中央のカードでも「…」で切れる長さ)。
+const LONG_NAME: &str = "見本の長いファイル名_PETG_0.2mm_ベンチ_ブラケット_ケース_ふた_底_試作_第3版_最終_確認用_仮_2色_白_赤_見本の長いファイル名_PETG_0.2mm_ベンチ_ブラケット_ケース.gcode";
+/// 長いエラーの原文の見本(作り物。120 文字を超える)。
+const LONG_MESSAGE: &str = "見本のエラーの原文です。ノズルの温度が上がりません。ヒーターの断線の可能性があります。電源を切って内部の配線を確認してください。それでも直らないときは、販売店かメーカーの窓口に連絡して、表示されたコードを伝えてください。この文章は見本で、実機の原文ではありません。";
+/// 長い見本を描く画面の大きさ。
+const LONG_SIZE: (u32, u32) = (1920, 1080);
 /// 見本の `stale_secs`。
 const STALE_SECS: u64 = 60;
 
@@ -45,6 +52,13 @@ fn sample_job() -> Job {
         remain_time_min: Some(83),
         paused: false,
         end: None,
+    }
+}
+
+fn long_job() -> Job {
+    Job {
+        filename: Some(LONG_NAME.to_string()),
+        ..sample_job()
     }
 }
 
@@ -91,14 +105,27 @@ fn sample_temps(now: Instant) -> super::TempHistory {
     h
 }
 
-fn sample_error(wall: &DateTime<Local>) -> PrinterError {
+fn sample_error_with(wall: &DateTime<Local>, msg: &str, filename: &str) -> PrinterError {
     PrinterError {
         source: ErrorSource::Report(ReportKind::Tempature),
         code: 20101,
-        msg: SAMPLE_MESSAGE.to_string(),
+        msg: msg.to_string(),
         occurrence: 1,
         opened_at: SystemTime::from(*wall),
+        // 開いた時点のジョブ・温度(見本の値)
+        at_open: ErrorContext {
+            filename: Some(filename.to_string()),
+            progress: Some(42),
+            layer: Some(123),
+            total_layers: Some(456),
+            nozzle: Some(215),
+            bed: Some(60),
+        },
     }
+}
+
+fn sample_error(wall: &DateTime<Local>) -> PrinterError {
+    sample_error_with(wall, SAMPLE_MESSAGE, SAMPLE_NAME)
 }
 
 fn base_snapshot(now: Instant, job: Option<Job>) -> PrinterSnapshot {
@@ -107,6 +134,7 @@ fn base_snapshot(now: Instant, job: Option<Job>) -> PrinterSnapshot {
         link: Link::Online,
         subscribed: true,
         last_info_at: Some(now),
+        remain_at: Some(now),
         state: PrinterState {
             model_name: Some("Kobra 3".to_string()),
             firmware: Some("1.0.0".to_string()),
@@ -237,6 +265,28 @@ fn views(clock: &Clock) -> Vec<(&'static str, PrinterView)> {
     ]
 }
 
+/// 長いジョブ名・長いエラーの原文の見本(1920×1080 用)。名前は `printer-long-*`。
+fn long_views(clock: &Clock) -> Vec<(&'static str, PrinterView)> {
+    let mut s = base_snapshot(clock.now, Some(long_job()));
+    let name_only = view_of(&s, clock, STALE_SECS, CenterView::Plain, false);
+    s.state.errors = vec![sample_error_with(&clock.wall, LONG_MESSAGE, LONG_NAME)];
+    let v = |folded: bool| view_of(&s, clock, STALE_SECS, CenterView::Plain, folded);
+    vec![
+        ("printer-long-name", name_only),
+        ("printer-long-error", v(false)),
+        ("printer-long-error-folded", v(true)),
+    ]
+}
+
+/// 長い原文の全画面のアラート。
+fn long_alert(clock: &Clock) -> Option<PrinterAlertView> {
+    let mut s = base_snapshot(clock.now, Some(long_job()));
+    s.state.errors = vec![sample_error_with(&clock.wall, LONG_MESSAGE, LONG_NAME)];
+    view_of(&s, clock, STALE_SECS, CenterView::Plain, false)
+        .error
+        .map(|e| e.card)
+}
+
 /// 全画面のアラートの見本(確かめられたエラー)。
 fn alert_sample(clock: &Clock) -> Option<PrinterAlertView> {
     let mut s = base_snapshot(clock.now, Some(sample_job()));
@@ -274,7 +324,26 @@ pub fn write_fixtures(
         text,
         &miharashi_render::alert::AlertView::Printer(alert),
     );
-    c.save_png(&out.join("alert-printer.png"))
+    c.save_png(&out.join("alert-printer.png"))?;
+    // 長いジョブ名・長い原文(1920×1080。カードと畳んだ帯に収まる)
+    let mut c = Canvas::new(LONG_SIZE.0, LONG_SIZE.1);
+    for (name, view) in long_views(&clock) {
+        printer_screen(&mut c, text, &view);
+        c.save_png(&out.join(format!("{name}-1920.png")))?;
+    }
+    let alert = long_alert(&clock).ok_or("見本の長いエラーのカードを作れない")?;
+    let printing = base_snapshot(clock.now, Some(long_job()));
+    printer_screen(
+        &mut c,
+        text,
+        &view_of(&printing, &clock, STALE_SECS, CenterView::Plain, false),
+    );
+    miharashi_render::alert::overlay(
+        &mut c,
+        text,
+        &miharashi_render::alert::AlertView::Printer(alert),
+    );
+    c.save_png(&out.join("alert-printer-long-1920.png"))
 }
 
 #[cfg(test)]
@@ -302,6 +371,54 @@ mod tests {
         assert!(alert_sample(&clock).is_some_and(|a| a.confirmed));
     }
 
+    /// 長いジョブ名は「…」で終わり、長い原文(120 文字超)はカード・全画面のアラート・畳んだ帯のどれでも
+    /// 枠に収まる(1920×1080)。
+    #[test]
+    fn long_names_and_messages_fit_the_card_and_the_folded_band_at_1920() {
+        use miharashi_render::printer::{
+            MESSAGE_CHARS, alert_card_rect, card_message_lines, card_text_width, card_unit,
+            folded_band_text, job_name_box, job_name_text, layout,
+        };
+        let clock = Clock {
+            now: Instant::now(),
+            wall: fixed_wall(),
+        };
+        assert!(LONG_MESSAGE.chars().count() > MESSAGE_CHARS);
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let l = layout(LONG_SIZE.0, LONG_SIZE.1);
+        // ジョブ名: 枠に収まり、切れたら「…」
+        let (name, size) = job_name_text(&mut t, &l, LONG_NAME);
+        let (_, max_w) = job_name_box(l.plain().job, l.k);
+        assert!(name.ends_with('…'), "{name}");
+        assert!(t.measure(&name, size) <= max_w + 0.01);
+        // カード(画面の中・全画面)の原文: 3 行以内で、各行が幅に収まり、末尾は「…」
+        for rect in [l.card(), alert_card_rect(LONG_SIZE.0, LONG_SIZE.1)] {
+            let lines = card_message_lines(&mut t, rect, LONG_MESSAGE);
+            assert!((1..=3).contains(&lines.len()), "{lines:?}");
+            let size = 38.0 * card_unit(rect);
+            for line in &lines {
+                assert!(
+                    t.measure(line, size) <= card_text_width(rect) + 0.01,
+                    "{line}"
+                );
+            }
+            assert!(lines.last().is_some_and(|x| x.ends_with('…')), "{lines:?}");
+        }
+        // 見本の view は、この長い値をそのまま持つ(カードのファイル名・原文)
+        let views = long_views(&clock);
+        let (_, folded) = views
+            .iter()
+            .find(|(n, _)| *n == "printer-long-error-folded")
+            .expect("畳んだ見本");
+        assert!(folded.error.as_ref().is_some_and(|e| e.folded
+            && e.card.message == LONG_MESSAGE
+            && e.card.filename.as_deref() == Some(LONG_NAME)));
+        // 畳んだ帯: 時計の手前の幅に収まる
+        let band = folded_band_text(&mut t, &l, folded).expect("確かめられたエラーは帯");
+        assert!(t.measure(&band.text, band.size) <= band.room + 0.01);
+        assert!(long_alert(&clock).is_some_and(|a| a.confirmed));
+    }
+
     /// 見本の文字列は、本番の伏せる処理(`Redactor`)を通しても変わらない = IP・URL・MAC・長い英数字の並びを含まない。
     #[test]
     fn fixture_strings_contain_nothing_the_redactor_would_mask() {
@@ -326,6 +443,8 @@ mod tests {
             }
         }
         strings.push(SAMPLE_NAME.to_string());
+        strings.push(LONG_NAME.to_string());
+        strings.push(LONG_MESSAGE.to_string());
         assert!(strings.len() > 10);
         for s in strings {
             assert_eq!(r.clean(&s, 200), s, "{s}");

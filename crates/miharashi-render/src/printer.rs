@@ -6,7 +6,7 @@
 //! 全画面のアラートと画面の中のカードは `printer_alert_card` を共有する。
 use crate::alert::AlertView;
 use crate::canvas::rgba;
-use crate::chart::{self, Scale, Series};
+use crate::chart::{self, Scale, TimedSeries};
 use crate::photo_layout::scale;
 use crate::status::{fit, fit_left, fit_right};
 use crate::{Canvas, Pixmap, TextEngine};
@@ -32,6 +32,10 @@ const PINK_TEXT: [u8; 4] = [255, 225, 225, 255];
 pub const MESSAGE_CHARS: usize = 120;
 /// 温度グラフの題名(worker が 10 秒ごとに残す 180 点 = 30 分)。
 pub const CHART_TITLE: &str = "温度 30分";
+/// 温度グラフの横軸の長さ(秒)。右端が今、左端が 30 分前。
+pub const CHART_WINDOW_SECS: f32 = 1800.0;
+/// 温度の点の間がこれを超えて空いたら、そこで線を切る(worker の取得の間隔は 10 秒。その数倍)。
+pub const CHART_GAP_SECS: f32 = 40.0;
 
 // ---- 描くもの ----
 
@@ -96,9 +100,9 @@ pub enum Phase {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Freshness {
     Live,
-    /// `Online` のまま最後の `info` から `stale_secs` たった
+    /// `Online` のまま最後の `info` から `stale_secs` たった。`secs` は最後の `info` からの経過(秒)
     Stale {
-        minutes: u32,
+        secs: u32,
     },
     /// 切断(一度取れたあと)。`reason` は `LinkError` の種類名、`last_seen` は最後に取れた時刻("12:00")
     Offline {
@@ -113,11 +117,20 @@ pub struct TempView {
     pub target: Option<i32>,
 }
 
-/// 直近 30 分の温度の系列(古い順)。欠けた点は呼び出し側が埋める(`NaN` が来ても落ちない)。
+/// 温度の点 1 つ。時刻は「描く時刻から何秒前か」で持つ(`Instant` は持たない)。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TempPoint {
+    pub ago_secs: f32,
+    pub value: f32,
+}
+
+/// 温度の系列(古い順 = `ago_secs` が大きい順)。欠けた点は呼び出し側が直前の値で埋める。
+/// 描くときは `CHART_WINDOW_SECS` の外の点と有限でない点(`NaN` が来ても落ちない)を捨て、
+/// `CHART_GAP_SECS` を超えて空いた所で線を切る。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TempSeries {
-    pub nozzle: Vec<f32>,
-    pub bed: Vec<f32>,
+    pub nozzle: Vec<TempPoint>,
+    pub bed: Vec<TempPoint>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -385,20 +398,33 @@ pub fn alert_card_rect(w: u32, h: u32) -> Rect {
 
 // ---- 文字を枠に収める(純粋) ----
 
+/// `0..=max` のうち、`fits(n)` が真になる最大の `n`(`fits` は `n` が増えると偽になる向き。`fits(0)` は
+/// 呼ばずに真とみなす)。二分探索なので、`measure` は文字数の対数回で済む(1 秒ごとの再描画で、
+/// 一文字ずつ測り直さない)。
+pub fn largest_fit(max: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, max);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// 幅 `max_w` に収まるまで、末尾を「…」で切る(文字の大きさは変えない)。
 pub fn ellipsize(t: &mut TextEngine, text: &str, size: f32, max_w: f32) -> String {
     if t.measure(text, size) <= max_w {
         return text.to_string();
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let s: String = chars.iter().collect::<String>() + "…";
-        if t.measure(&s, size) <= max_w {
-            return s;
-        }
-    }
-    "…".to_string()
+    let chars: Vec<char> = text.chars().collect();
+    let n = largest_fit(chars.len().saturating_sub(1), |n| {
+        let s: String = chars[..n].iter().collect::<String>() + "…";
+        t.measure(&s, size) <= max_w
+    });
+    chars[..n].iter().collect::<String>() + "…"
 }
 
 /// 行頭に置かない字(句読点・閉じ括弧・小さい字の一部)。
@@ -419,14 +445,10 @@ pub fn wrap_ellipsis(
     let mut i = 0;
     while i < chars.len() && lines.len() < max_lines {
         let last = lines.len() + 1 == max_lines;
-        let mut n = 0;
-        while i + n < chars.len() {
-            let cand: String = chars[i..=i + n].iter().collect();
-            if t.measure(&cand, size) > max_w {
-                break;
-            }
-            n += 1;
-        }
+        let n = largest_fit(chars.len() - i, |n| {
+            let cand: String = chars[i..i + n].iter().collect();
+            t.measure(&cand, size) <= max_w
+        });
         let mut n = n.max(1);
         // 行頭に来てはいけない字(句読点・閉じ括弧)は、前の字ごと次の行へ送る
         while n > 1 && i + n < chars.len() && no_line_start(chars[i + n]) {
@@ -445,7 +467,7 @@ pub fn wrap_ellipsis(
 }
 
 /// 中央のジョブ名の文字の枠(左端, 幅)。
-fn job_name_box(r: Rect, k: f32) -> (f32, f32) {
+pub fn job_name_box(r: Rect, k: f32) -> (f32, f32) {
     (r.0 + 20.0 * k, (r.2 - 40.0 * k).max(0.0))
 }
 
@@ -481,6 +503,15 @@ fn draw_center(
     let (s, sz) = fit(t, text, size, max_w);
     let w = t.measure(&s, sz);
     t.draw(c, &s, cx - w / 2.0, y + (size - sz) * 0.65, sz, color);
+}
+
+/// 取得してからの経過(秒)を、1 分未満なら「45秒」、それ以上なら「3分」にする(STALE の札)。
+pub fn fmt_age(secs: u32) -> String {
+    if secs < 60 {
+        format!("{secs}秒")
+    } else {
+        fmt_minutes(secs / 60)
+    }
 }
 
 /// 分を「1時間23分」「45分」「2日3時間」にする。
@@ -559,7 +590,7 @@ pub fn printer_screen(c: &mut Canvas, t: &mut TextEngine, v: &PrinterView) {
         }
     }
     if let Some(e) = &v.error
-        && !e.folded
+        && !(e.folded && e.card.confirmed)
     {
         // 切断中の「未確認」も、同じカードを灰色で出す
         // 下のタイルの縁が、カードの丸い角から覗かないよう、四角の領域をいったん背景で塗る
@@ -575,7 +606,7 @@ fn badge_of(v: &PrinterView) -> Option<(String, [u8; 4])> {
     }
     Some(match &v.freshness {
         Freshness::Offline { .. } => ("OFFLINE".to_string(), GREY),
-        Freshness::Stale { minutes } => (format!("STALE {minutes}分前"), WARN),
+        Freshness::Stale { secs } => (format!("STALE {}前", fmt_age(*secs)), WARN),
         Freshness::Live => match (&v.error, &v.phase) {
             (Some(e), _) if e.card.confirmed => ("ERROR".to_string(), CRIT),
             (_, Phase::Printing(j)) if j.paused => ("PAUSED".to_string(), WARN),
@@ -588,7 +619,8 @@ fn badge_of(v: &PrinterView) -> Option<(String, [u8; 4])> {
 fn header(c: &mut Canvas, t: &mut TextEngine, v: &PrinterView, l: &PrinterLayout) {
     let (w, k) = (l.canvas.0, l.k);
     let pad = PAD * k;
-    let folded = v.error.as_ref().filter(|e| e.folded);
+    // 畳めるのは確かめられたエラーだけ(切断中の「未確認」は、帯にせず灰色のカードで出す)
+    let folded = v.error.as_ref().filter(|e| e.folded && e.card.confirmed);
     if folded.is_some() {
         c.fill_rect(0.0, 0.0, w, HEAD * k, rgba(96, 18, 26, 255));
     }
@@ -610,22 +642,13 @@ fn header(c: &mut Canvas, t: &mut TextEngine, v: &PrinterView, l: &PrinterLayout
     };
     let mut x = pad + title_w + 28.0 * k;
     let room_right = w - pad - clock_w - 28.0 * k;
-    if let Some(e) = folded {
-        let a = &e.card;
-        let text = format!(
-            "{}  コード {}  {}",
-            a.kind.heading(),
-            a.code,
-            truncate_chars(&a.message, MESSAGE_CHARS)
-        );
-        fit_left(
+    if let Some(b) = folded_band_text(t, l, v) {
+        t.draw(
             c,
-            t,
-            &text,
-            x,
-            20.0 * k,
-            32.0 * k,
-            (room_right - x).max(0.0),
+            &b.text,
+            b.x,
+            20.0 * k + (32.0 * k - b.size) * 0.65,
+            b.size,
             PINK_TEXT,
         );
         c.fill_rect(0.0, HEAD * k - 3.0 * k, w, 3.0 * k, rgba(255, 90, 80, 255));
@@ -643,6 +666,48 @@ fn header(c: &mut Canvas, t: &mut TextEngine, v: &PrinterView, l: &PrinterLayout
         }
     }
     c.hline(0.0, HEAD * k, w, rgba(60, 80, 105, 255));
+}
+
+/// 畳んだ帯の文字(幅に収めたあと)。`x` は左端、`room` はそこから右の時計までの幅。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BandText {
+    pub text: String,
+    pub size: f32,
+    pub x: f32,
+    pub room: f32,
+}
+
+/// 畳んだ帯に出す文字を決める(描画と試験が同じ関数を使う)。確かめられたエラーを畳んでいるときだけ `Some`。
+pub fn folded_band_text(
+    t: &mut TextEngine,
+    l: &PrinterLayout,
+    v: &PrinterView,
+) -> Option<BandText> {
+    let e = v.error.as_ref().filter(|e| e.folded && e.card.confirmed)?;
+    let (w, k) = (l.canvas.0, l.k);
+    let pad = PAD * k;
+    let clock_w = if v.clock.is_empty() {
+        0.0
+    } else {
+        let (s, sz) = fit(t, &v.clock, 30.0 * k, w * 0.3);
+        t.measure(&s, sz)
+    };
+    let x = pad + t.measure("PRINTER", 36.0 * k) + 28.0 * k;
+    let room = (w - pad - clock_w - 28.0 * k - x).max(0.0);
+    let a = &e.card;
+    let full = format!(
+        "{}  コード {}  {}",
+        a.kind.heading(),
+        a.code,
+        truncate_chars(&a.message, MESSAGE_CHARS)
+    );
+    let (text, size) = fit(t, &full, 32.0 * k, room);
+    Some(BandText {
+        text,
+        size,
+        x,
+        room,
+    })
 }
 
 fn truncate_chars(s: &str, n: usize) -> String {
@@ -809,16 +874,16 @@ fn center_column(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, v: &Prin
         (CenterView::Framed(f), Phase::Printing(_)) => Some(f),
         _ => None,
     };
-    let (nozzle, bed) = (sanitize(&v.temps.nozzle), sanitize(&v.temps.bed));
+    let (nozzle, bed) = (pairs(&v.temps.nozzle), pairs(&v.temps.bed));
     let series = [
-        Series {
+        TimedSeries {
             name: "ノズル",
-            data: &nozzle,
+            points: &nozzle,
             color: NOZZLE_COLOR,
         },
-        Series {
+        TimedSeries {
             name: "ベッド",
-            data: &bed,
+            points: &bed,
             color: BED_COLOR,
         },
     ];
@@ -841,35 +906,26 @@ fn center_column(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, v: &Prin
     }
 }
 
-/// 描く前に点を整える(有限でない点は直前の値で埋める。先頭は 0)。
-fn sanitize(data: &[f32]) -> Vec<f32> {
-    let mut last = 0.0;
-    data.iter()
-        .map(|&v| {
-            if v.is_finite() {
-                last = v;
-            }
-            last
-        })
-        .collect()
-}
-
-fn chart_box(c: &mut Canvas, t: &mut TextEngine, r: Rect, series: &[Series]) {
+fn chart_box(c: &mut Canvas, t: &mut TextEngine, r: Rect, series: &[TimedSeries]) {
     if r.3 < 120.0 {
         return;
     }
-    chart::line_chart_ex(
+    chart::timed_chart(
         c,
         t,
-        r.0,
-        r.1,
-        r.2,
-        r.3,
+        r,
         CHART_TITLE,
         series,
+        CHART_WINDOW_SECS,
+        CHART_GAP_SECS,
         Scale::Auto { min: 60.0 },
         "°C",
     );
+}
+
+/// 系列の点を (秒前, 値) の組にする。
+fn pairs(points: &[TempPoint]) -> Vec<(f32, f32)> {
+    points.iter().map(|p| (p.ago_secs, p.value)).collect()
 }
 
 fn job_card(c: &mut Canvas, t: &mut TextEngine, l: &PrinterLayout, r: Rect, v: &PrinterView) {
@@ -1253,12 +1309,12 @@ fn offline_panel(
 // ---- エラーのカード(全画面のアラートと画面の中で共有) ----
 
 /// カードの文字のための「基準 900×560 に対する倍率」。
-fn card_unit(r: Rect) -> f32 {
+pub fn card_unit(r: Rect) -> f32 {
     (r.2 / 900.0).min(r.3 / 560.0).clamp(0.3, 2.0)
 }
 
 /// カードの文字を置く幅(左右の余白を除く)。
-fn card_text_width(r: Rect) -> f32 {
+pub fn card_text_width(r: Rect) -> f32 {
     (r.2 - 2.0 * 40.0 * card_unit(r)).max(0.0)
 }
 
@@ -1648,13 +1704,148 @@ mod tests {
         assert_eq!(temp_value(None), "--");
     }
 
+    /// 有限でない温度・秒前の点を含んでも描ける(点は捨てられ、残りの点で描く)。
     #[test]
-    fn non_finite_temperature_samples_are_filled() {
+    fn non_finite_temperature_points_are_dropped_not_drawn() {
+        let mut t = text();
+        let pt = |ago_secs: f32, value: f32| TempPoint { ago_secs, value };
+        let mut v = base(Phase::Printing(job("a.gcode")));
+        v.temps = TempSeries {
+            nozzle: vec![
+                pt(f32::NAN, 10.0),
+                pt(100.0, f32::INFINITY),
+                pt(90.0, 50.0),
+                pt(80.0, 60.0),
+            ],
+            bed: vec![pt(f32::INFINITY, 1.0), pt(f32::NEG_INFINITY, 1.0)],
+        };
+        for (w, h) in SIZES {
+            let mut c = Canvas::new(w, h);
+            printer_screen(&mut c, &mut t, &v);
+        }
+    }
+
+    #[test]
+    fn stale_age_is_shown_in_seconds_below_a_minute() {
+        assert_eq!(fmt_age(0), "0秒");
+        assert_eq!(fmt_age(45), "45秒");
+        assert_eq!(fmt_age(59), "59秒");
+        assert_eq!(fmt_age(60), "1分");
+        assert_eq!(fmt_age(190), "3分");
+        assert_eq!(fmt_age(3600), "1時間");
+        assert!(!fmt_age(u32::MAX).is_empty());
+        let v = PrinterView {
+            freshness: Freshness::Stale { secs: 45 },
+            ..base(Phase::Printing(job("a.gcode")))
+        };
+        assert_eq!(badge_of(&v).map(|b| b.0).as_deref(), Some("STALE 45秒前"));
+    }
+
+    /// 切断中の「未確認」は、畳む指定があっても帯にせず、OFFLINE と灰色のカードを出す。
+    #[test]
+    fn an_unconfirmed_error_is_never_folded_into_the_top_band() {
+        let mut t = text();
+        let offline = PrinterView {
+            freshness: Freshness::Offline {
+                reason: "timeout".to_string(),
+                last_seen: Some("11:57".to_string()),
+            },
+            ..base(Phase::Printing(job("a.gcode")))
+        };
+        let with = |confirmed: bool, folded: bool| PrinterView {
+            error: Some(ErrorView {
+                card: alert("msg", confirmed),
+                folded,
+            }),
+            ..offline.clone()
+        };
+        let render = |t: &mut TextEngine, v: &PrinterView| {
+            let mut c = Canvas::new(1920, 1080);
+            printer_screen(&mut c, t, v);
+            c
+        };
+        // 帯の赤い下線(畳んだときだけ出る)の位置
+        let k = layout(1920, 1080).k;
+        let band = |c: &Canvas| body_pixel(c, 960.0, HEAD * k - 2.0 * k);
         assert_eq!(
-            sanitize(&[f32::NAN, 10.0, f32::INFINITY, 12.0]),
-            [0.0, 10.0, 10.0, 12.0]
+            band(&render(&mut t, &with(true, true))),
+            [255, 90, 80],
+            "確かめたエラーは帯"
         );
-        assert!(sanitize(&[]).is_empty());
+        let unconfirmed_folded = render(&mut t, &with(false, true));
+        assert_ne!(
+            band(&unconfirmed_folded),
+            [255, 90, 80],
+            "未確認は帯にしない"
+        );
+        assert_eq!(
+            badge_of(&with(false, true)).map(|b| b.0).as_deref(),
+            Some("OFFLINE")
+        );
+        // 畳む指定の有無で絵が同じ = 灰色のカードと OFFLINE が出ている
+        let unfolded = render(&mut t, &with(false, false));
+        assert_eq!(unconfirmed_folded.pixmap.data(), unfolded.pixmap.data());
+    }
+
+    /// 畳んだ帯の文字は、120 文字を超える原文でも、どの大きさでも時計の手前に収まる。未確認は帯にしない。
+    #[test]
+    fn the_folded_band_text_fits_its_room_at_every_size() {
+        let mut t = text();
+        for (w, h) in SIZES {
+            let l = layout(w, h);
+            for msg in [LONG_MSG.to_string(), LONG_MSG.repeat(4), String::new()] {
+                let v = PrinterView {
+                    error: Some(ErrorView {
+                        card: alert(&msg, true),
+                        folded: true,
+                    }),
+                    ..base(Phase::Printing(job("a.gcode")))
+                };
+                let b = folded_band_text(&mut t, &l, &v).expect("確かめられたエラーは帯");
+                assert!(b.room > 100.0, "{w}x{h}");
+                assert!(
+                    t.measure(&b.text, b.size) <= b.room + 0.01,
+                    "{w}x{h}: {}",
+                    b.text
+                );
+                let mut un = v.clone();
+                if let Some(e) = &mut un.error {
+                    e.card.confirmed = false;
+                }
+                assert!(folded_band_text(&mut t, &l, &un).is_none());
+            }
+        }
+    }
+
+    /// 二分探索の結果が、一文字ずつ測る素朴な方法と同じ。
+    #[test]
+    fn bisected_text_fitting_matches_the_naive_scan() {
+        let mut t = text();
+        let size = 30.0;
+        let text_in = "長い日本語のファイル名の例_PETG_0.2mm.gcode、あいうえお。";
+        let chars: Vec<char> = text_in.chars().collect();
+        for max_w in [1.0, 40.0, 120.0, 333.0, 800.0, 5000.0] {
+            let naive = {
+                if t.measure(text_in, size) <= max_w {
+                    text_in.to_string()
+                } else {
+                    let mut out = "…".to_string();
+                    for n in (0..chars.len()).rev() {
+                        let s: String = chars[..n].iter().collect::<String>() + "…";
+                        if t.measure(&s, size) <= max_w {
+                            out = s;
+                            break;
+                        }
+                    }
+                    out
+                }
+            };
+            assert_eq!(ellipsize(&mut t, text_in, size, max_w), naive, "{max_w}");
+        }
+        assert_eq!(largest_fit(0, |_| false), 0);
+        assert_eq!(largest_fit(10, |n| n <= 6), 6);
+        assert_eq!(largest_fit(10, |_| true), 10);
+        assert_eq!(largest_fit(10, |_| false), 0);
     }
 
     fn job(name: &str) -> JobView {
@@ -1702,8 +1893,18 @@ mod tests {
                 target: Some(60),
             },
             temps: TempSeries {
-                nozzle: (0..180).map(|i| 20.0 + i as f32).collect(),
-                bed: (0..180).map(|i| 20.0 + i as f32 / 4.0).collect(),
+                nozzle: (0..180)
+                    .map(|i| TempPoint {
+                        ago_secs: (179 - i) as f32 * 10.0,
+                        value: 20.0 + i as f32,
+                    })
+                    .collect(),
+                bed: (0..180)
+                    .map(|i| TempPoint {
+                        ago_secs: (179 - i) as f32 * 10.0,
+                        value: 20.0 + i as f32 / 4.0,
+                    })
+                    .collect(),
             },
             ace: Some(AceView {
                 slots: (0..4)
@@ -1742,7 +1943,7 @@ mod tests {
         });
         idle.ace = None;
         let stale = PrinterView {
-            freshness: Freshness::Stale { minutes: 3 },
+            freshness: Freshness::Stale { secs: 190 },
             ..long.clone()
         };
         let offline = PrinterView {

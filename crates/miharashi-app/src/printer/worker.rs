@@ -468,6 +468,8 @@ pub struct Collector {
     pub last_info_at: Option<Instant>,
     /// 最初の有効な `info` を受けた時刻(一度入れたら変えない。`printer-check` の成否と経過時間の元)
     pub first_info_at: Option<Instant>,
+    /// 現在のジョブの残り時間を、最後に有効な値で更新した時刻(終了予定の基準)
+    pub remain_at: Option<Instant>,
     pub camera_present: bool,
     /// つなぎ直したあと、まだ確かめられていないエラーの発生番号
     pub unconfirmed: BTreeSet<u64>,
@@ -502,6 +504,7 @@ impl Collector {
             state: PrinterState::default(),
             last_info_at: None,
             first_info_at: None,
+            remain_at: None,
             camera_present: false,
             unconfirmed: BTreeSet::new(),
             counts: BTreeMap::new(),
@@ -535,6 +538,7 @@ impl Collector {
         self.state = snap.state.clone();
         self.last_info_at = snap.last_info_at;
         self.first_info_at = snap.first_info_at;
+        self.remain_at = snap.remain_at;
         self.camera_present = snap.camera_present;
         self.unconfirmed = snap.unconfirmed.clone();
         self.counts = snap.report_counts.clone();
@@ -570,6 +574,9 @@ impl Collector {
             if self.first_info_at.is_none() {
                 self.first_info_at = Some(now);
             }
+        }
+        if a.remain_read {
+            self.remain_at = Some(now);
         }
         if let Some(c) = a.camera_present {
             self.camera_present = c;
@@ -779,6 +786,7 @@ impl Publisher {
             reached_subscribe: self.reached_subscribe,
             last_info_at: col.last_info_at,
             first_info_at: col.first_info_at,
+            remain_at: col.remain_at,
             state: col.state.clone(),
             unconfirmed: col.unconfirmed.clone(),
             temps: self.temps.clone(),

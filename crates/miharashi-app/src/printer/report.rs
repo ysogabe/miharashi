@@ -589,6 +589,32 @@ pub enum ReportKind {
     Print,
 }
 
+/// エラーが開いた時点の、表示用の値(そのレポートを反映したあとの状態から、掃除して伏せた値だけを写す)。
+/// カードは、あとでジョブや温度が変わっても、発生したときの値を出す。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ErrorContext {
+    pub filename: Option<String>,
+    pub progress: Option<u8>,
+    pub layer: Option<u32>,
+    pub total_layers: Option<u32>,
+    pub nozzle: Option<i32>,
+    pub bed: Option<i32>,
+}
+
+impl ErrorContext {
+    fn of(state: &PrinterState) -> Self {
+        let job = state.job.as_ref();
+        Self {
+            filename: job.and_then(|j| j.filename.clone()),
+            progress: job.and_then(|j| j.progress),
+            layer: job.and_then(|j| j.curr_layer),
+            total_layers: job.and_then(|j| j.total_layers),
+            nozzle: state.nozzle.current,
+            bed: state.bed.current,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrinterError {
     pub source: ErrorSource,
@@ -597,6 +623,8 @@ pub struct PrinterError {
     pub msg: String,
     pub occurrence: u64,
     pub opened_at: SystemTime,
+    /// 開いたときのジョブ・温度(同じ発生が続く間は変えない)
+    pub at_open: ErrorContext,
 }
 
 /// 失敗したジョブを見分ける値(ファイル名と task_id)。次のジョブの開始を確かめるのに使う。
@@ -703,6 +731,8 @@ pub struct Applied {
     pub confirmed: Vec<u64>,
     /// レポートの `code` が整数で読めた(エラーの開閉をその `code` で決められた)
     pub code_read: bool,
+    /// `info` の `project` に、有効な `remain_time` があった(終了予定の基準の時刻を更新する)
+    pub remain_read: bool,
     /// `info` の `project` が読めた(null か、有効な項目のあるオブジェクト)。ジョブの失敗の開閉の根拠
     pub project_read: bool,
     /// `multiColorBox` の `getInfo` の返事で、箱を 1 つ以上合成できた(箱全体の状態がわかる応答)。部分更新
@@ -1228,6 +1258,7 @@ fn update_error(
         msg: msg.to_string(),
         occurrence,
         opened_at: ctx.now,
+        at_open: ErrorContext::default(),
     });
     out.opened.push(occurrence);
     out.confirmed.push(occurrence);
@@ -1396,6 +1427,7 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
         closed: vec![],
         confirmed: vec![],
         code_read: code.is_some(),
+        remain_read: false,
         project_read: false,
         ace_whole: false,
         feed_seen: vec![],
@@ -1419,6 +1451,7 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
                         if let Some(j) = parse_job(v, state.job.as_ref(), r) {
                             valid = true;
                             out.project_read = true;
+                            out.remain_read = j.remain_time_min.is_some();
                             track_job_failed(state, &j, ctx, &mut out);
                             state.job = Some(j);
                         }
@@ -1488,6 +1521,17 @@ pub fn apply_report(state: &mut PrinterState, payload: &[u8], ctx: &ApplyCtx<'_>
             }
         }
         ReportType::Other => {}
+    }
+    // このレポートで開いたエラーに、レポートを反映したあとのジョブ・温度を残す
+    if !out.opened.is_empty() {
+        let at_open = ErrorContext::of(state);
+        for e in state
+            .errors
+            .iter_mut()
+            .filter(|e| out.opened.contains(&e.occurrence))
+        {
+            e.at_open = at_open.clone();
+        }
     }
     Outcome::Applied(out)
 }
@@ -1993,6 +2037,63 @@ mod tests {
     }
 
     // ---- エラー ----
+
+    /// 開いたエラーは、そのレポートを反映したあとのジョブ・温度(掃除して伏せたあとの値)を持つ。
+    /// 同じ発生が続く間・別の元のレポートが届いても、その値は変えない。
+    #[test]
+    fn an_opened_error_keeps_the_job_and_temperatures_after_that_report() {
+        let mut rig = Rig::new();
+        let info = |code: Value, file: &str, progress: u32, nozzle: i32| {
+            json!({"type": "info", "code": code, "msg": "oops", "data": {
+                "state": "busy",
+                "project": {"filename": file, "progress": progress, "curr_layer": 3,
+                            "total_layers": 9, "state": "printing", "print_status": 1, "task_id": 1},
+                "temp": {"curr_nozzle_temp": nozzle, "curr_hotbed_temp": 60}
+            }})
+        };
+        // 開くレポート自身の値(エラーより前に合成された値)が入る
+        rig.apply(info(json!(1234), "a.gcode", 42, 215));
+        let want = ErrorContext {
+            filename: Some("a.gcode".to_string()),
+            progress: Some(42),
+            layer: Some(3),
+            total_layers: Some(9),
+            nozzle: Some(215),
+            bed: Some(60),
+        };
+        assert_eq!(rig.state.errors[0].at_open, want);
+        // 同じコードが続いて、ジョブも温度も変わっても、発生時の値のまま
+        rig.apply(info(json!(1234), "b.gcode", 7, 30));
+        rig.apply(json!({"type": "tempature", "code": 200, "data": {"curr_nozzle_temp": 31}}));
+        assert_eq!(rig.state.errors[0].at_open, want);
+        assert_eq!(rig.state.nozzle.current, Some(31));
+        // 別の元(tempature)のエラーは、その時点の値
+        rig.apply(json!({"type": "tempature", "code": -2, "data": {"curr_nozzle_temp": 32}}));
+        let e = rig.state.errors.iter().find(|e| e.code == -2).unwrap();
+        assert_eq!(e.at_open.filename.as_deref(), Some("b.gcode"));
+        assert_eq!((e.at_open.progress, e.at_open.nozzle), (Some(7), Some(32)));
+        // コードが変わった新しい発生は、新しい値
+        rig.apply(info(json!(77), "c.gcode", 9, 40));
+        let e = rig.state.errors.iter().find(|e| e.code == 77).unwrap();
+        assert_eq!(e.at_open.filename.as_deref(), Some("c.gcode"));
+        assert_eq!((e.at_open.progress, e.at_open.nozzle), (Some(9), Some(40)));
+    }
+
+    /// 発生時の値は、`report.rs` の掃除・伏せたあとのファイル名だけを写す(秘密は入らない)。
+    #[test]
+    fn the_error_context_holds_only_redacted_values() {
+        let mut rig = Rig::new();
+        rig.apply(json!({"type": "info", "code": 5, "msg": "x", "data": {
+            "state": "busy",
+            "project": {"filename": format!("job-{TOKEN}.gcode"), "progress": 1, "state": "printing"}
+        }}));
+        let at = &rig.state.errors[0].at_open;
+        assert_eq!(
+            at.filename,
+            rig.state.job.as_ref().and_then(|j| j.filename.clone())
+        );
+        assert!(!format!("{at:?}").contains(TOKEN));
+    }
 
     #[test]
     fn errors_open_close_and_number_occurrences() {

@@ -1557,6 +1557,88 @@ fn the_first_valid_info_time_is_recorded_once() {
     assert_eq!((c.first_info_at, c.last_info_at), (Some(t1), Some(t2)));
 }
 
+/// 初回の接続に失敗(`Offline`)したあと、再購読できたら、スナップショットは `Offline` のまま
+/// `subscribed` になり、画面は「接続できません」ではなく「状態を待っています」になる。
+#[test]
+fn a_resubscribe_after_a_first_failure_waits_for_the_first_info() {
+    use crate::printer::view::{Clock, view_of};
+    use miharashi_render::printer::{CenterView, Phase};
+    let shared = Shared::new();
+    let log: LogFn = Arc::new(|_| {});
+    let mut publisher = Publisher::new(shared, log, 60, Duration::from_secs(10));
+    let c = collector_with_secrets();
+    let clock = Clock {
+        now: Instant::now(),
+        wall: chrono::Local::now(),
+    };
+    let phase = |p: &Publisher| view_of(&p.last, &clock, 60, CenterView::Plain, false).phase;
+    publisher.set_offline(LinkError::Unreachable, &c);
+    assert!(matches!(
+        phase(&publisher),
+        Phase::Connecting { failure: Some(_) }
+    ));
+    // 次の試行が購読まで届いた(最初の info はまだ)
+    publisher.on_event(Event::Subscribed, &c);
+    assert!(matches!(publisher.last.link, Link::Offline { .. }));
+    assert!(publisher.last.subscribed);
+    assert_eq!(phase(&publisher), Phase::WaitingInfo);
+    // また切れたら、接続できない
+    publisher.set_offline(LinkError::Timeout, &c);
+    assert!(matches!(
+        phase(&publisher),
+        Phase::Connecting { failure: Some(_) }
+    ));
+}
+
+/// 終了予定の基準(`remain_at`)は、有効な `remain_time` を持つ `info` が届いたときだけ更新する。
+/// 温度などほかのレポート・`remain_time` の無い `info` では動かさず、panic のあとの復元でも戻る。
+#[test]
+fn the_remain_time_stamp_moves_only_with_a_valid_remain_time() {
+    let mut c = collector_with_secrets();
+    let t0 = Instant::now();
+    let at = |c: &mut Collector, v: Value, t: Instant| {
+        c.apply(v.to_string().as_bytes(), t, SystemTime::UNIX_EPOCH);
+    };
+    at(&mut c, tempature_report(200), t0);
+    assert_eq!(c.remain_at, None);
+    let t1 = t0 + Duration::from_secs(5);
+    at(
+        &mut c,
+        info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),
+        t1,
+    );
+    assert_eq!(c.remain_at, Some(t1));
+    // 温度だけのレポートでは動かさない
+    at(&mut c, tempature_report(200), t1 + Duration::from_secs(10));
+    assert_eq!(c.remain_at, Some(t1));
+    // `remain_time` が無い(読めない)`info` でも動かさない(残り時間も無くなり、終了予定は出ない)
+    let mut no_remain = info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3");
+    no_remain["data"]["project"]
+        .as_object_mut()
+        .unwrap()
+        .remove("remain_time");
+    at(&mut c, no_remain, t1 + Duration::from_secs(20));
+    assert_eq!(c.remain_at, Some(t1));
+    assert_eq!(c.state.job.as_ref().unwrap().remain_time_min, None);
+    // 新しい値で更新する
+    let t2 = t1 + Duration::from_secs(30);
+    at(
+        &mut c,
+        info_report(200, "", "f.gcode.3mf", "Anycubic Kobra 3"),
+        t2,
+    );
+    assert_eq!(c.remain_at, Some(t2));
+    // 公開したスナップショットに入り、復元でも戻る
+    let shared = Shared::new();
+    let log: LogFn = Arc::new(|_| {});
+    let mut publisher = Publisher::new(shared, log, 60, Duration::from_secs(10));
+    publisher.on_event(Event::Changed { valid_info: true }, &c);
+    assert_eq!(publisher.last.remain_at, Some(t2));
+    c.remain_at = None;
+    c.restore_from(&publisher.last.clone());
+    assert_eq!(c.remain_at, Some(t2));
+}
+
 #[test]
 fn restoring_after_a_panic_returns_to_the_last_published_value() {
     let shared = Shared::new();

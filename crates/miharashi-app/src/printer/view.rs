@@ -2,12 +2,12 @@
 //!
 //! `PrinterView` には、`report.rs` で掃除して伏せた値と、ここで整えた表示用の文字列(時刻・n 分前)だけが入る。
 //! 探索の文書・認証情報・IP・deviceId は元の状態にも無い。
-use super::report::{AceBox, ErrorSource, Job, JobEnd, PrinterError, PrinterState, Temp};
-use super::{Link, PrinterSnapshot, TempHistory};
+use super::report::{AceBox, ErrorSource, Job, JobEnd, PrinterError, Temp};
+use super::{Link, PrinterSnapshot, TempHistory, TempSample};
 use chrono::{DateTime, Datelike, Local, TimeDelta};
 use miharashi_render::printer::{
     AceView, CenterView, ErrorView, Freshness, JobResult, JobView, Phase, PrinterAlertKind,
-    PrinterAlertView, PrinterView, SlotView, TempSeries, TempView,
+    PrinterAlertView, PrinterView, SlotView, TempPoint, TempSeries, TempView,
 };
 use std::time::{Duration, Instant};
 
@@ -48,12 +48,19 @@ fn time_text(t: &DateTime<Local>, today: &DateTime<Local>) -> String {
     }
 }
 
-fn job_view(j: &Job, clock: &Clock) -> JobView {
+/// ジョブの表示用の値。`remain_at` は、残り時間を最後に有効な値で更新した時刻(`PrinterSnapshot::remain_at`)。
+/// 終了予定は「その時刻 + 残り時間」で決めるので、描く時刻が進んでも(STALE・切断中に新しい報告が無くても)
+/// 動かない。`None`(前回のジョブなど)なら終了予定を出さない。
+fn job_view(j: &Job, remain_at: Option<Instant>, clock: &Clock) -> JobView {
     let eta = j
         .remain_time_min
         .filter(|_| j.end.is_none())
-        .and_then(|m| TimeDelta::try_minutes(i64::from(m)))
-        .and_then(|d| clock.wall.checked_add_signed(d))
+        .zip(remain_at)
+        .and_then(|(m, at)| {
+            let base = clock.wall_ago(clock.now.saturating_duration_since(at));
+            let d = TimeDelta::try_minutes(i64::from(m))?;
+            base.checked_add_signed(d)
+        })
         .map(|t| time_text(&t, &clock.wall));
     JobView {
         name: j.filename.clone().unwrap_or_default(),
@@ -79,24 +86,32 @@ fn temp_view(t: Temp) -> TempView {
     }
 }
 
-/// 温度の履歴を古い順の系列にする。欠けた点は直前の値で埋め、先頭の欠けは捨てる。
-fn series(h: &TempHistory) -> TempSeries {
-    fn fill<'a>(it: impl Iterator<Item = Option<i32>> + 'a) -> Vec<f32> {
+/// 温度の履歴を古い順の系列にする。点ごとに、描く時刻からの経過(秒)を持つ(時間軸に並べるのは描く側)。
+/// 欠けた点は直前の値で埋め、先頭の欠けは捨てる。
+fn series(h: &TempHistory, now: Instant) -> TempSeries {
+    fn fill(
+        h: &TempHistory,
+        now: Instant,
+        pick: impl Fn(&TempSample) -> Option<i32>,
+    ) -> Vec<TempPoint> {
         let mut last: Option<f32> = None;
         let mut out = Vec::new();
-        for v in it {
-            if let Some(v) = v {
+        for s in h.iter() {
+            if let Some(v) = pick(s) {
                 last = Some(v as f32);
             }
-            if let Some(l) = last {
-                out.push(l);
+            if let Some(value) = last {
+                out.push(TempPoint {
+                    ago_secs: now.saturating_duration_since(s.at).as_secs_f32(),
+                    value,
+                });
             }
         }
         out
     }
     TempSeries {
-        nozzle: fill(h.iter().map(|s| s.nozzle)),
-        bed: fill(h.iter().map(|s| s.bed)),
+        nozzle: fill(h, now, |s| s.nozzle),
+        bed: fill(h, now, |s| s.bed),
     }
 }
 
@@ -132,9 +147,11 @@ fn ace_view(boxes: &[AceBox]) -> Option<AceView> {
     })
 }
 
-/// エラーのカードの内容。ジョブ・温度はいまの状態から取る。
-pub fn alert_view(state: &PrinterState, e: &PrinterError, confirmed: bool) -> PrinterAlertView {
-    let job = state.job.as_ref();
+/// エラーのカードの内容。ファイル名・進捗・レイヤー・温度は、エラーが開いた時点で `report.rs` が残した値
+/// (`PrinterError::at_open`)から取る。あとでジョブや温度が変わっても、画面の中のカードと全画面のアラートは
+/// 同じ発生時の値を出す。
+pub fn alert_view(e: &PrinterError, confirmed: bool) -> PrinterAlertView {
+    let at = &e.at_open;
     PrinterAlertView {
         kind: match e.source {
             ErrorSource::Report(_) => PrinterAlertKind::Printer,
@@ -146,12 +163,12 @@ pub fn alert_view(state: &PrinterState, e: &PrinterError, confirmed: bool) -> Pr
         time: DateTime::<Local>::from(e.opened_at)
             .format("%H:%M")
             .to_string(),
-        filename: job.and_then(|j| j.filename.clone()),
-        progress: job.and_then(|j| j.progress),
-        layer: job.and_then(|j| j.curr_layer),
-        total_layers: job.and_then(|j| j.total_layers),
-        nozzle: state.nozzle.current,
-        bed: state.bed.current,
+        filename: at.filename.clone(),
+        progress: at.progress,
+        layer: at.layer,
+        total_layers: at.total_layers,
+        nozzle: at.nozzle,
+        bed: at.bed,
         confirmed,
     }
 }
@@ -191,13 +208,14 @@ pub fn view_of(
     folded: bool,
 ) -> PrinterView {
     let st = &snap.state;
+    // 畳むのは、確かめられているエラーだけ(切断中の「未確認」は、畳まずに灰色のカードで出す)
     let error = shown_error(snap, clock.now, stale_secs).map(|(e, confirmed)| ErrorView {
-        card: alert_view(st, e, confirmed),
-        folded,
+        card: alert_view(e, confirmed),
+        folded: folded && confirmed,
     });
     let (phase, freshness) = match (snap.last_info_at, &snap.link) {
-        // まだ一度も有効な info を受けていない
-        (None, Link::Offline { reason, .. }) => (
+        // まだ一度も有効な info を受けていない。再購読に成功していれば、`Offline` のままでも「状態を待っています」
+        (None, Link::Offline { reason, .. }) if !snap.subscribed => (
             Phase::Connecting {
                 failure: Some(reason.as_str().to_string()),
             },
@@ -219,23 +237,20 @@ pub fn view_of(
                     ),
                 },
                 _ if snap.is_stale(clock.now, stale_secs) => Freshness::Stale {
-                    minutes: u32::try_from(
-                        clock.now.saturating_duration_since(last).as_secs() / 60,
-                    )
-                    .unwrap_or(u32::MAX)
-                    .max(1),
+                    secs: u32::try_from(clock.now.saturating_duration_since(last).as_secs())
+                        .unwrap_or(u32::MAX),
                 },
                 _ => Freshness::Live,
             };
             let phase = match st.job.as_ref().filter(|j| j.end.is_none()) {
-                Some(j) => Phase::Printing(job_view(j, clock)),
+                Some(j) => Phase::Printing(job_view(j, snap.remain_at, clock)),
                 None => Phase::Idle {
                     last: st
                         .job
                         .as_ref()
                         .filter(|j| j.end.is_some())
                         .or(st.last_job.as_ref())
-                        .map(|j| job_view(j, clock)),
+                        .map(|j| job_view(j, None, clock)),
                 },
             };
             (phase, freshness)
@@ -248,7 +263,7 @@ pub fn view_of(
         model_name: st.model_name.clone(),
         nozzle: temp_view(st.nozzle),
         bed: temp_view(st.bed),
-        temps: series(&snap.temps),
+        temps: series(&snap.temps, clock.now),
         ace: ace_view(&st.ace),
         error,
         center,
@@ -258,9 +273,13 @@ pub fn view_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::printer::report::{AceSlot, Drying, ReportKind};
+    use crate::printer::report::{
+        AceSlot, ApplyCtx, Drying, ErrorContext, Outcome, PrinterState, Redactor, ReportKind,
+        apply_report,
+    };
     use crate::printer::{LinkError, TempSample};
     use chrono::TimeZone;
+    use miharashi_render::printer::TempPoint;
     use std::collections::BTreeSet;
     use std::time::SystemTime;
 
@@ -300,6 +319,7 @@ mod tests {
             link: Link::Online,
             subscribed: true,
             last_info_at: Some(c.now),
+            remain_at: Some(c.now),
             state: PrinterState {
                 job,
                 ..PrinterState::default()
@@ -319,6 +339,7 @@ mod tests {
             msg: "msg".to_string(),
             occurrence,
             opened_at: SystemTime::from(wall()),
+            at_open: ErrorContext::default(),
         }
     }
 
@@ -368,7 +389,7 @@ mod tests {
         };
         let v = view(&s, &later);
         assert!(matches!(v.phase, Phase::Printing(_)));
-        assert_eq!(v.freshness, Freshness::Stale { minutes: 3 });
+        assert_eq!(v.freshness, Freshness::Stale { secs: 190 });
 
         // 切断: 種類と最後に取れた時刻
         let off = PrinterSnapshot {
@@ -433,6 +454,8 @@ mod tests {
             error(11, 1, ErrorSource::Report(ReportKind::Info)),
             error(22, 2, ErrorSource::AceFeed),
         ];
+        // カードのファイル名は、発生時に残した値
+        s.state.errors[1].at_open.filename = Some("sample.gcode".to_string());
         let v = view(&s, &c);
         let e = v.error.as_ref().map(|e| (&e.card, e.folded));
         let Some((card, false)) = e else {
@@ -490,12 +513,42 @@ mod tests {
             });
         }
         let t = view(&s, &c).temps;
+        let values = |p: &[TempPoint]| p.iter().map(|p| p.value).collect::<Vec<_>>();
         assert_eq!(
-            t.nozzle,
+            values(&t.nozzle),
             [20.0, 20.0, 30.0],
             "先頭の欠けは捨て、途中は直前の値"
         );
-        assert_eq!(t.bed, [25.0, 26.0]);
+        assert_eq!(values(&t.bed), [25.0, 26.0]);
+    }
+
+    /// 温度の点は、取得した時刻から「描く時刻の何秒前か」を持つ。描く時刻が進むと秒前が増える。
+    #[test]
+    fn temperature_points_carry_their_age_at_the_drawing_time() {
+        let c = clock();
+        let mut s = online(&c, None);
+        for ago in [300u64, 290, 20] {
+            s.temps.push(TempSample {
+                at: c.now - Duration::from_secs(ago),
+                nozzle: Some(100),
+                bed: None,
+            });
+        }
+        let ages = |c: &Clock| {
+            view(&s, c)
+                .temps
+                .nozzle
+                .iter()
+                .map(|p| p.ago_secs)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ages(&c), [300.0, 290.0, 20.0]);
+        let later = Clock {
+            now: c.now + Duration::from_secs(60),
+            wall: c.wall,
+        };
+        assert_eq!(ages(&later), [360.0, 350.0, 80.0]);
+        assert!(view(&s, &c).temps.bed.is_empty());
     }
 
     #[test]
@@ -536,6 +589,202 @@ mod tests {
         let mut idle = b(0, None, vec![]);
         idle.drying.status = Some(0);
         assert_eq!(ace_view(&[idle]).and_then(|a| a.drying_remain_min), None);
+    }
+
+    /// 終了予定は、残り時間を最後に更新した時刻が基準。描く時刻だけ進めても(STALE・切断)動かない。
+    #[test]
+    fn eta_is_fixed_by_the_last_remain_update_not_by_the_drawing_time() {
+        let c = clock();
+        let s = online(&c, Some(printing_job()));
+        let eta = |s: &PrinterSnapshot, clock: &Clock| match view(s, clock).phase {
+            Phase::Printing(j) => (j.eta, j.remain_min),
+            p => panic!("{p:?}"),
+        };
+        assert_eq!(eta(&s, &c), (Some("13:30".to_string()), Some(90)));
+        // 同じスナップショットで、時計だけ 10 分・100 分進める(壁時計も同じだけ進む): 終了予定も残り時間も動かない
+        for secs in [600, 6_000] {
+            let later = Clock {
+                now: c.now + Duration::from_secs(secs),
+                wall: c.wall + TimeDelta::seconds(secs as i64),
+            };
+            assert_eq!(
+                eta(&s, &later),
+                (Some("13:30".to_string()), Some(90)),
+                "{secs}"
+            );
+            // 切断中も同じ
+            let off = PrinterSnapshot {
+                link: Link::Offline {
+                    since: later.now,
+                    reason: LinkError::Timeout,
+                },
+                ..s.clone()
+            };
+            assert_eq!(
+                eta(&off, &later),
+                (Some("13:30".to_string()), Some(90)),
+                "{secs}"
+            );
+        }
+        // 5 分前に更新した値なら、いまの時計からは 85 分先(= 同じ 13:30 近辺ではなく、基準から数える)
+        let mut old = online(&c, Some(printing_job()));
+        old.remain_at = Some(c.now - Duration::from_secs(300));
+        assert_eq!(eta(&old, &c).0.as_deref(), Some("13:25"));
+        // 基準の時刻が無い(残り時間を一度も受けていない)なら出さない
+        let mut none = online(&c, Some(printing_job()));
+        none.remain_at = None;
+        assert_eq!(eta(&none, &c).0, None);
+    }
+
+    /// 畳んだ確認済みのエラーのあとに切断しても、未確認のエラーは畳まない(帯にせず、OFFLINE と灰色のカード)。
+    #[test]
+    fn disconnecting_after_a_folded_error_shows_the_grey_card_not_the_band() {
+        let c = clock();
+        let mut s = online(&c, Some(printing_job()));
+        s.state.errors = vec![error(7, 1, ErrorSource::Report(ReportKind::Info))];
+        // つながっている間は、畳む指定が効く
+        let v = view_of(&s, &c, 60, CenterView::Plain, true);
+        assert!(
+            v.error
+                .as_ref()
+                .is_some_and(|e| e.folded && e.card.confirmed)
+        );
+        // 切断: 同じ畳む指定でも、未確認のカードは畳まない
+        s.link = Link::Offline {
+            since: c.now,
+            reason: LinkError::Mqtt,
+        };
+        let v = view_of(&s, &c, 60, CenterView::Plain, true);
+        let e = v.error.as_ref().expect("未確認のエラー");
+        assert!(!e.folded && !e.card.confirmed && e.card.code == 7);
+        assert!(matches!(v.freshness, Freshness::Offline { .. }));
+        // つなぎ直して、まだ確かめられていない間も畳まない(出さない)
+        s.link = Link::Online;
+        s.unconfirmed = BTreeSet::from([1]);
+        assert!(view_of(&s, &c, 60, CenterView::Plain, true).error.is_none());
+    }
+
+    /// 初回の接続に失敗したあと、再購読できたら(`Offline` のまま)「状態を待っています」。
+    #[test]
+    fn a_resubscribed_but_never_connected_link_waits_for_the_first_info() {
+        let c = clock();
+        let off = |subscribed: bool| PrinterSnapshot {
+            link: Link::Offline {
+                since: c.now,
+                reason: LinkError::Unreachable,
+            },
+            subscribed,
+            ..PrinterSnapshot::initial()
+        };
+        assert_eq!(
+            view(&off(false), &c).phase,
+            Phase::Connecting {
+                failure: Some("unreachable".to_string())
+            }
+        );
+        assert_eq!(view(&off(true), &c).phase, Phase::WaitingInfo);
+        // 一度 info を受けたあとの切断は、購読の有無によらず最後の値の OFFLINE
+        let mut seen = online(&c, Some(printing_job()));
+        seen.link = Link::Offline {
+            since: c.now,
+            reason: LinkError::Unreachable,
+        };
+        for subscribed in [false, true] {
+            seen.subscribed = subscribed;
+            let v = view(&seen, &c);
+            assert!(matches!(v.phase, Phase::Printing(_)));
+            assert!(matches!(v.freshness, Freshness::Offline { .. }));
+        }
+    }
+
+    fn info_with_error(code: i64, file: &str, progress: u32, nozzle: i32, bed: i32) -> Vec<u8> {
+        serde_json::json!({
+            "type": "info", "code": code, "msg": "boom",
+            "data": {
+                "state": "busy",
+                "project": {
+                    "filename": file, "state": "printing", "print_status": 1, "task_id": 1,
+                    "progress": progress, "curr_layer": progress, "total_layers": 100
+                },
+                "temp": {"curr_nozzle_temp": nozzle, "curr_hotbed_temp": bed}
+            }
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// カードのファイル名・進捗・レイヤー・温度は、エラーが開いた時点(そのレポートを反映したあと)の値。
+    /// あとでジョブや温度が変わっても、画面の中のカードと全画面のアラート(`alert_view`)は同じ値のまま。
+    #[test]
+    fn the_card_keeps_the_values_from_when_the_error_opened() {
+        let c = clock();
+        let redactor = Redactor::without_secrets();
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let unconfirmed = BTreeSet::new();
+        let fresh = BTreeSet::new();
+        let mut state = PrinterState::default();
+        let apply = |state: &mut PrinterState, b: Vec<u8>| {
+            let ctx = ApplyCtx {
+                redactor: &redactor,
+                occurrences: &counter,
+                now: SystemTime::from(wall()),
+                unconfirmed: &unconfirmed,
+                fresh_feed: &fresh,
+            };
+            assert!(matches!(apply_report(state, &b, &ctx), Outcome::Applied(_)));
+        };
+        apply(&mut state, info_with_error(5, "a.gcode", 42, 215, 60));
+        // 同じエラーが続く間に、ジョブが替わり、温度が変わる
+        apply(&mut state, info_with_error(5, "b.gcode", 7, 30, 25));
+        assert_eq!(
+            state.job.as_ref().and_then(|j| j.filename.as_deref()),
+            Some("b.gcode")
+        );
+        let snap = PrinterSnapshot {
+            state,
+            ..online(&c, None)
+        };
+        let v = view(&snap, &c);
+        let card = &v.error.as_ref().expect("エラーのカード").card;
+        assert_eq!(card.filename.as_deref(), Some("a.gcode"));
+        assert_eq!(
+            (card.progress, card.layer, card.total_layers),
+            (Some(42), Some(42), Some(100))
+        );
+        assert_eq!((card.nozzle, card.bed), (Some(215), Some(60)));
+        // 全画面のアラートが使う関数も、同じ値を返す
+        assert_eq!(*card, alert_view(&snap.state.errors[0], true));
+        // 別のコードで開き直した発生は、そのときの値
+        let mut state = snap.state;
+        apply(&mut state, info_with_error(9, "b.gcode", 8, 31, 26));
+        let snap = PrinterSnapshot {
+            state,
+            ..online(&c, None)
+        };
+        let card = view(&snap, &c).error.expect("新しい発生").card;
+        assert_eq!(card.code, 9);
+        assert_eq!(card.filename.as_deref(), Some("b.gcode"));
+        assert_eq!(
+            (card.progress, card.nozzle, card.bed),
+            (Some(8), Some(31), Some(26))
+        );
+    }
+
+    /// 取得してからの経過は、1 分未満なら秒で持つ。
+    #[test]
+    fn stale_keeps_the_age_in_seconds() {
+        let c = clock();
+        let s = online(&c, Some(printing_job()));
+        for (stale_secs, age, want) in [(30, 45, 45), (60, 60, 60), (60, 190, 190)] {
+            let later = Clock {
+                now: c.now + Duration::from_secs(age),
+                wall: c.wall,
+            };
+            assert_eq!(
+                view_of(&s, &later, stale_secs, CenterView::Plain, false).freshness,
+                Freshness::Stale { secs: want }
+            );
+        }
     }
 
     #[test]

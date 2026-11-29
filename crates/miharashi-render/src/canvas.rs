@@ -31,8 +31,12 @@ fn rings_path(rings: &[Vec<(f32, f32)>]) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-/// 角丸の長方形の輪郭。大きさが正でなければ `None`。
+/// 角丸の長方形の輪郭。位置と大きさが有限でない・大きさが正でない・半径が `NaN` なら `None`(何も描かない)。
+/// 半径が無限大なら、短い辺の半分までに抑える。
 fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) || r.is_nan() {
+        return None;
+    }
     if !(w > 0.0 && h > 0.0) {
         return None;
     }
@@ -193,7 +197,8 @@ impl Canvas {
 
     /// 円弧の輪郭(線の両端は丸)。`start` は右(3 時の向き)を 0 とし、時計回りが正のラジアン。
     /// `sweep` は時計回りに進む角度(負なら反時計回り)。絶対値が一周(2π)以上なら円全体を描く。
-    /// 進捗のリング用。`sweep` が 0 や有限でない値、`r` が正でないときは何も描かない。
+    /// 進捗のリング用。中心・`r`・`width`・`start`・`sweep` が有限でないとき、`sweep` が 0 のとき、
+    /// `r`・`width` が正でないときは、何も描かない(入口で決める)。
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_arc(
         &mut self,
@@ -205,12 +210,14 @@ impl Canvas {
         width: f32,
         color: Color,
     ) {
-        if r.is_nan()
+        if !(cx.is_finite()
+            && cy.is_finite()
+            && r.is_finite()
+            && width.is_finite()
+            && sweep.is_finite()
+            && start.is_finite())
             || r <= 0.0
-            || width.is_nan()
             || width <= 0.0
-            || !sweep.is_finite()
-            || !start.is_finite()
             || sweep == 0.0
         {
             return;
@@ -397,11 +404,26 @@ mod tests {
             (30.0, f32::INFINITY, 8.0),
             (30.0, 1.0, 0.0),
             (f32::NAN, 1.0, 8.0),
+            (f32::INFINITY, 1.0, 8.0),
+            (30.0, 1.0, f32::INFINITY),
+            (30.0, 1.0, f32::NAN),
         ] {
             let mut c = Canvas::new(100, 100);
             c.clear(rgba(0, 0, 0, 255));
             c.stroke_arc(50.0, 50.0, r, 0.0, s, w, rgba(255, 0, 0, 255));
             assert_eq!(c.pixmap.data(), cleared.pixmap.data(), "r={r} s={s} w={w}");
+        }
+        // 非有限の中心・始点も何も描かない
+        for (cx, cy, start) in [
+            (f32::NAN, 50.0, 0.0),
+            (50.0, f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 50.0, 0.0),
+            (50.0, 50.0, f32::NAN),
+        ] {
+            let mut c = Canvas::new(100, 100);
+            c.clear(rgba(0, 0, 0, 255));
+            c.stroke_arc(cx, cy, 30.0, start, 1.0, 8.0, rgba(255, 0, 0, 255));
+            assert_eq!(c.pixmap.data(), cleared.pixmap.data(), "cx={cx} cy={cy}");
         }
     }
 
@@ -427,9 +449,25 @@ mod tests {
         assert_eq!(px(&c, 20, 20), RED);
         assert_eq!(px(&c, 5, 15), BG);
         let before = c.pixmap.data().to_vec();
-        for (w, h) in [(0.0, 10.0), (10.0, 0.0), (-3.0, 10.0), (f32::NAN, 10.0)] {
+        for (w, h) in [
+            (0.0, 10.0),
+            (10.0, 0.0),
+            (-3.0, 10.0),
+            (f32::NAN, 10.0),
+            (f32::INFINITY, 10.0),
+        ] {
             c.fill_round_rect(0.0, 0.0, w, h, 4.0, rgba(0, 255, 0, 255));
         }
+        // 位置が有限でない・半径が NaN も何も描かない
+        c.fill_round_rect(f32::NAN, 0.0, 10.0, 10.0, 4.0, rgba(0, 255, 0, 255));
+        c.fill_round_rect(0.0, f32::INFINITY, 10.0, 10.0, 4.0, rgba(0, 255, 0, 255));
+        c.fill_round_rect(5.0, 5.0, 20.0, 20.0, f32::NAN, rgba(0, 255, 0, 255));
         assert_eq!(c.pixmap.data(), &before[..]);
+        // 半径が無限大なら、短い辺の半分に抑えて描く
+        let mut c = Canvas::new(40, 40);
+        c.clear(rgba(0, 0, 0, 255));
+        c.fill_round_rect(5.0, 15.0, 30.0, 10.0, f32::INFINITY, rgba(255, 0, 0, 255));
+        assert_eq!(px(&c, 20, 20), RED);
+        assert_eq!(px(&c, 5, 15), BG, "カプセルの角は抜ける");
     }
 }

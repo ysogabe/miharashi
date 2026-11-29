@@ -139,6 +139,9 @@ pub struct PrinterSnapshot {
     pub last_info_at: Option<Instant>,
     /// 最初の有効な `info` を受けた時刻(一度入れたら変わらない。`printer-check` の成否と経過時間の元)
     pub first_info_at: Option<Instant>,
+    /// 現在のジョブの `remain_time`(残り時間)を、最後に有効な値で更新した時刻。終了予定は
+    /// この時刻に残り時間を足して決める(描画の時刻では動かさない。STALE・切断中も最後の報告のまま)
+    pub remain_at: Option<Instant>,
     pub state: PrinterState,
     /// つなぎ直したあと、まだ確かめられていないエラーの発生番号(`state.errors` の一部)
     pub unconfirmed: BTreeSet<u64>,
@@ -159,6 +162,7 @@ impl PrinterSnapshot {
             reached_subscribe: false,
             last_info_at: None,
             first_info_at: None,
+            remain_at: None,
             state: PrinterState::default(),
             unconfirmed: BTreeSet::new(),
             temps: TempHistory::default(),
@@ -376,6 +380,7 @@ mod tests {
             msg: String::new(),
             occurrence,
             opened_at: std::time::SystemTime::UNIX_EPOCH,
+            at_open: report::ErrorContext::default(),
         };
         s.state.errors = vec![err(1), err(2)];
         s.unconfirmed.insert(2);

@@ -111,15 +111,13 @@ pub(crate) fn fit(t: &mut TextEngine, text: &str, size: f32, max_w: f32) -> (Str
     if t.measure(text, small) <= max_w {
         return (text.to_string(), small);
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    while chars.len() > 1 {
-        chars.pop();
-        let s: String = chars.iter().collect::<String>() + "…";
-        if t.measure(&s, small) <= max_w {
-            return (s, small);
-        }
-    }
-    ("…".to_string(), small)
+    // 末尾を「…」に替えて収まる最大の長さを二分探索する(一文字ずつ測り直さない)
+    let chars: Vec<char> = text.chars().collect();
+    let n = crate::printer::largest_fit(chars.len().saturating_sub(1), |n| {
+        let s: String = chars[..n].iter().collect::<String>() + "…";
+        t.measure(&s, small) <= max_w
+    });
+    (chars[..n].iter().collect::<String>() + "…", small)
 }
 
 /// 左寄せで描き、幅に収まらなければ縮める(縦は元のサイズの中央に揃える)。描いた幅を返す。
