@@ -1682,7 +1682,14 @@ mod tests {
             [CenterMode::Model, CenterMode::Plain],
             "サムネイルは残る"
         );
+        // GL の失敗のあと(ScreenManager が `set_gl_ok(false)` を渡す): サムネイルがあれば Model・Plain の 2 つで、
+        // 5 キーとラベルが合う
+        s.set_gl_ok(false);
+        cycle(&mut s, &w, t0);
+        assert_key_labels_match_actions(&mut s, t0);
+        s.set_gl_ok(true);
         s.released.set(false);
+        cycle(&mut s, &w, t0);
         // エラーのカードを開いている間は Gl を返さない。畳めば戻る
         let mut err = printing_world(t0, "a.gcode", 1);
         err = world(with_error((*err.printer.clone().unwrap()).clone(), 1));
@@ -1734,6 +1741,8 @@ mod tests {
         assert_eq!(s.page(), Some("MODEL"));
         assert_eq!(s.key_labels().select, None, "切替は出さない");
         assert_eq!(select(&mut s, t0 + sec(STALE)), Outcome::Ignored);
+        assert_key_labels_match_actions(&mut s, t0 + sec(STALE));
+        assert_eq!(s.page(), Some("MODEL"), "5 キーで動かない");
         let mut c = Canvas::new(1920, 1080);
         assert_eq!(kind(&mut s, &w, &mut c, false), "canvas", "3D は止める");
         let (x, y) = frame_center(&c);
@@ -1786,6 +1795,8 @@ mod tests {
         assert_eq!(s.cands, [CenterMode::Plain]);
         assert_eq!(s.page(), Some("PLAIN"));
         assert_eq!(s.key_labels().select, None);
+        assert_key_labels_match_actions(&mut s, t0);
+        assert_eq!(s.page(), Some("PLAIN"), "5 キーで MODEL に移らない");
         // サムネイルがあれば、GL が無くても Model(サムネイル)
         let (mut s, h) = linked_screen(t0);
         s.set_gl_ok(false);
@@ -1793,6 +1804,7 @@ mod tests {
         h.deliver(Some(model_3d(Some([10, 200, 30]), true)));
         cycle(&mut s, &w, t0);
         assert_eq!(s.cands, [CenterMode::Model, CenterMode::Plain]);
+        assert_key_labels_match_actions(&mut s, t0);
         // GL が使えると知らされれば、3D だけのモデルも候補になる
         let (mut s, h) = linked_screen(t0);
         s.set_gl_ok(false);

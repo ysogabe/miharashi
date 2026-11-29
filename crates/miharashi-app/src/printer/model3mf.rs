@@ -1218,7 +1218,8 @@ fn parse_model(
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut reader = Reader::from_str(text);
     {
-        // 閉じタグの名前の照合は自前でする(quick-xml は開いた名前を深さの制限なしに複製して持つ)
+        // 閉じタグの名前の照合は自前でする(深さの上限と名前の長さの上限を自分で持つ)。quick-xml も開いた名前を
+        // 持つが、深さが上限を超えた開始タグで止めるので、持つのは上限の深さ + 1 個ぶん(入力の大きさの内)
         let cfg = reader.config_mut();
         cfg.check_end_names = false;
         cfg.expand_empty_elements = false;
@@ -2289,6 +2290,10 @@ mod tests {
         let tall = zip_of(&[entry("Metadata/plate_1.png", &tiny_png(1000, 2000))]);
         let t = load(&tall, &l).unwrap().thumbnail.unwrap();
         assert_eq!((t.width(), t.height()), (360, 720));
+        // 上限の大きさ(2048×2048)は、デコーダの確保の予算(PRODUCTION)の内で読めて、枠に縮められる
+        let max = zip_of(&[entry("Metadata/plate_1.png", &tiny_png(2048, 2048))]);
+        let t = load(&max, &l).unwrap().thumbnail.unwrap();
+        assert_eq!((t.width(), t.height()), (720, 720));
         let small = zip_of(&[entry("Metadata/plate_1.png", &tiny_png(640, 640))]);
         let t = load(&small, &l).unwrap().thumbnail.unwrap();
         assert_eq!((t.width(), t.height()), (640, 640));

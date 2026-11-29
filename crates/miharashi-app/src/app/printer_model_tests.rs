@@ -290,6 +290,15 @@ fn the_first_candidates_use_the_gl_availability() {
         let mut c = Canvas::new(1920, 1080);
         // GL が使えるときは Gl(3D がある)、使えないときは Canvas
         assert_eq!(is_gl(&mut app, &mut c), gl, "gl={gl} thumb={thumb}");
+        // 5 キー: ラベルがあるときだけ切り替わる(ラベルの無い PLAIN の絵では、何も起きない)
+        let before = panel(&app).0;
+        app.on_key(crate::screen::KeyPress::Select);
+        app.tick(t0 + Duration::from_millis(200));
+        if label.is_some() {
+            assert_eq!(panel(&app).0, Some("PLAIN"), "gl={gl} thumb={thumb}");
+        } else {
+            assert_eq!(panel(&app).0, before, "gl={gl} thumb={thumb}");
+        }
         if gl || thumb {
             continue;
         }

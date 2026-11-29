@@ -332,6 +332,11 @@ impl<S: Screen> Screen for WithScene<S> {
         self.inner.observe(world, now);
     }
 
+    /// 包んだ画面の候補決めにも、GL の可否を渡す(包んでも渡し損ねない)。
+    fn set_gl_ok(&mut self, ok: bool) {
+        self.inner.set_gl_ok(ok);
+    }
+
     fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
