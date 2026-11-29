@@ -160,9 +160,7 @@ impl QueryKind {
 pub enum Outgoing {
     Query(QueryKind),
     /// カメラの映像の開始(`type = video`、`action = startCapture`)。形は公開資料に無く実機で未確認
-    #[allow(dead_code)] // カメラ(T7)が使う
     CameraStart,
-    #[allow(dead_code)] // カメラ(T7)が使う
     CameraStop,
 }
 

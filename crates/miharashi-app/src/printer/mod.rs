@@ -9,6 +9,7 @@
 //! `LinkError` で、宛先や受けた値・serde や ureq のエラー文を入れない。
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod camera;
 pub mod check;
 pub mod handshake;
 pub mod model3mf;
@@ -295,6 +296,8 @@ pub struct Started {
     pub shared: Shared,
     /// worker の停止の印(`PrinterProvider::with_stop` に渡す)
     pub stop: Arc<AtomicBool>,
+    /// 画面とカメラの状態機械の共有値(`camera = "auto"` で `video` 付きのビルドのときだけ。無ければ画面はカメラを出さない)
+    pub camera: Option<camera::CameraShared>,
 }
 
 /// 取得を始める。無効なら `None`(スレッドも作らない)。始められなければ `None`(画面も出さない)。
@@ -305,15 +308,25 @@ pub fn start(cfg: &crate::config::ConfigPrinter) -> Option<Started> {
     worker::install_panic_hook();
     let shared = Shared::new();
     let stop = Arc::new(AtomicBool::new(false));
-    let wiring = match worker::Wiring::production(cfg, stop.clone()) {
+    let mut wiring = match worker::Wiring::production(cfg, stop.clone()) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("printer: 起動できない({e})");
             return None;
         }
     };
+    // カメラ: `camera = "auto"` で `video` 付きのビルドのときだけ、状態機械を worker に持たせる(`off` ではコマンドも
+    // スレッドも作らない)
+    let camera = camera::production(cfg.camera == "auto").map(|(controller, shared)| {
+        wiring.camera = Some(controller);
+        shared
+    });
     match worker::spawn(cfg, wiring, shared.clone(), stop.clone()) {
-        Ok(_) => Some(Started { shared, stop }),
+        Ok(_) => Some(Started {
+            shared,
+            stop,
+            camera,
+        }),
         Err(_) => {
             eprintln!("printer: スレッドを起動できない");
             None

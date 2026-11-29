@@ -14,6 +14,7 @@
 //! worker の本体は `catch_unwind` で包み、panic したら `Offline { Internal }` にして同じ待ちを通してやり直す。
 //! 発生番号のカウンタ・待ちの状態・状態の持ち主(`Collector`)は `catch_unwind` の外に置く。
 
+use super::camera::CameraController;
 use super::handshake::{self, Discovery, MAX_BODY_BYTES, Ports};
 use super::mqtt::{
     self, CommandMeta, Framer, Incoming, Outgoing, Packet, QueryKind, TopicIds, decode_incoming,
@@ -334,6 +335,9 @@ pub struct Wiring {
     pub sleep: SleepFn,
     /// 受信済みの処理と `printer-check` の期限の確定を同期させる口
     pub gate: Arc<Gate>,
+    /// カメラの状態機械(`camera = "auto"` で `video` 付きのビルドのときだけ。`None` ならカメラのコマンドもスレッドも
+    /// 作らない。`printer-check` は `None` のまま)。`catch_unwind` の外(`Worker`)で持つ
+    pub camera: Option<CameraController>,
 }
 
 /// 受信済みのパケットの処理(合成して公開するまで)と、`printer-check` の期限の確定を同期させる口。
@@ -440,6 +444,7 @@ impl Wiring {
             log: Arc::new(|line| eprintln!("{line}")),
             sleep: Box::new(move |d| sleep_unless_stopped(d, &stop)),
             gate: Arc::new(Gate::default()),
+            camera: None,
         })
     }
 }
@@ -911,6 +916,26 @@ impl Wire {
     }
 }
 
+/// カメラのコマンド(`startCapture` / `stopCapture`)を送る。本文は `encode_outgoing` だけが作る。
+/// 本文に付く `msgid` は UUID の形(16 進と `-`)の乱数。
+fn send_camera(wire: &mut Wire, ids: &TopicIds, out: &Outgoing) -> Result<(), LinkError> {
+    let hex = handshake::random_string(b"0123456789abcdef", 32)?;
+    let part = |a: usize, b: usize| hex.get(a..b).unwrap_or_default().to_string();
+    let msgid = format!(
+        "{}-{}-{}-{}-{}",
+        part(0, 8),
+        part(8, 12),
+        part(12, 16),
+        part(16, 20),
+        part(20, 32)
+    );
+    let meta = CommandMeta {
+        timestamp_ms: handshake::now_ms()?,
+        msgid: &msgid,
+    };
+    wire.send(&encode_outgoing(out, ids, &meta)?)
+}
+
 /// 接続の読み書きの失敗。TLS の層の失敗(`InvalidData`)は `Tls`、時間切れは `Timeout`、それ以外(切断など)は
 /// `Unreachable`。エラー文は使わない。
 fn io_error(e: &io::Error) -> LinkError {
@@ -999,9 +1024,17 @@ impl Worker {
         let result = self.session(col, obs);
         // 認証情報(伏せる値の一覧)は、接続が終わったら捨てる
         col.end_session();
+        self.camera_link_down();
         match result {
             Ok(never) => match never {},
             Err(e) => e,
+        }
+    }
+
+    /// MQTT が切れた(どの出口でも通す。何度呼んでもよい)。カメラの映像を止め、コマンドの状態を「わからない」にする。
+    fn camera_link_down(&mut self) {
+        if let Some(cam) = self.wiring.camera.as_mut() {
+            cam.on_link_down();
         }
     }
 
@@ -1113,6 +1146,9 @@ impl Worker {
         wire.send(&mqtt::subscribe(&ids.subscribe_filter())?)?;
         self.await_ack(&mut wire, Ack::SubAck, t.suback_wait, col, obs)?;
         obs(Event::Subscribed, col);
+        if let Some(cam) = self.wiring.camera.as_mut() {
+            cam.on_link_up();
+        }
         let started = Instant::now();
         let mut last_valid_info = started;
         // SUBACK と同じ読み取りで届いていたパケット(`info` など)を、問い合わせを書く前に処理する(書き込みの
@@ -1161,7 +1197,12 @@ impl Worker {
                 wire.send(&mqtt::pingreq())?;
                 last_ping = now;
             }
-            // カメラのコマンド(Outgoing::CameraStart / CameraStop)の送信は、ここに足す(T7)
+            // カメラ: 状態機械が決めたコマンド(開始・停止)だけを送る。`None` ならコマンドもスレッドも無い
+            if let Some(cam) = self.wiring.camera.as_mut()
+                && let Some(out) = cam.poll(now, ip, col.camera_present)
+            {
+                send_camera(&mut wire, &ids, &out)?;
+            }
             obs(Event::Tick, col);
         }
     }
@@ -1230,6 +1271,8 @@ impl Worker {
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.attempt(col, &mut |ev, c| publisher.on_event(ev, c))
         }));
+        // panic で `attempt` の後始末を通らなかった場合も、カメラは止める
+        self.camera_link_down();
         match result {
             Ok(LinkError::Internal) if self.wiring.gate.refused() => Ended::Sealed,
             Ok(reason) => Ended::Failed(reason),

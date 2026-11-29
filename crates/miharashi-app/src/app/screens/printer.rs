@@ -5,7 +5,7 @@
 //! (3) エラーのカードを畳んだ発生番号、(4) 1 秒ごとの描き直し、だけ。
 //!
 //! 中央の候補(`CenterMode`)は `candidates()` の 1 か所で作り、描画・`5` キー・ラベル・`page()` が共有する。
-//! `Model`(3D かサムネイル)は T6、`Camera` は T7(`camera_ok` を立てて足す)。
+//! `Model`(3D かサムネイル)は T6、`Camera`(カメラの映像)は T7。
 //!
 //! 3D(T6): `[printer] model_dir` があれば `printer-model` スレッドに、いまのジョブのファイル名を要求する
 //! (`sync_model`)。読めた 3D かサムネイルがあって印刷中なら、候補に `Model` が出る。`render_composite` は、いつも
@@ -21,6 +21,7 @@
 //!
 //! 描画の値は 1 秒ごと(と、状態・キーで変わったとき)に作り直し、前に描いたものと違うときだけ再描画を求める。
 use super::printer_model::{DEFAULT_COLOR, PrinterModelScene, SceneInput, wrap_secs};
+use crate::printer::camera::{CameraShared, FRAME_EVERY};
 use crate::printer::model3mf::{ModelData, ModelLink, ModelName, ModelStatus};
 use crate::printer::view::{Clock, clock_text, shown_error, view_of};
 use crate::printer::{Link, PrinterSnapshot};
@@ -29,6 +30,7 @@ use crate::screen::{
     ScreenAction, ScreenId, Top, World,
 };
 use miharashi_glscene::ObjectCount;
+use miharashi_render::Pixmap;
 use miharashi_render::printer::{
     CenterView, FrameContent, FrameView, PrinterView, layout, printer_screen,
 };
@@ -42,6 +44,12 @@ const REBUILD: Duration = Duration::from_secs(1);
 
 /// 3D が動いている間の描画の間隔(10 fps)。
 const MODEL_FRAME: Duration = Duration::from_millis(100);
+
+/// カメラの映像が動いている間の描画の間隔(5 fps)。
+const CAMERA_FRAME: Duration = FRAME_EVERY;
+
+/// カメラの映像が最初の 1 枚を待っている間に枠へ出す文言。
+const CAMERA_CONNECTING: &str = "カメラに接続しています";
 
 /// 中央の表示。候補の並びは `Camera` → `Model` → `Plain`(前のものが既定)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +196,8 @@ struct Derived {
     subscribed: bool,
     /// ジョブが一時停止している
     paused: bool,
+    /// プリンタがカメラありと報告した(`peripherie.camera == 1`)
+    camera_present: bool,
 }
 
 fn derive(snap: Option<&PrinterSnapshot>, now: Instant, stale_secs: u64) -> Derived {
@@ -218,6 +228,7 @@ fn derive(snap: Option<&PrinterSnapshot>, now: Instant, stale_secs: u64) -> Deri
         link,
         subscribed: s.subscribed,
         paused: s.state.job.as_ref().is_some_and(|j| j.paused),
+        camera_present: s.camera_present,
     }
 }
 
@@ -233,6 +244,8 @@ struct BuiltFor {
     folded_occ: Option<u64>,
     /// 中央に出すモデル(読み込みが届いたら作り直す)
     model_id: Option<u64>,
+    /// 映像の最新のフレームの番号(新しい 1 枚が届いたら、1 秒を待たずに作り直す)
+    camera_gen: Option<u64>,
     /// 3D の GL が使えなくなった(中身が変わる)
     released: bool,
     /// GL の経路か CPU の経路か(下地の中身が変わる)
@@ -258,8 +271,14 @@ pub struct PrinterScreen {
     requested: Option<ModelName>,
     /// 読めたモデル(いまのジョブの分)
     model: Option<Arc<ModelData>>,
-    /// カメラが使える(T7 が立てる)
+    /// カメラが使える(`camera = "auto"` で `video` 付き、`camera_present`、30 秒の失敗の待ちでない)。
+    /// `camera` を持つときは `observe` が毎周期決める(試験は、持たないときに直接立てる)
     camera_ok: bool,
+    /// カメラの共有値(希望を置く・最新のフレームを読む)。`camera = "auto"` で `video` 付きのビルドだけ
+    camera: Option<CameraShared>,
+    /// 中央に出している映像の最新の 1 枚と、その番号(`Camera` を出している間だけ持つ)
+    camera_frame: Option<Arc<Pixmap>>,
+    camera_gen: u64,
     /// ScreenManager が渡す、3D を GL で出せるか(`Screen::set_gl_ok`)。GL が使えない・この画面の 3D が失敗した
     /// ときは偽。最初から偽に倒してある(CPU で起動したとき、`Model` の候補が一瞬も立たない)
     gl_ok: bool,
@@ -316,6 +335,9 @@ impl PrinterScreen {
             requested: None,
             model: None,
             camera_ok: false,
+            camera: None,
+            camera_frame: None,
+            camera_gen: 0,
             gl_ok: false,
             covered: false,
             cands: vec![CenterMode::Plain],
@@ -342,6 +364,12 @@ impl PrinterScreen {
         if !dir.is_empty() {
             self.model_link = ModelLink::spawn(dir.to_string());
         }
+        self
+    }
+
+    /// カメラ(映像の希望と最新のフレームの共有値)をつなぐ。`camera = "auto"` で `video` 付きのビルドのときだけ渡す。
+    pub fn with_camera(mut self, camera: CameraShared) -> Self {
+        self.camera = Some(camera);
         self
     }
 
@@ -437,6 +465,16 @@ impl PrinterScreen {
     /// 中央の表示。`Model` を出していて、印刷中(か STALE でサムネイルで止めている)で、読めたものがあるときだけ枠にする。
     fn center_view(&self) -> CenterView {
         let live = self.state.printing;
+        // カメラ: 映像の枠(最初の 1 枚が届くまでは接続中の文言)。映像は下地に描くので、エラーのカードは上になる
+        if self.choice.shown == CenterMode::Camera && live {
+            return CenterView::Framed(FrameView {
+                label: "カメラ".to_string(),
+                content: match &self.camera_frame {
+                    Some(f) => FrameContent::Image(f.clone()),
+                    None => FrameContent::Message(CAMERA_CONNECTING.to_string()),
+                },
+            });
+        }
         if self.choice.shown != CenterMode::Model || !(live || self.state.stale_job) {
             return CenterView::Plain;
         }
@@ -494,7 +532,6 @@ impl PrinterScreen {
                     now: self.last_now,
                     wall,
                 };
-                // `Camera` は T7 が足す
                 view_of(snap, &clock, self.stale_secs, self.center_view(), folded)
             }
             None => PrinterView {
@@ -511,6 +548,53 @@ impl PrinterScreen {
         if self.view.is_some() && self.view_for != (self.released.get(), covered) {
             self.rebuild_now();
         }
+    }
+
+    /// 映像を見せている: `Camera` を出していて、印刷中で、見えていて点灯中で覆われていない。
+    fn camera_wanted(&self) -> bool {
+        self.camera.is_some()
+            && self.choice.shown == CenterMode::Camera
+            && self.state.printing
+            && self.visible
+            && self.running
+    }
+
+    /// 映像の希望(`on` / `off`)を置く。毎周期置き、条件が崩れたらその場で `off` にする(3 秒更新が無くても `off`)。
+    fn publish_want(&self, now: Instant) {
+        if let Some(c) = &self.camera {
+            c.set_want(self.camera_wanted(), now);
+        }
+    }
+
+    /// カメラを候補にできるか(`observe` が毎周期決める)と、`Camera` を出している間の最新のフレーム。
+    fn sync_camera_ok(&mut self, now: Instant) {
+        if let Some(c) = &self.camera {
+            self.camera_ok = self.state.camera_present && !c.failed(now);
+        }
+    }
+
+    fn sync_camera_frame(&mut self) {
+        let Some(c) = &self.camera else {
+            return;
+        };
+        // 映像を出していない間は、フレームを持たない(止めたあとに古い絵を出さない)
+        let frame = (self.choice.shown == CenterMode::Camera)
+            .then(|| c.frame())
+            .flatten();
+        match frame {
+            Some((g, f)) => {
+                if self.camera_frame.is_none() || g != self.camera_gen {
+                    self.camera_frame = Some(f);
+                    self.camera_gen = g;
+                }
+            }
+            None => self.camera_frame = None,
+        }
+    }
+
+    /// 映像が流れている(最初の 1 枚が届いたあと)。この間は、描き直しの間隔を 5 fps にして動かし続ける。
+    fn camera_streaming(&self) -> bool {
+        self.camera_wanted() && self.camera_frame.is_some()
     }
 
     /// 次の描画で値を作り直させる(キーで畳んだ・切り替えたとき)。
@@ -586,8 +670,10 @@ impl Screen for PrinterScreen {
         self.rebuild_now();
     }
 
-    fn on_leave(&mut self, _now: Instant) {
+    fn on_leave(&mut self, now: Instant) {
         self.visible = false;
+        // 離れたら、次の周期を待たずに映像の希望を下ろす
+        self.publish_want(now);
     }
 
     fn set_presentation(&mut self, visible: bool, covered: bool, display_on: bool, now: Instant) {
@@ -603,6 +689,8 @@ impl Screen for PrinterScreen {
         if !(visible && display_on) {
             self.drawn = None;
         }
+        // 見えなくなった・覆われた・消灯した: 次の周期を待たずに映像の希望を下ろす
+        self.publish_want(now);
     }
 
     fn observe(&mut self, world: &World, now: Instant) {
@@ -622,8 +710,11 @@ impl Screen for PrinterScreen {
         }
         self.sync_model(d.model.as_ref());
         self.state = d;
+        self.sync_camera_ok(now);
         self.cands = self.candidates();
         self.choice.settle(&self.cands);
+        self.sync_camera_frame();
+        self.publish_want(now);
     }
 
     fn tick(&mut self, world: &World, now: Instant) -> bool {
@@ -640,6 +731,7 @@ impl Screen for PrinterScreen {
             cands: self.cands.clone(),
             folded_occ: self.folded_occ,
             model_id: self.model.as_ref().map(|m| m.id),
+            camera_gen: self.camera_frame.as_ref().map(|_| self.camera_gen),
             released: self.released.get(),
             gl_path: self.gl_path,
             covered: self.covered,
@@ -651,6 +743,7 @@ impl Screen for PrinterScreen {
                     || b.cands != want.cands
                     || b.folded_occ != want.folded_occ
                     || b.model_id != want.model_id
+                    || b.camera_gen != want.camera_gen
                     || b.released != want.released
                     || b.gl_path != want.gl_path
                     || b.covered != want.covered
@@ -658,15 +751,18 @@ impl Screen for PrinterScreen {
             }
             _ => true,
         };
+        // 映像が流れている間は、毎周期描く(`animating` だけ立てて描かないと、実行ループが空回りする。間隔の上限は
+        // `frame_interval`)
+        let streaming = self.camera_streaming();
         if !due {
-            return false;
+            return streaming;
         }
         let view = self.build(world);
         self.view_for = (self.released.get(), self.covered);
         let changed = self.drawn.as_ref() != Some(&view);
         self.view = Some(view);
         self.built = Some(want);
-        changed
+        changed || streaming
     }
 
     fn handle_action(&mut self, action: ScreenAction, _now: Instant) -> Outcome {
@@ -774,8 +870,17 @@ impl Screen for PrinterScreen {
         self.running && self.gl_wanted()
     }
 
+    /// 映像が流れている間だけ動かし続ける(`tick` は毎周期描くことを求める)。3D の回転は `scene_animating` が別に持つ。
+    fn animating(&self) -> bool {
+        self.camera_streaming()
+    }
+
     fn frame_interval(&self) -> Option<Duration> {
-        Some(MODEL_FRAME)
+        Some(if self.choice.shown == CenterMode::Camera {
+            CAMERA_FRAME
+        } else {
+            MODEL_FRAME
+        })
     }
 
     /// GL のオブジェクトの数。3D を読む設定のときだけ出す(設定しなければ stats の行を変えない)。
@@ -2107,3 +2212,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "printer_camera_tests.rs"]
+mod camera_tests;

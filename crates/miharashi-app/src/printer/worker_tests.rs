@@ -93,6 +93,9 @@ fn respond(req: tiny_http::Request, status: u16, body: String, header: Option<(&
 
 type ReportFn = Arc<dyn Fn(&str) -> Vec<Value> + Send + Sync>;
 
+/// ブローカーが受けた `video`(カメラ)のコマンドの (トピック, 本文)。カメラの試験が 1 本だけ使う。
+static VIDEO_LOG: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 #[derive(Clone)]
 enum Sc {
     /// CONNECT を読んで、何も返さずに切る
@@ -309,6 +312,10 @@ fn broker_session(mut s: TcpStream, sc: Sc, done: Arc<AtomicBool>) {
                 let tlen = usize::from(u16::from_be_bytes([body[0], body[1]]));
                 let topic = String::from_utf8_lossy(&body[2..2 + tlen]).to_string();
                 let kind = topic.rsplit('/').next().unwrap_or("").to_string();
+                if kind == "video" {
+                    let payload = String::from_utf8_lossy(&body[2 + tlen..]).to_string();
+                    VIDEO_LOG.lock().unwrap().push((topic.clone(), payload));
+                }
                 match &sc {
                     Sc::AcksOnly => {
                         let _ = s.write_all(&publish_packet(&kind, r#"{"msgid":""}"#));
@@ -522,6 +529,7 @@ impl Rig {
                 }
             }),
             gate: Arc::new(Gate::default()),
+            camera: None,
         }
     }
 }
@@ -3830,4 +3838,105 @@ fn secrets_do_not_reach_the_printer_view_the_alert_view_debug_or_stats() {
     assert_eq!(screen.page(), Some("PLAIN"), "カメラ無しなので PLAIN");
     assert_no_secret("stats", &format!("{out:?}"));
     assert_no_secret("page", screen.page().unwrap_or_default());
+}
+
+// ---- カメラ(T7): worker が状態機械の決めたコマンドだけを送る ----
+
+/// 止める印まで動くだけの映像の元(フレームは出さない)。
+struct IdleSource;
+
+impl crate::printer::camera::VideoSource for IdleSource {
+    fn run(
+        &self,
+        _ip: Ipv4Addr,
+        ctl: &crate::printer::camera::SessionCtl,
+    ) -> Result<(), crate::printer::camera::CameraFail> {
+        while !ctl.stopped() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+/// `camera = "off"` 相当(状態機械が無い)では、希望が on でもコマンドは 1 つも送らない。状態機械があり、希望が
+/// 2 秒続いて `camera_present`(`peripherie`)が報告されていれば、`video` へ `startCapture` が 1 つだけ届く
+/// (本文は `type`・`action`・`timestamp`・`msgid`・`data`)。希望が下りたら映像のスレッドは止まる。
+#[test]
+fn the_worker_sends_the_camera_start_only_with_a_controller_and_a_two_second_want() {
+    use crate::printer::camera::{CameraController, CameraShared};
+    VIDEO_LOG.lock().unwrap().clear();
+    // (1) 状態機械なし
+    {
+        let rig = Rig::new(true, vec![Sc::Serve(good(), false)]);
+        let h = Harness::new();
+        let shared = Shared::new();
+        let wiring = rig.wiring(&h);
+        assert!(wiring.camera.is_none());
+        let handle = spawn(&local_config(), wiring, shared.clone(), h.stop.clone()).unwrap();
+        wait_until("つながる", || {
+            matches!(shared.load().link, Link::Online)
+        });
+        std::thread::sleep(Duration::from_millis(2600));
+        h.stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert!(shared.load().camera_present, "カメラありと報告された");
+        assert!(VIDEO_LOG.lock().unwrap().is_empty(), "コマンドは送らない");
+    }
+    // (2) 状態機械あり
+    let rig = Rig::new(true, vec![Sc::Serve(good(), false)]);
+    let h = Harness::new();
+    let shared = Shared::new();
+    let cam = CameraShared::new();
+    let mut wiring = rig.wiring(&h);
+    wiring.camera = Some(CameraController::new(cam.clone(), Arc::new(IdleSource)));
+    let handle = spawn(&local_config(), wiring, shared.clone(), h.stop.clone()).unwrap();
+    wait_until("つながる", || {
+        matches!(shared.load().link, Link::Online)
+    });
+    // 希望を 2 秒に満たない間だけ置く: まだ送らない
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1500) {
+        cam.set_want(true, Instant::now());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(VIDEO_LOG.lock().unwrap().is_empty(), "2 秒のため");
+    // 2 秒を超えて置き続ける
+    wait_until("開始のコマンド", || {
+        cam.set_want(true, Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+        !VIDEO_LOG.lock().unwrap().is_empty()
+    });
+    // もう少し置き続けても、開始は重ねて送らない
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_millis(500) {
+        cam.set_want(true, Instant::now());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // 希望を下ろす(映像のスレッドは止まる)。Stop は 10 秒の間隔のあと(この試験では待たない)
+    cam.set_want(false, Instant::now());
+    h.stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    let log = VIDEO_LOG.lock().unwrap().clone();
+    assert_eq!(log.len(), 1, "{log:?}");
+    let (topic, payload) = &log[0];
+    assert!(
+        topic.ends_with(&format!("/web/printer/{MODEL_ID}/{DEVICE_ID}/video")),
+        "{topic}"
+    );
+    let v: Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(v["type"], "video");
+    assert_eq!(v["action"], "startCapture");
+    assert_eq!(v["data"], json!({}));
+    assert!(
+        v["timestamp"]
+            .as_u64()
+            .is_some_and(|t| t > 1_700_000_000_000)
+    );
+    let id = v["msgid"].as_str().unwrap();
+    assert_eq!(id.len(), 36, "{id}");
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
+    // 切断のあとも映像は動いていない(worker が終わった)
+    assert!(!cam.want(Instant::now() + Duration::from_secs(10)));
+    // ログ・panic の行にも、秘密(IP・deviceId・token)は出ない
+    assert_no_secret("ログ", &h.log_lines().join("\n"));
 }

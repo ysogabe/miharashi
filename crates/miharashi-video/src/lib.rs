@@ -4,6 +4,10 @@
 //!   GL の場面(`miharashi-gpu` の `VideoScene`)専用で、CPU の `Canvas` には載せられない。
 //! - `CpuDecoder`: ソフトウェアでデコードして RGBA の画素列にする(だいだい画面のアバター、Issue #99)。
 //!   GPU・VA-API・swscale を使わず、CPU の描画経路(`renderer = cpu` でも)に載せる小さな動画向け。
+pub mod live;
+
+pub use live::{LiveDecoder, LiveError, LiveOptions, fit_within, silence_logs};
+
 use ffmpeg_sys_next as ff;
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
@@ -582,32 +586,40 @@ impl CpuDecoder {
             return Err("まだデコードしていない".into());
         }
         // SAFETY: decode_next が成功した frame は YUV420P で、data / linesize が有効
-        unsafe {
-            let f = &*self.frame;
-            let (w, h) = (f.width as u32, f.height as u32);
-            let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
-            let strides = [
-                f.linesize[0].max(0) as usize,
-                f.linesize[1].max(0) as usize,
-                f.linesize[2].max(0) as usize,
-            ];
-            let plane = |i: usize, rows: usize, width: usize| {
-                if f.data[i].is_null() || strides[i] == 0 || rows == 0 {
-                    &[][..]
-                } else {
-                    std::slice::from_raw_parts(f.data[i], strides[i] * (rows - 1) + width)
-                }
-            };
-            let planes = [
-                plane(0, h as usize, w as usize),
-                plane(1, ch, cw),
-                plane(2, ch, cw),
-            ];
-            let full = f.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG
-                || f.format == ff::AVPixelFormat::AV_PIX_FMT_YUVJ420P as i32;
-            let bt709 = f.colorspace == ff::AVColorSpace::AVCOL_SPC_BT709;
-            yuv420p_to_rgba(planes, strides, (w, h), out, Matrix::new(bt709, full))
-        }
+        unsafe { frame_to_rgba(&*self.frame, out) }
+    }
+}
+
+/// デコード済みの YUV420P(か YUVJ420P)の 1 枚を `out`(幅, 高さ)の RGBA にする。
+///
+/// # Safety
+/// `f` はデコーダが返した YUV420P のフレームで、`data` / `linesize` が有効であること。
+unsafe fn frame_to_rgba(f: &ff::AVFrame, out: (u32, u32)) -> Result<Rgba, String> {
+    // SAFETY: 呼び出し側の約束(各面は linesize * (行数 - 1) + 幅 バイトある)
+    unsafe {
+        let (w, h) = (f.width as u32, f.height as u32);
+        let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+        let strides = [
+            f.linesize[0].max(0) as usize,
+            f.linesize[1].max(0) as usize,
+            f.linesize[2].max(0) as usize,
+        ];
+        let plane = |i: usize, rows: usize, width: usize| {
+            if f.data[i].is_null() || strides[i] == 0 || rows == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(f.data[i], strides[i] * (rows - 1) + width)
+            }
+        };
+        let planes = [
+            plane(0, h as usize, w as usize),
+            plane(1, ch, cw),
+            plane(2, ch, cw),
+        ];
+        let full = f.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG
+            || f.format == ff::AVPixelFormat::AV_PIX_FMT_YUVJ420P as i32;
+        let bt709 = f.colorspace == ff::AVColorSpace::AVCOL_SPC_BT709;
+        yuv420p_to_rgba(planes, strides, (w, h), out, Matrix::new(bt709, full))
     }
 }
 

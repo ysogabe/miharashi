@@ -235,11 +235,14 @@ fn kiosk_with_printer(
     }
     // 3D プリンタの印刷状況(`[printer] enabled` のときだけ取得のスレッドと画面を作る。取得を始められなければ画面も出さない)
     let printer = start_printer(&cfg.printer);
-    if printer.is_some() {
-        screens.push(Box::new(
-            screens::printer::PrinterScreen::new(cfg.printer.stale_secs)
-                .with_model_dir(&cfg.printer.model_dir),
-        ));
+    if let Some(p) = &printer {
+        let mut screen = screens::printer::PrinterScreen::new(cfg.printer.stale_secs)
+            .with_model_dir(&cfg.printer.model_dir);
+        // カメラ(`camera = "auto"` で `video` 付きのビルドのときだけ共有値がある。無ければ候補 `Camera` は出ない)
+        if let Some(c) = &p.camera {
+            screen = screen.with_camera(c.clone());
+        }
+        screens.push(Box::new(screen));
     }
     // 3D の画面(既定は無効。GL が使えないときは案内を出し、自動巡回では飛ばす)
     if cfg.cube.enabled {
@@ -439,6 +442,7 @@ mod tests {
         cfg.enabled.then(|| crate::printer::Started {
             shared: crate::printer::Shared::new(),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            camera: None,
         })
     }
 
