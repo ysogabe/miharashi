@@ -1000,6 +1000,112 @@ mod tests {
         assert_eq!(run_for(&mut app, &mut t, 10), "aircraft");
     }
 
+    /// AC7: 先頭が `printer` で、起動直後(未接続)なら飛ばす。つながって印刷中になれば巡回に出て、
+    /// 終わる・STALE になれば、次の番から飛ばす。プリンタは周期の最初に取り込むので、公開から 2 周期で出る。
+    #[test]
+    fn rotation_with_the_printer_first_skips_it_until_a_job_is_printing() {
+        use crate::printer::report::{Job, PrinterState};
+        use crate::printer::{Link, PrinterProvider, PrinterSnapshot, Shared};
+        use screens::printer::PrinterScreen;
+        let shared = Shared::new();
+        let mut generation = 0;
+        // (仮想時刻 `at` に最後の info を受けた)オンラインの状態。世代は毎回進める(Provider は世代が変わったときだけ写す)
+        let mut publish = |at: Instant, job: Option<Job>| {
+            generation += 1;
+            shared.publish(std::sync::Arc::new(PrinterSnapshot {
+                generation,
+                link: Link::Online,
+                subscribed: true,
+                last_info_at: Some(at),
+                remain_at: Some(at),
+                state: PrinterState {
+                    job,
+                    ..PrinterState::default()
+                },
+                ..PrinterSnapshot::initial()
+            }));
+        };
+        let job = |end| Job {
+            filename: Some("a.gcode".into()),
+            state: None,
+            state_kind: None,
+            task_id: Some(1),
+            print_status: Some(1),
+            progress: Some(10),
+            curr_layer: Some(1),
+            total_layers: Some(10),
+            print_time_min: Some(1),
+            remain_time_min: Some(10),
+            paused: false,
+            end,
+        };
+        let build = |steps: &[crate::config::RotationStep]| {
+            ScreenManager::new(
+                vec![
+                    Box::new(StatusScreen::new()),
+                    Box::new(PrinterScreen::new(60)),
+                    Box::new(Blank),
+                ],
+                "status",
+                Box::new(DummyData::new()),
+                dummy_snapshot(0.0),
+                text_engine(""),
+                Duration::from_secs(60),
+            )
+            .with_early_provider(Box::new(PrinterProvider::new(shared.clone())))
+            .with_rotation(steps, Duration::from_secs(300))
+        };
+        // 先頭が printer で未接続: 飛ばして次の手順(blank)から。skip_if_empty = false なら先頭のまま
+        let first = [step("printer", 10, true), step("blank", 10, false)];
+        assert_eq!(build(&first).screen_id(), "blank");
+        assert_eq!(
+            build(&[step("printer", 10, false), step("blank", 10, false)]).screen_id(),
+            "printer"
+        );
+        // 全部が空: 今の画面のまま巡回に入らず待つ
+        let mut app = build(&[step("printer", 10, true)]);
+        assert_eq!(
+            (app.screen_id(), app.rotation_state()),
+            ("status", Some("on"))
+        );
+        let mut t = Instant::now();
+        assert_eq!(run_for(&mut app, &mut t, 20), "status");
+        // 待機中(ジョブなし)は印刷中ではない
+        publish(t, None);
+        assert_eq!(run_for(&mut app, &mut t, 5), "status");
+        // 印刷中になる: 公開 → 1 周期目に取り込んで画面の tick が空でなくなる → 2 周期目の巡回で入る
+        publish(t, Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, 1), "status", "1 周期では入らない");
+        assert_eq!(run_for(&mut app, &mut t, 1), "printer", "2 周期目で入る");
+        // 印刷が終われば、次の番(手順の秒数のあと)に飛ばす: 全部が空なので今の画面のまま
+        publish(t, Some(job(Some(crate::printer::report::JobEnd::Finished))));
+        assert_eq!(run_for(&mut app, &mut t, 30), "printer");
+        // 印刷中でも STALE(最後の info から 60 秒)になれば空: 先頭が printer の 2 手順では blank へ出ていく
+        let mut app = build(&first);
+        let mut t = Instant::now();
+        assert_eq!(app.screen_id(), "blank");
+        publish(t, Some(job(None)));
+        assert_eq!(run_for(&mut app, &mut t, 10), "printer", "blank → printer");
+        assert_eq!(run_for(&mut app, &mut t, 10), "blank", "blank へ");
+        assert_eq!(run_for(&mut app, &mut t, 10), "printer", "印刷中なので出る");
+        // 世代はそのまま、時間だけ進めて STALE にする
+        let mut stale_for = 0;
+        while stale_for < 61 {
+            stale_for += 1;
+            t += Duration::from_secs(1);
+            app.tick(t);
+        }
+        assert!(
+            ["blank", "printer"].contains(&app.screen_id()),
+            "どちらかに居る"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..30 {
+            seen.insert(run_for(&mut app, &mut t, 1));
+        }
+        assert!(!seen.contains("printer"), "STALE の間は出ない: {seen:?}");
+    }
+
     /// キー・操作パネルで止まり、最後の操作から pause 秒たったら次の手順から戻る。
     #[test]
     fn input_pauses_the_rotation_then_it_resumes_at_the_next_step() {
