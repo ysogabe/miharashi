@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 
 /// 描画の値を作り直す間隔(数字と時計)。
 const REBUILD: Duration = Duration::from_secs(1);
+/// 3MF が「ファイルが無い」だったとき、同じジョブの間、同じ名前で要求し直す間隔(ジョブの途中に置かれたファイルを拾う)
+const MODEL_RETRY: Duration = Duration::from_secs(30);
 
 /// 3D が動いている間の描画の間隔(10 fps)。
 const MODEL_FRAME: Duration = Duration::from_millis(100);
@@ -269,6 +271,9 @@ pub struct PrinterScreen {
     model_link: Option<ModelLink>,
     /// 最後に要求したファイル名(替われば要求し直す)。照合専用の名前で、表示には出さない
     requested: Option<ModelName>,
+    /// 「ファイルが無い」の結果を受けて、次に要求し直す時刻(`MODEL_RETRY` あと)。読めた・読めなかった・要求し直した・
+    /// ジョブが替わったら `None`
+    model_retry_at: Option<Instant>,
     /// 読めたモデル(いまのジョブの分)
     model: Option<Arc<ModelData>>,
     /// カメラが使える(`camera = "auto"` で `video` 付き、`camera_present`、30 秒の失敗の待ちでない)。
@@ -333,6 +338,7 @@ impl PrinterScreen {
             job_key: None,
             model_link: None,
             requested: None,
+            model_retry_at: None,
             model: None,
             camera_ok: false,
             camera: None,
@@ -417,19 +423,37 @@ impl PrinterScreen {
     }
 
     /// いまのジョブのファイル名を、読み込みのスレッドに要求する。ジョブが替わったら前のモデルを捨てる。
-    fn sync_model(&mut self, job_name: Option<&ModelName>) {
+    /// 結果が「ファイルが無い」なら、同じジョブの間 `MODEL_RETRY` ごとに同じ名前で要求し直す(印刷が始まってから
+    /// `model_dir` に置かれたファイルを拾う)。読めた・壊れていたファイルは読み直さない。見えていない・消灯中でも続ける
+    /// (`open` が 30 秒に 1 回)
+    fn sync_model(&mut self, job_name: Option<&ModelName>, now: Instant) {
         let Some(link) = &self.model_link else {
             return;
         };
         if job_name != self.requested.as_ref() {
             link.request(job_name);
             self.requested = job_name.cloned();
+            self.model_retry_at = None;
             self.model = None;
         }
         if self.requested.is_some() {
             match link.status() {
-                Some(ModelStatus::Ready(data)) => self.model = data,
+                Some(ModelStatus::Ready(data)) => {
+                    self.model = data;
+                    self.model_retry_at = None;
+                }
                 Some(ModelStatus::Loading) => self.model = None,
+                Some(ModelStatus::Missing) => {
+                    self.model = None;
+                    match self.model_retry_at {
+                        None => self.model_retry_at = Some(now + MODEL_RETRY),
+                        Some(at) if now >= at => {
+                            link.request(self.requested.as_ref());
+                            self.model_retry_at = None;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 None => {}
             }
         }
@@ -708,7 +732,7 @@ impl Screen for PrinterScreen {
                 self.job_key = d.job.clone();
             }
         }
-        self.sync_model(d.model.as_ref());
+        self.sync_model(d.model.as_ref(), now);
         self.state = d;
         self.sync_camera_ok(now);
         self.cands = self.candidates();
@@ -1714,6 +1738,96 @@ mod tests {
         );
         assert!(h.idle());
         assert!(s.model.is_none());
+    }
+
+    /// 印刷が始まったあとに `model_dir` に置かれたファイルを拾う: 「ファイルが無い」なら、同じジョブの間 30 秒おきに
+    /// 同じ名前で要求し直し、置かれたあとの要求で読めて候補 `Model` が出る。見えていない・消灯中でも続ける。
+    #[test]
+    fn a_missing_file_is_requested_again_every_30_seconds_until_it_appears() {
+        let t0 = Instant::now();
+        let sec = Duration::from_secs;
+        let (mut s, h) = linked_screen(t0);
+        // 印刷中のまま(STALE にならない)ように、周期ごとに新しい `info` の世界を渡す
+        let w = |t: u64| printing_world(t0 + sec(t), "late.gcode", 1);
+        cycle(&mut s, &w(0), t0);
+        assert_eq!(h.requests(), 1);
+        // ファイルが無い
+        h.deliver_missing();
+        cycle(&mut s, &w(1), t0 + sec(1));
+        assert_eq!(s.cands, [CenterMode::Plain]);
+        assert_eq!(
+            h.requests(),
+            1,
+            "最初の「無い」を受けた直後は要求し直さない"
+        );
+        // 30 秒たつまでは待つ(受けた時刻から数える)
+        cycle(&mut s, &w(30), t0 + sec(30));
+        assert_eq!(h.requests(), 1);
+        // 消灯中・見えていない間も、30 秒たてば要求し直す
+        s.set_presentation(false, false, false, t0 + sec(31));
+        cycle(&mut s, &w(31), t0 + sec(31));
+        assert_eq!(h.requests(), 2, "30 秒たった: 同じ名前で要求し直す");
+        // まだ無い: また 30 秒あとに
+        h.deliver_missing();
+        cycle(&mut s, &w(32), t0 + sec(32));
+        cycle(&mut s, &w(61), t0 + sec(61));
+        assert_eq!(h.requests(), 2);
+        cycle(&mut s, &w(62), t0 + sec(62));
+        assert_eq!(h.requests(), 3);
+        // 画面を戻し、ファイルが置かれた: 次の要求で読めて、候補に Model が出る
+        s.set_presentation(true, false, true, t0 + sec(63));
+        h.deliver(Some(model_3d(Some([1, 2, 3]), true)));
+        cycle(&mut s, &w(63), t0 + sec(63));
+        assert_eq!(s.cands, [CenterMode::Model, CenterMode::Plain]);
+        // 読めたあとは要求し直さない
+        for t in [100, 200, 400] {
+            cycle(&mut s, &w(t), t0 + sec(t));
+        }
+        assert_eq!(h.requests(), 3);
+        assert_eq!(s.cands, [CenterMode::Model, CenterMode::Plain]);
+    }
+
+    /// ファイルはあったが読めなかった(壊れている)ものは、同じジョブの間いつまでも読み直さない。ジョブが替われば
+    /// 「無い」の待ちも捨てて、新しい名前を要求する。
+    #[test]
+    fn an_unreadable_file_is_not_read_again_and_a_new_job_drops_the_retry() {
+        let t0 = Instant::now();
+        let sec = Duration::from_secs;
+        let (mut s, h) = linked_screen(t0);
+        let w = printing_world(t0, "broken.gcode", 1);
+        cycle(&mut s, &w, t0);
+        h.deliver(None);
+        for t in [1, 30, 31, 60, 600, 6000] {
+            cycle(&mut s, &w, t0 + sec(t));
+        }
+        assert_eq!(h.requests(), 1, "読めなかったファイルを読み直さない");
+        assert_eq!(s.cands, [CenterMode::Plain]);
+        // 「無い」の待ちの途中でジョブが替わった: 新しい名前を要求し、前の待ちは持ち越さない
+        let w2 = printing_world(t0 + sec(6000), "next.gcode", 2);
+        cycle(&mut s, &w2, t0 + sec(6001));
+        assert_eq!(h.requests(), 2);
+        h.deliver_missing();
+        cycle(&mut s, &w2, t0 + sec(6002));
+        let w3 = printing_world(t0 + sec(6010), "third.gcode", 3);
+        cycle(&mut s, &w3, t0 + sec(6010));
+        assert_eq!(h.requests(), 3);
+        h.deliver(None);
+        cycle(&mut s, &w3, t0 + sec(6040));
+        cycle(&mut s, &w3, t0 + sec(6100));
+        assert_eq!(
+            h.requests(),
+            3,
+            "前のジョブの「無い」の待ちで要求し直さない"
+        );
+        // ジョブが終われば、「無い」を待っていても要求し直さない
+        let (mut s2, h2) = linked_screen(t0);
+        cycle(&mut s2, &w, t0);
+        h2.deliver_missing();
+        cycle(&mut s2, &w, t0 + sec(1));
+        cycle(&mut s2, &world(online(t0 + sec(2), None)), t0 + sec(2));
+        cycle(&mut s2, &world(online(t0 + sec(40), None)), t0 + sec(40));
+        assert!(h2.idle());
+        assert_eq!(h2.requests(), 1);
     }
 
     /// `model_dir` が無ければ、スレッドも要求も作らない(状態ログの行も変えない)。

@@ -401,16 +401,26 @@ pub fn load_file_with(
     Err(OpenError::Missing)
 }
 
-/// 読み込みのスレッドが呼ぶ本体。読めたもの(3D かサムネイル)だけを返す。
-pub fn load_model(
-    dir: &str,
-    filename: &str,
-    limits: &Limits,
-    cancel: Cancel<'_>,
-) -> Option<ModelData> {
-    load_file_with(dir, filename, limits, cancel)
-        .ok()?
-        .into_data()
+/// 読み込みのスレッドが 1 回の要求で出す結果。
+pub enum LoadOutcome {
+    /// 読めた(3D かサムネイル)
+    Model(ModelData),
+    /// ファイルはあったが読めなかった(壊れている・大きすぎる・開けない・3D もサムネイルも無い・途中でやめた)。
+    /// 同じファイルを読み直さない
+    Unreadable,
+    /// 名前に当たる通常のファイルが無い。あとから置かれるかもしれないので、画面は同じジョブの間、読み直す
+    Missing,
+}
+
+/// 読み込みのスレッドが呼ぶ本体。
+pub fn load_model(dir: &str, filename: &str, limits: &Limits, cancel: Cancel<'_>) -> LoadOutcome {
+    match load_file_with(dir, filename, limits, cancel) {
+        Ok(loaded) => loaded
+            .into_data()
+            .map_or(LoadOutcome::Unreadable, LoadOutcome::Model),
+        Err(OpenError::Missing) => LoadOutcome::Missing,
+        Err(_) => LoadOutcome::Unreadable,
+    }
 }
 
 /// ZIP の本体。`size` は読み手の大きさ(最初の `fstat` の値)。ファイルはここで 1 回だけ読み(`snapshot`)、
@@ -1456,6 +1466,8 @@ pub enum ModelStatus {
     Loading,
     /// 読み終えた。`None` は読めなかった(元の案 2)
     Ready(Option<Arc<ModelData>>),
+    /// ファイルが無かった(あとから置かれるかもしれない)。読めなかったのとは分ける
+    Missing,
 }
 
 #[derive(Default)]
@@ -1466,6 +1478,8 @@ struct LinkState {
     current: Option<u64>,
     seq: u64,
     done: Option<(u64, Option<Arc<ModelData>>)>,
+    /// `done` が「ファイルが無い」の結果か(新しい要求・取り下げで下ろす)
+    missing: bool,
     stop: bool,
 }
 
@@ -1525,12 +1539,14 @@ impl ModelLink {
                 st.current = Some(seq);
                 st.want = Some((seq, name.as_str().to_string()));
                 st.done = None;
+                st.missing = false;
                 self.shared.cv.notify_one();
             }
             None => {
                 st.current = None;
                 st.want = None;
                 st.done = None;
+                st.missing = false;
             }
         }
     }
@@ -1545,6 +1561,7 @@ impl ModelLink {
         };
         let cur = st.current?;
         Some(match &st.done {
+            Some((seq, _)) if *seq == cur && st.missing => ModelStatus::Missing,
             Some((seq, data)) if *seq == cur => ModelStatus::Ready(data.clone()),
             _ => ModelStatus::Loading,
         })
@@ -1569,6 +1586,17 @@ impl LinkHandle {
         if let Some(cur) = st.current {
             st.want = None;
             st.done = Some((cur, data));
+            st.missing = false;
+        }
+    }
+
+    /// `deliver` の「ファイルが無い」版。
+    pub fn deliver_missing(&self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = st.current {
+            st.want = None;
+            st.done = Some((cur, None));
+            st.missing = true;
         }
     }
 
@@ -1596,7 +1624,7 @@ impl Drop for ModelLink {
 }
 
 /// `load` は、名前と「やめる印」(新しい要求・取り下げ・終了で真)を受け取って読む。やめた結果は捨てられる。
-fn run_loader(shared: &LinkShared, load: impl Fn(&str, Cancel<'_>) -> Option<ModelData>) {
+fn run_loader(shared: &LinkShared, load: impl Fn(&str, Cancel<'_>) -> LoadOutcome) {
     loop {
         let (seq, name) = {
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1615,13 +1643,18 @@ fn run_loader(shared: &LinkShared, load: impl Fn(&str, Cancel<'_>) -> Option<Mod
             let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.stop || st.current != Some(seq)
         };
-        let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&name, &cancel)))
-            .ok()
-            .flatten()
-            .map(Arc::new);
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&name, &cancel)))
+                .unwrap_or(LoadOutcome::Unreadable);
+        let (data, missing) = match outcome {
+            LoadOutcome::Model(m) => (Some(Arc::new(m)), false),
+            LoadOutcome::Unreadable => (None, false),
+            LoadOutcome::Missing => (None, true),
+        };
         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.current == Some(seq) {
             st.done = Some((seq, data));
+            st.missing = missing;
         }
     }
 }
@@ -3054,10 +3087,10 @@ mod tests {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                     seen2.lock().unwrap().push(true);
-                    return None;
+                    return LoadOutcome::Unreadable;
                 }
                 seen2.lock().unwrap().push(cancel());
-                ModelData::new(None, Some(Pixmap::new(2, 2).unwrap()))
+                outcome_of(ModelData::new(None, Some(Pixmap::new(2, 2).unwrap())))
             })
         });
         let link = ModelLink {
@@ -3303,6 +3336,27 @@ mod tests {
 
     // ---- スレッド ----
 
+    fn outcome_of(data: Option<ModelData>) -> LoadOutcome {
+        data.map_or(LoadOutcome::Unreadable, LoadOutcome::Model)
+    }
+
+    /// 結果が「ファイルが無い」になるまで待つ。
+    fn wait_missing(link: &ModelLink) {
+        let t0 = std::time::Instant::now();
+        loop {
+            match link.status() {
+                Some(ModelStatus::Missing) => return,
+                Some(ModelStatus::Ready(_)) => panic!("「無い」ではなく Ready"),
+                _ => {}
+            }
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "読み込みが終わらない"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn wait_status(link: &ModelLink) -> Option<Arc<ModelData>> {
         let t0 = std::time::Instant::now();
         loop {
@@ -3333,9 +3387,19 @@ mod tests {
         let b = wait_status(&link).unwrap();
         assert_ne!(a.id, b.id);
         assert!(b.thumbnail.is_none());
-        // 読めないファイルは Ready(None)
-        link.request(ModelName::new("missing.gcode").as_ref());
+        // 読めないファイル(ZIP が壊れている)は Ready(None)
+        std::fs::write(d.path("broken.gcode.3mf"), b"not a zip").unwrap();
+        link.request(ModelName::new("broken.gcode").as_ref());
         assert!(wait_status(&link).is_none());
+        // ファイルが無いときは Missing(読めないのとは分ける)。置かれたあとの新しい要求で読める
+        link.request(ModelName::new("late.gcode").as_ref());
+        wait_missing(&link);
+        std::fs::write(d.path("late.gcode.3mf"), standard_3mf(None)).unwrap();
+        link.request(ModelName::new("late.gcode").as_ref());
+        assert!(
+            wait_status(&link).is_some(),
+            "あとから置いたファイルが読める"
+        );
         // 要求を取り下げる
         link.request(None);
         assert!(link.status().is_none());
@@ -3358,7 +3422,7 @@ mod tests {
                 if name == "boom" {
                     panic!("読み込みの panic(試験)");
                 }
-                ModelData::new(None, Some(Pixmap::new(2, 2).unwrap()))
+                outcome_of(ModelData::new(None, Some(Pixmap::new(2, 2).unwrap())))
             })
         });
         let put = |seq: u64, name: &str| {
@@ -3367,6 +3431,7 @@ mod tests {
             st.current = Some(seq);
             st.want = Some((seq, name.to_string()));
             st.done = None;
+            st.missing = false;
             drop(st);
             shared.cv.notify_one();
         };
