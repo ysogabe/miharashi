@@ -562,14 +562,14 @@ impl Connector for TestConnector {
 /// 最初の再試行の待ちで worker を止める仕掛け。`Shared` は最新の公開だけを持つので、待ちを即座に返すと、
 /// 試験が読む前に次の接続の状態が上書きしうる。待ちに入った(`reached`)のを確かめ、読んだら `release` で放す。
 struct SleepHold {
-    state: Mutex<(bool, bool)>, // (待ちに入った, 放された)
+    state: Mutex<(bool, bool, bool)>, // (待ちに入った, 放された, 20 秒の安全弁で時間切れになった)
     cv: std::sync::Condvar,
 }
 
 impl SleepHold {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new((false, false)),
+            state: Mutex::new((false, false, false)),
             cv: std::sync::Condvar::new(),
         })
     }
@@ -579,10 +579,14 @@ impl SleepHold {
         let mut g = self.state.lock().unwrap();
         g.0 = true;
         self.cv.notify_all();
-        let (_g, _) = self
+        let (mut g, r) = self
             .cv
             .wait_timeout_while(g, Duration::from_secs(20), |s| !s.1)
             .unwrap();
+        if r.timed_out() {
+            // 放されないまま安全弁が働いた(試験側の assert が見つけられるよう、同じミューテックスの中に残す)
+            g.2 = true;
+        }
     }
 
     /// 試験側: worker が最初の待ちに入るまで待つ
@@ -596,7 +600,10 @@ impl SleepHold {
     }
 
     fn release(&self) {
-        self.state.lock().unwrap().1 = true;
+        let mut g = self.state.lock().unwrap();
+        assert!(!g.2, "worker の待ちが 20 秒の安全弁で時間切れになっていた");
+        g.1 = true;
+        drop(g);
         self.cv.notify_all();
     }
 }
@@ -3737,10 +3744,19 @@ fn secrets_do_not_reach_the_printer_view_the_alert_view_debug_or_stats() {
         printer: Some(Arc::new(snap)),
         ..World::default()
     };
+    // 本番と同じ順(ScreenManager::tick): observe → tick。observe を通さないと World が画面に反映されず、
+    // 初期値(printer_link=none・page=PLAIN)のまま検査が通ってしまう
+    screen.observe(&world, now);
     screen.tick(&world, now);
     let mut out = Vec::new();
     screen.stats_tail(&mut out);
     assert_eq!(out.len(), 2, "{out:?}");
+    assert!(
+        out.iter()
+            .any(|(k, v)| *k == "printer_link" && v == "online"),
+        "World が画面に反映されている(printer_link=online): {out:?}"
+    );
+    assert_eq!(screen.page(), Some("PLAIN"), "カメラ無しなので PLAIN");
     assert_no_secret("stats", &format!("{out:?}"));
     assert_no_secret("page", screen.page().unwrap_or_default());
 }
