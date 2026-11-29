@@ -302,11 +302,12 @@ impl CameraController {
 
     /// `poll` が返したコマンドの書き込みに失敗した(worker が、接続を切る前に呼ぶ)。届いたかどうか分からないので、
     /// 開始も停止も「わからない」に戻す。つなぎ直したあと、希望が `on` でなければ後始末の Stop を、間隔を守って送り直す
-    /// (希望が `on` なら Start を送り直す)。
-    pub fn on_command_failed(&mut self) {
+    /// (希望が `on` なら Start を送り直す)。`now` は書き込みが失敗して戻った時刻で、送り直しの間隔の起点にする。
+    pub fn on_command_failed(&mut self, now: Instant) {
         if matches!(self.sent, Sent::Start | Sent::Stop) {
             self.sent = Sent::Unknown;
         }
+        self.last_command_at = Some(now);
     }
 
     /// 映像のスレッドを止める(印を立て、最新のフレームも捨てる)。待たない。

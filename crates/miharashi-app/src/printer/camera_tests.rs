@@ -321,18 +321,20 @@ fn a_write_failure_on_stop_keeps_the_state_unknown_and_resends_stop_after_reconn
     r.step(3000, false);
     r.drain(3000, false);
     assert_eq!(r.step(12_000, false), Some(Outgoing::CameraStop));
-    // Stop の書き込みに失敗して切れる(worker は `on_command_failed` のあと `on_link_down`)
-    r.c.on_command_failed();
+    // Stop の書き込みに 4 秒かかって失敗し、切れる(worker は `on_command_failed` のあと `on_link_down`)
+    let failed_at = r.at(16_000);
+    r.c.on_command_failed(failed_at);
     r.c.on_link_down();
-    // つなぎ直す: Stop を送ったのは 12 秒なので、間隔(10 秒)があくまで待つ
+    // つなぎ直す: 失敗から戻ったのは 16 秒なので、そこから間隔(10 秒)があくまで待つ
     r.c.on_link_up();
-    assert_eq!(r.step(13_000, false), None);
-    assert_eq!(r.step(21_999, false), None);
-    assert_eq!(r.step(22_000, false), Some(Outgoing::CameraStop));
+    assert_eq!(r.step(17_000, false), None);
+    assert_eq!(r.step(22_000, false), None);
+    assert_eq!(r.step(25_999, false), None);
+    assert_eq!(r.step(26_000, false), Some(Outgoing::CameraStop));
     // 今度は書き込めた: 切れてつなぎ直しても、もう送らない
     r.c.on_link_down();
     r.c.on_link_up();
-    for ms in (23_000..70_000).step_by(1000) {
+    for ms in (27_000..70_000).step_by(1000) {
         assert_eq!(r.step(ms, false), None, "{ms}");
     }
     assert_eq!(
@@ -340,7 +342,7 @@ fn a_write_failure_on_stop_keeps_the_state_unknown_and_resends_stop_after_reconn
         [
             (2000, Outgoing::CameraStart),
             (12_000, Outgoing::CameraStop),
-            (22_000, Outgoing::CameraStop)
+            (26_000, Outgoing::CameraStop)
         ]
     );
 }

@@ -1210,7 +1210,7 @@ impl Worker {
                 && let Err(e) = send_camera(&mut wire, &ids, &out)
             {
                 // 書き込みに失敗したコマンドは、届いたか分からない(Stop も「わからない」に戻して送り直す)
-                cam.on_command_failed();
+                cam.on_command_failed(Instant::now());
                 return Err(e);
             }
             obs(Event::Tick, col);

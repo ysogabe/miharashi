@@ -248,6 +248,7 @@ pub struct PrinterError { source: ErrorSource, code: i64, msg: String, occurrenc
   - **映像**: `Idle` → `Running { session }` → `Stopping { session }` → `Idle`。希望が `off` になったら、すぐに止める印を立て(中断のコールバックで読み取りが戻る)、最新のフレームを捨てる。生きている映像のスレッドは最大 1 本で、前のスレッドが終わった(`is_finished`)のを見てから次を起こす。`join` はしない。セッションの番号で、古いスレッドが渡したフレームは捨てる
   - **コマンド**: 最後に送ったもの(`Nothing` / `Start` / `Stop` / `Unknown`)と時刻を持つ。**`camera_present`(`peripherie.camera == 1`)のときだけ**、そして購読できているときだけ送る(カメラの無いプリンタには、何があってもコマンドを送らない)。希望が `on` のまま 2 秒続き、最後に送ったものが `Start` でなければ `CameraStart` を送り、映像を起こす。希望が `off` になり、最後に送ったものが `Start`(か `Unknown`)なら `CameraStop` を送る。コマンドの間は 10 秒以上あけ、間に希望が変わったら最後のものだけ送る(映像の停止は待たずにすぐ行う)
   - 映像が失敗したら(下)、映像は `Idle`、候補から 30 秒外し、`CameraStop` を送る(上の間隔の決まりに従う)
+  - コマンドの書き込みに失敗したら(そのあと接続を切る)、`Start` でも `Stop` でも「わからない」(`Unknown`)にし、書き込みから戻った時刻を次のコマンドまでの 10 秒の起点にする
   - MQTT が切れたら、映像を止める。**`Start` を送ったままで切れたときだけ**、コマンドの状態を「わからない」(`Unknown`)にする(`Nothing` や `Stop` 済みなら、そのまま。カメラの無い・使っていないプリンタに、つなぎ直すたびにコマンドを送らない)。つなぎ直した直後に希望が `on` でなければ、`Unknown` のときだけ `CameraStop` を 1 回送る(プリンタが配信を続けていた場合の後始末)。`on` なら 2 秒のためから始める
 - 開始のコマンド: `{"type":"video","action":"startCapture","timestamp":<ms>,"msgid":<uuid>,"data":{}}` を `…/web/printer/<modelId>/<deviceId>/video` へ。停止は `stopCapture`。**この形は公開資料に無く、実機で確かめていない**。応答に URL が入っていても使わない
 - `LiveDecoder::open(ip, port, stop, opts)`(実装で変えた。呼び出し側は URL を作らない): 宛先は `(Ipv4Addr, port)` だけを受け、中で `http://<その周期の IP>:<port>/flv`(本番の port は 18088)に組む(`rtspUrl` は使わない)。止める印(`Arc<AtomicBool>`)も渡す
