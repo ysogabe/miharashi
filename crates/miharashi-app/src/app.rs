@@ -8,6 +8,7 @@ pub mod screens {
     pub mod daidai;
     pub mod gl_check;
     pub mod photo;
+    pub mod printer;
     pub mod room;
     pub mod status;
     pub mod with_scene;
@@ -203,6 +204,13 @@ pub fn kiosk(
             .with_video(video),
         ));
     }
+    // 3D プリンタの印刷状況(`[printer] enabled` のときだけ取得のスレッドと画面を作る。取得を始められなければ画面も出さない)
+    let printer = crate::printer::start(&cfg.printer);
+    if printer.is_some() {
+        screens.push(Box::new(screens::printer::PrinterScreen::new(
+            cfg.printer.stale_secs,
+        )));
+    }
     // 3D の画面(既定は無効。GL が使えないときは案内を出し、自動巡回では飛ばす)
     if cfg.cube.enabled {
         let (full, third) = cfg.cube.layouts();
@@ -237,9 +245,9 @@ pub fn kiosk(
         m = m.with_provider(Box::new(crate::daidai::DaidaiProvider::new(d.shared)));
         m = m.with_notices(d.notices);
     }
-    // 3D プリンタ(`[printer] enabled` のときだけ取得のスレッドを起動する。画面の登録はまだしない)
-    if let Some(p) = crate::printer::start(&cfg.printer) {
-        m = m.with_provider(Box::new(crate::printer::PrinterProvider::with_stop(
+    // 3D プリンタの取り込みは、画面の `set_presentation` より前(周期の最初)に行う(docs/printer/design.md「1 周期の順番」)
+    if let Some(p) = printer {
+        m = m.with_early_provider(Box::new(crate::printer::PrinterProvider::with_stop(
             p.shared, p.stop,
         )));
     }
@@ -388,6 +396,65 @@ mod tests {
         cfg.daidai.source = "http".into();
         let (ids, _) = kiosk_ids(&cfg);
         assert_eq!(ids, ["status", "photo", "agents"]);
+    }
+
+    /// `printer` 画面は既定では登録せず(取得のスレッドも作らない)、有効なときだけ daidai の次に登録する。
+    /// 起動時の画面にも選べる。取得の宛先は、試験なので自分自身(127.0.0.1)にする。
+    #[test]
+    fn printer_screen_is_registered_only_when_enabled() {
+        let build = |cfg: &Config| {
+            let (dir, p) = test_photo();
+            let app = kiosk(
+                cfg,
+                (64, 36),
+                None,
+                Source::File(p, None),
+                Box::new(DummyData::new()),
+                dummy_snapshot(0.0),
+                None,
+                None,
+            );
+            (app, dir)
+        };
+        let ids = |app: &ScreenManager| -> Vec<&'static str> {
+            App::panel_view(app)
+                .expect("panel view")
+                .screens
+                .iter()
+                .map(|s| s.id)
+                .collect()
+        };
+        let link = |app: &mut ScreenManager| {
+            app.tick(Instant::now());
+            App::stats(app)
+                .into_iter()
+                .find(|(k, _)| *k == "printer_link")
+                .map(|(_, v)| v)
+        };
+        let mut cfg = Config::default();
+        // 既定(無効): 画面も取り込みも無い
+        let (mut app, _d) = build(&cfg);
+        assert_eq!(ids(&app), ["status", "photo"]);
+        assert_eq!(link(&mut app), None);
+        // 有効: daidai の次(cube などの前)
+        cfg.printer.enabled = true;
+        cfg.printer.host = "127.0.0.1".into();
+        let (mut app, _d) = build(&cfg);
+        assert_eq!(ids(&app), ["status", "photo", "printer"]);
+        let kind = link(&mut app).expect("printer_link が出る");
+        assert_ne!(kind, "none", "取り込み(Provider)がつながっている: {kind}");
+        cfg.daidai.enabled = true;
+        cfg.daidai.feed_path = "/nonexistent/miharashi-daidai-feed.json".into();
+        cfg.cube.enabled = true;
+        let (app, _d) = build(&cfg);
+        assert_eq!(
+            ids(&app),
+            ["status", "photo", "daidai", "printer", "cube", "cube-third"]
+        );
+        // 起動時の画面にできる
+        cfg.ui.start_screen = "printer".into();
+        let (app, _d) = build(&cfg);
+        assert_eq!(app.screen_id(), "printer");
     }
 
     /// フィードのファイルが無くても、だいだい画面を選んで描ける(本体も画面も壊れない)。
@@ -714,7 +781,16 @@ mod tests {
         steps: &[crate::config::RotationStep],
         pause_secs: u64,
     ) -> (ScreenManager, std::rc::Rc<std::cell::Cell<bool>>) {
-        let empty = std::rc::Rc::new(std::cell::Cell::new(false));
+        rotating_from(steps, pause_secs, false)
+    }
+
+    /// `rotating` の、巡回を始める時点で maybe が空かを選べるもの。
+    fn rotating_from(
+        steps: &[crate::config::RotationStep],
+        pause_secs: u64,
+        empty_at_start: bool,
+    ) -> (ScreenManager, std::rc::Rc<std::cell::Cell<bool>>) {
+        let empty = std::rc::Rc::new(std::cell::Cell::new(empty_at_start));
         let app = ScreenManager::new(
             vec![
                 Box::new(StatusScreen::new()),
@@ -786,6 +862,142 @@ mod tests {
             "回せる画面が無ければ巡回しない"
         );
         assert_eq!(none.screen_id(), "status");
+    }
+
+    /// 起動時の最初の手順の選択でも `skip_if_empty && is_empty()` を見る(R4)。先頭が空なら次の手順から始め、
+    /// 飛ばした手順は、あとで出せるようになれば巡回に出る。`skip_if_empty = false` なら空でも先頭から(今までどおり)。
+    #[test]
+    fn rotation_start_skips_an_empty_first_step_but_only_with_skip_if_empty() {
+        let steps = [
+            step("maybe", 10, true),
+            step("blank", 10, false),
+            step("status", 10, false),
+        ];
+        let (mut app, empty) = rotating_from(&steps, 300, true);
+        assert_eq!(app.screen_id(), "blank", "空の先頭を飛ばして次の手順から");
+        assert_eq!(app.rotation_state(), Some("on"));
+        let mut t = Instant::now();
+        assert_eq!(run_for(&mut app, &mut t, 10), "status");
+        empty.set(false);
+        assert_eq!(
+            run_for(&mut app, &mut t, 10),
+            "maybe",
+            "出せるようになれば巡回に出る"
+        );
+
+        // skip_if_empty が false なら、空でも先頭から始める(今までと同じ)
+        let (app, _) = rotating_from(
+            &[step("maybe", 10, false), step("blank", 10, false)],
+            300,
+            true,
+        );
+        assert_eq!(app.screen_id(), "maybe");
+        // 先頭が空でなければ、今までどおり先頭から
+        let (app, _) = rotating_from(&steps, 300, false);
+        assert_eq!(app.screen_id(), "maybe");
+    }
+
+    /// 全部の手順が空で飛ばす状態なら、今の画面のまま巡回を「まだ選んでいない」で作り、
+    /// 出せる手順ができたとき(次の tick)に巡回へ入る。入ってからは今までの巡回と同じ。
+    #[test]
+    fn rotation_that_starts_with_every_step_empty_joins_later() {
+        let (mut app, empty) = rotating_from(&[step("maybe", 10, true)], 300, true);
+        assert_eq!(app.screen_id(), "status", "今の画面(起動時の画面)のまま");
+        assert_eq!(app.rotation_state(), Some("on"), "巡回は作られている");
+        let mut t = Instant::now();
+        assert_eq!(run_for(&mut app, &mut t, 35), "status", "空のあいだは待つ");
+        empty.set(false);
+        assert_eq!(
+            run_for(&mut app, &mut t, 1),
+            "maybe",
+            "出せるようになったらすぐ"
+        );
+        // 入ったあとは、手順の秒数ごと。ほかに出せる手順が無ければ、そのまま
+        assert_eq!(run_for(&mut app, &mut t, 25), "maybe");
+        // 空に戻れば、また飛ばす(今の画面のまま待つ)
+        empty.set(true);
+        assert_eq!(run_for(&mut app, &mut t, 25), "maybe");
+
+        // 先頭が飛ぶ・後ろは GL が要る画面(飛ばす)でも同じ。止めている間・メニュー中は入らない
+        let (mut app, empty) = rotating_from(&[step("maybe", 10, true)], 300, true);
+        let mut t = Instant::now();
+        app.on_key(KeyPress::Menu);
+        empty.set(false);
+        assert_eq!(
+            run_for(&mut app, &mut t, 5),
+            "status",
+            "メニュー中は入らない"
+        );
+    }
+
+    /// 取得に頼る既存の画面(航空機・だいだい)が先頭のときも、起動直後は空なので飛ばされる。
+    /// 受信機に機体がいる・フィードにカードがある状態になれば、あとで巡回に出る。
+    #[test]
+    fn rotation_start_skips_aircraft_and_daidai_while_they_have_nothing() {
+        use screens::aircraft::AircraftScreen;
+        use screens::daidai::DaidaiScreen;
+        use std::sync::{Arc, Mutex};
+        let shared: crate::aircraft::Shared = Arc::new(Mutex::new(None));
+        /// フィードの中身を毎周期 `World` に写す(だいだいの取得の代わり)。
+        struct Feed(Arc<Mutex<crate::daidai::DaidaiSnapshot>>);
+        impl crate::screen::Provider for Feed {
+            fn update(&mut self, w: &mut crate::screen::World) {
+                w.daidai = self.0.lock().unwrap().clone();
+            }
+        }
+        let feed = Arc::new(Mutex::new(crate::daidai::DaidaiSnapshot::default()));
+        let build = |steps: &[crate::config::RotationStep]| {
+            ScreenManager::new(
+                vec![
+                    Box::new(StatusScreen::new()),
+                    Box::new(AircraftScreen::new(shared.clone(), false)),
+                    Box::new(DaidaiScreen::new(crate::daidai::AvatarSet::load(""))),
+                    Box::new(Blank),
+                ],
+                "status",
+                Box::new(DummyData::new()),
+                dummy_snapshot(0.0),
+                text_engine(""),
+                Duration::from_secs(60),
+            )
+            .with_provider(Box::new(Feed(feed.clone())))
+            .with_rotation(steps, Duration::from_secs(300))
+        };
+        // 先頭が aircraft・daidai で空 → 次の手順(blank)から
+        let steps = [
+            step("aircraft", 10, true),
+            step("daidai", 10, true),
+            step("blank", 10, false),
+        ];
+        assert_eq!(build(&steps).screen_id(), "blank");
+        // skip_if_empty = false なら、空でも先頭から(今までと同じ)
+        assert_eq!(
+            build(&[step("aircraft", 10, false), step("blank", 10, false)]).screen_id(),
+            "aircraft"
+        );
+        assert_eq!(
+            build(&[step("daidai", 10, false), step("blank", 10, false)]).screen_id(),
+            "daidai"
+        );
+
+        // 全部が空: 今の画面(status)のまま巡回に入らず待ち、カードが届けば daidai が出る
+        let mut app = build(&[step("aircraft", 10, true), step("daidai", 10, true)]);
+        assert_eq!(
+            (app.screen_id(), app.rotation_state()),
+            ("status", Some("on"))
+        );
+        let mut t = Instant::now();
+        assert_eq!(run_for(&mut app, &mut t, 20), "status");
+        *feed.lock().unwrap() = crate::daidai::parse_feed(
+            r#"{"version":1,"cards":[{"id":"a","kind":"morning","title":"t","body":"b","expires_at":null}]}"#,
+        );
+        // 写真・だいだいの Provider は周期の最後(画面の tick のあと)。取り込み → 画面の tick(is_empty が変わる)→
+        // その次の周期の巡回、の順なので 3 周期かかる(プリンタだけは周期の最初に取り込むので 2 周期)
+        assert_eq!(run_for(&mut app, &mut t, 2), "status");
+        assert_eq!(run_for(&mut app, &mut t, 1), "daidai");
+        // 機体が見えるようになれば aircraft も出る(daidai の次の手順が aircraft)
+        *shared.lock().unwrap() = Some((t, crate::aircraft::demo_view()));
+        assert_eq!(run_for(&mut app, &mut t, 10), "aircraft");
     }
 
     /// キー・操作パネルで止まり、最後の操作から pause 秒たったら次の手順から戻る。

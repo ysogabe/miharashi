@@ -40,8 +40,9 @@ struct Rotation {
     steps: Vec<Step>,
     /// 操作のあと止める時間
     pause: Duration,
-    /// 今の手順
-    index: usize,
+    /// 今の手順。まだ選んでいない(起動時に全部の手順が `skip_if_empty` で空だった)なら `None`で、
+    /// `tick_rotation` が先頭から探して、出せる手順ができたときに初めて巡回に入る
+    index: Option<usize>,
     /// 今の手順の残り時間。アラートとメニューの間は減らさない
     remaining: Duration,
     /// 回っている・操作で止めている・止めたまま
@@ -57,8 +58,11 @@ pub struct ScreenManager {
     world: World,
     /// 実測値(1 秒ごと)
     data: Box<dyn DataSource>,
-    /// 毎周期 `World` に写すもの(写真フィードの状態)
+    /// 毎周期 `World` に写すもの(写真フィードの状態)。画面の `tick` のあとに更新する
     providers: Vec<Box<dyn Provider>>,
+    /// 画面の `set_presentation` より前(周期の最初)に `World` へ写すもの(3D プリンタ)。
+    /// アラートの枠と画面の覆われは、この周期の値で決める(docs/printer/design.md「1 周期の順番」)
+    early_providers: Vec<Box<dyn Provider>>,
     text: TextEngine,
     next_tick: Instant,
     tick_len: Duration,
@@ -133,6 +137,7 @@ impl ScreenManager {
             },
             data,
             providers: Vec::new(),
+            early_providers: Vec::new(),
             text,
             next_tick: now,
             tick_len: Duration::from_secs(1),
@@ -170,6 +175,14 @@ impl ScreenManager {
         // 最初の tick より前の操作パネルの状態にも、Provider の初期値を出す
         p.update(&mut self.world);
         self.providers.push(p);
+        self
+    }
+
+    /// 周期の最初(アラートの受け取りと画面の `set_presentation` より前)に `World` へ写すものを足す。
+    /// 写真フィード・T3 Agent・だいだいは今の位置(画面の `tick` のあと)のままで、ここには足さない。
+    pub fn with_early_provider(mut self, mut p: Box<dyn Provider>) -> Self {
+        p.update(&mut self.world);
+        self.early_providers.push(p);
         self
     }
 
@@ -264,9 +277,11 @@ impl ScreenManager {
         self
     }
 
-    /// 自動巡回を始める。登録に無い画面の手順は飛ばす(航空機や室内環境の画面が無効なとき)。
-    /// 手順が 1 つも残らない、または GL が使えず全部が飛ばす画面なら、巡回しない(今の画面のまま)。
-    /// 最初の手順の画面から始める。
+    /// 自動巡回を始める。登録に無い画面の手順は飛ばす。
+    /// 回せる手順(GL が使えず飛ばす画面を除く)が 1 つも残らないなら、巡回しない(今の画面のまま)。
+    /// 最初の手順の画面から始める。ただし最初の手順も `skip_if_empty` で空なら飛ばして次から始める(起動直後は
+    /// 取得に頼る画面がまだ空なので、先頭でも飛ばす)。全部が飛ばす手順なら、今の画面のまま巡回を「まだ選んでいない」
+    /// で作り、`tick_rotation` が出せる手順を見つけたときに巡回へ入る。
     pub fn with_rotation(mut self, steps: &[RotationStep], pause: Duration) -> Self {
         let steps: Vec<Step> = steps
             .iter()
@@ -289,19 +304,29 @@ impl ScreenManager {
             eprintln!("rotation: 回せる画面が無いので巡回しない");
             return self;
         }
-        // 最初の手順は、GL が使えず飛ばす画面(3D だけの画面)なら次から。
-        // 全部が飛ばす画面なら、今の画面のまま巡回しない(先頭の案内の画面に切り替えない)
-        let Some(start) = steps.iter().position(|st| self.rotatable(st.screen)) else {
+        // GL が使えず飛ばす画面(3D だけの画面)しか無いなら、今の画面のまま巡回しない(先頭の案内の画面に切り替えない)
+        if !steps.iter().any(|st| self.rotatable(st.screen)) {
             eprintln!("rotation: GL が要る画面しか無いので巡回しない");
             return self;
-        };
+        }
         let now = Instant::now();
-        let (screen, remaining) = (steps[start].screen, steps[start].secs);
-        self.switch_to(screen, now);
+        let start = steps.iter().position(|st| {
+            self.rotatable(st.screen) && !(st.skip_if_empty && self.screens[st.screen].is_empty())
+        });
+        let (index, remaining) = match start {
+            Some(i) => {
+                self.switch_to(steps[i].screen, now);
+                (Some(i), steps[i].secs)
+            }
+            None => {
+                eprintln!("rotation: 出せる手順がまだ無いので、今の画面のまま待つ");
+                (None, Duration::ZERO)
+            }
+        };
         self.rotation = Some(Rotation {
             steps,
             pause,
-            index: start,
+            index,
             remaining,
             mode: RotationMode::On,
             last: now,
@@ -382,7 +407,9 @@ impl ScreenManager {
             return false;
         }
         let n = r.steps.len();
-        let next = (1..=n).map(|k| (r.index + k) % n).find(|&i| {
+        // まだ手順を選んでいなければ、先頭から探す(`n - 1` の次が先頭)
+        let from = r.index.unwrap_or(n - 1);
+        let next = (1..=n).map(|k| (from + k) % n).find(|&i| {
             let st = &r.steps[i];
             let screen = &screens[st.screen];
             // GL が使えない・失敗中の 3D だけの画面は、CPU の案内を出すだけなので巡回では飛ばす
@@ -390,11 +417,14 @@ impl ScreenManager {
             !(st.skip_if_empty && screen.is_empty()) && (!screen.needs_gl() || gl_ok)
         });
         let Some(i) = next else {
-            // どの手順も飛ばす状態なら、今の画面のまま次の手順の時間だけ待つ
-            r.remaining = r.steps[r.index].secs;
+            // どの手順も飛ばす状態なら、今の画面のまま次の手順の時間だけ待つ。
+            // まだ手順を選んでいないときは、待たずに次の周期でまた探す(出せるようになったらすぐ入る)
+            if let Some(idx) = r.index {
+                r.remaining = r.steps[idx].secs;
+            }
             return false;
         };
-        r.index = i;
+        r.index = Some(i);
         r.remaining = r.steps[i].secs;
         let screen = r.steps[i].screen;
         let changed = screen != self.current;
@@ -667,8 +697,15 @@ impl ScreenManager {
     }
 
     /// 実行ループから毎周期呼ぶ。戻り値: 再描画が必要か。
+    ///
+    /// 1 周期の順番(docs/printer/design.md): (1) 周期の最初に写す Provider(3D プリンタ)→ (2) アラートの受け取りと
+    /// 期限 → (3) 画面の `set_presentation` → (4) 実測値と時計 → 自動巡回 → (5) 画面の `tick` → 残りの Provider
+    /// (写真フィード・T3 Agent・だいだい。今の位置のまま)。
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut redraw = false;
+        for p in &mut self.early_providers {
+            p.update(&mut self.world);
+        }
         // 新しいアラートは前のものを置き換え、表示時間も数え直す
         let mut latest = None;
         while let Some(v) = self.alerts.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -1081,6 +1118,77 @@ mod tests {
             },
             _ => "not-gl",
         }
+    }
+
+    type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    /// 周期の中の出来事を記録する画面。`tick` では、その時点の `World.printer` の世代も記録する。
+    struct Rec(Log);
+
+    impl Screen for Rec {
+        fn id(&self) -> ScreenId {
+            "rec"
+        }
+        fn title(&self) -> &'static str {
+            "REC"
+        }
+        fn set_presentation(&mut self, _v: bool, _c: bool, _d: bool, _now: Instant) {
+            self.0.borrow_mut().push("present".into());
+        }
+        fn tick(&mut self, world: &World, _now: Instant) -> bool {
+            let g = world.printer.as_ref().map(|p| p.generation);
+            self.0.borrow_mut().push(format!("tick(printer={g:?})"));
+            false
+        }
+        fn render(&mut self, ctx: &mut RenderContext<'_>) {
+            ctx.canvas.clear(rgba(0, 0, 0, 255));
+        }
+    }
+
+    /// 呼ばれるたびに `World.printer` の世代を 1 つ進めて、記録する Provider。
+    struct Gen(&'static str, Log, u64);
+
+    impl Provider for Gen {
+        fn update(&mut self, world: &mut World) {
+            self.2 += 1;
+            self.1.borrow_mut().push(self.0.to_string());
+            let mut snap = crate::printer::PrinterSnapshot::initial();
+            snap.generation = self.2;
+            world.printer = Some(std::sync::Arc::new(snap));
+        }
+    }
+
+    /// 1 周期の順番: 周期の最初に写す Provider(3D プリンタ)→ 画面の `set_presentation` → 画面の `tick` →
+    /// 残りの Provider(写真フィードなど。今の位置のまま)。プリンタの値は、その周期の画面の `tick` が読む。
+    #[test]
+    fn the_early_provider_runs_before_the_presentation_and_the_others_stay_after_the_screens() {
+        let log: Log = Default::default();
+        let mut app = ScreenManager::new(
+            vec![Box::new(Rec(log.clone()))],
+            "rec",
+            Box::new(DummyData::new()),
+            dummy_snapshot(0.0),
+            crate::app::text_engine(""),
+            Duration::from_secs(60),
+        )
+        .with_provider(Box::new(Gen("late", log.clone(), 100)))
+        .with_early_provider(Box::new(Gen("early", log.clone(), 0)));
+        // 登録の時点で、どちらも 1 回ずつ初期値を写している
+        assert_eq!(*log.borrow(), ["late", "early"]);
+        log.borrow_mut().clear();
+        let t = Instant::now();
+        app.tick(t);
+        assert_eq!(
+            *log.borrow(),
+            ["early", "present", "tick(printer=Some(2))", "late"],
+            "周期の最初に早い Provider(世代 2)、画面の tick はその値を読む"
+        );
+        log.borrow_mut().clear();
+        app.tick(t + Duration::from_millis(10));
+        assert_eq!(
+            *log.borrow(),
+            ["early", "present", "tick(printer=Some(3))", "late"]
+        );
     }
 
     /// `Gl` 以外のフレームは最上段の層を出さない(`Off` とみなす)ので、そのあとの `Gl` は、

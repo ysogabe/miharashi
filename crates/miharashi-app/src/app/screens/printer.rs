@@ -1,0 +1,914 @@
+//! 3D プリンタの印刷状況の画面(`printer`。Issue #105、設計は docs/printer/design.md「画面(`PrinterScreen`)」)。
+//!
+//! 3 カラムの描画は `miharashi_render::printer`、取得した状態から描画用の値を作る部分は `printer::view`。
+//! この画面が持つのは、(1) 出すものが無いか(自動巡回の `skip_if_empty`)、(2) 中央の候補の選び方、
+//! (3) エラーのカードを畳んだ発生番号、(4) 1 秒ごとの描き直し、だけ。
+//!
+//! 中央の候補(`CenterMode`)は `candidates()` の 1 か所で作り、描画・`5` キー・ラベル・`page()` が共有する。
+//! T4 では `Plain` だけが候補に出る(3D は T6、カメラは T7 が、`model_ok` / `camera_ok` を立てて足す)。
+//!
+//! `5` キーの優先順: (1) 全画面のアラートが見えていれば、どのキーも閉じる(`ScreenManager` の今の動き。この画面には
+//! 届かない)、(2) 画面の中のエラーのカードを開いていれば畳む(ラベル「たたむ」)、(3) 候補が 2 つ以上なら次の候補へ
+//! (ラベル「切替」)、(4) それ以外はラベルなし・何もしない。畳むのは確かめられたエラーの発生番号ごとで、
+//! 新しい発生番号で開き直す。
+//!
+//! 描画の値は 1 秒ごと(と、状態・キーで変わったとき)に作り直し、前に描いたものと違うときだけ再描画を求める。
+use crate::printer::view::{Clock, clock_text, shown_error, view_of};
+use crate::printer::{Link, PrinterSnapshot};
+use crate::screen::{KeyLabels, Outcome, RenderContext, Screen, ScreenAction, ScreenId, World};
+use miharashi_render::printer::{CenterView, PrinterView, printer_screen};
+use std::time::{Duration, Instant};
+
+/// 描画の値を作り直す間隔(数字と時計)。
+const REBUILD: Duration = Duration::from_secs(1);
+
+/// 中央の表示。候補の並びは `Camera` → `Model` → `Plain`(前のものが既定)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CenterMode {
+    /// カメラの映像(T7)
+    Camera,
+    /// 3D かサムネイル(T6)
+    Model,
+    /// ジョブ名のカード・温度・グラフ(いつも出せる)
+    Plain,
+}
+
+impl CenterMode {
+    /// 並びの順(`next_after` が使う)。
+    fn rank(self) -> u8 {
+        match self {
+            Self::Camera => 0,
+            Self::Model => 1,
+            Self::Plain => 2,
+        }
+    }
+
+    /// `page()` と状態ログの `printer_center` に出す名前。
+    fn name(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::Model => "model",
+            Self::Plain => "plain",
+        }
+    }
+}
+
+/// 中央の候補。カメラと 3D は印刷中のときだけ(出せるかは呼び出し側が渡す)。`Plain` はいつも。
+fn candidate_list(printing: bool, camera_ok: bool, model_ok: bool) -> Vec<CenterMode> {
+    let mut v = Vec::with_capacity(3);
+    if printing && camera_ok {
+        v.push(CenterMode::Camera);
+    }
+    if printing && model_ok {
+        v.push(CenterMode::Model);
+    }
+    v.push(CenterMode::Plain);
+    v
+}
+
+/// `cur` の次の候補(並びの順で後ろにあるもの。無ければ先頭)。`cur` が候補に無くても使える。
+fn next_after(cur: CenterMode, cands: &[CenterMode]) -> CenterMode {
+    cands
+        .iter()
+        .copied()
+        .find(|m| m.rank() > cur.rank())
+        .or_else(|| cands.first().copied())
+        .unwrap_or(CenterMode::Plain)
+}
+
+/// 中央の選び方。手で選んでいなければ、いつも先頭の候補(前の候補が戻ってきたらそちらへ戻る)。
+/// 手で選んだら、そのジョブの間は守り、選んだものが候補から消えたときだけ次の候補へ移る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CenterChoice {
+    shown: CenterMode,
+    manual: bool,
+}
+
+impl CenterChoice {
+    fn new() -> Self {
+        Self {
+            shown: CenterMode::Plain,
+            manual: false,
+        }
+    }
+
+    /// 候補が変わったあとの整え。
+    fn settle(&mut self, cands: &[CenterMode]) {
+        if self.manual {
+            if !cands.contains(&self.shown) {
+                self.shown = next_after(self.shown, cands);
+            }
+        } else {
+            self.shown = cands.first().copied().unwrap_or(CenterMode::Plain);
+        }
+    }
+
+    /// `5` キー: 次の候補へ(手の選択)。
+    fn advance(&mut self, cands: &[CenterMode]) {
+        self.shown = next_after(self.shown, cands);
+        self.manual = true;
+    }
+
+    /// ジョブが替わった・終わった: 手の選択を捨てる。
+    fn release(&mut self) {
+        self.manual = false;
+    }
+}
+
+/// 同じジョブか見分ける値(ファイル名と task_id)。
+type JobKey = (Option<String>, Option<i64>);
+
+/// その周期の状態から決めたもの。
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Derived {
+    /// 出すものが無い(状態の表の `is_empty()` の列): 印刷中でも、確かめられたエラー中でもない
+    empty: bool,
+    /// 印刷中(`Online` で STALE でなく、終わっていないジョブがある)
+    printing: bool,
+    /// 画面の中に出すエラーの (発生番号, 確かめられているか)
+    error: Option<(u64, bool)>,
+    /// 印刷中のジョブ
+    job: Option<JobKey>,
+    /// 状態ログの `printer_link`(種類だけ。宛先や受けた値は入れない)
+    link: String,
+    generation: Option<u64>,
+}
+
+fn derive(snap: Option<&PrinterSnapshot>, now: Instant, stale_secs: u64) -> Derived {
+    let Some(s) = snap else {
+        return Derived {
+            empty: true,
+            link: "none".to_string(),
+            ..Derived::default()
+        };
+    };
+    let printing = s.is_printing(now, stale_secs);
+    let error = shown_error(s, now, stale_secs).map(|(e, confirmed)| (e.occurrence, confirmed));
+    let confirmed = error.is_some_and(|(_, c)| c);
+    let link = match &s.link {
+        Link::Connecting => "connecting".to_string(),
+        Link::Online if s.is_stale(now, stale_secs) => "stale".to_string(),
+        Link::Online => "online".to_string(),
+        Link::Offline { reason, .. } => format!("offline:{}", reason.as_str()),
+    };
+    Derived {
+        empty: !(printing || confirmed),
+        printing,
+        error,
+        job: printing
+            .then(|| {
+                s.state
+                    .job
+                    .as_ref()
+                    .map(|j| (j.filename.clone(), j.task_id))
+            })
+            .flatten(),
+        link,
+        generation: Some(s.generation),
+    }
+}
+
+/// 最後に描画の値を作ったときの条件(これが変わるか 1 秒たつと作り直す)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuiltFor {
+    at: Instant,
+    generation: Option<u64>,
+    shown: CenterMode,
+    folded_occ: Option<u64>,
+}
+
+pub struct PrinterScreen {
+    /// `[printer] stale_secs`
+    stale_secs: u64,
+    visible: bool,
+    display_on: bool,
+    /// 直近の tick の時刻。描画はこれで経過時間を決める(実時計を直接読まない)
+    last_now: Instant,
+    state: Derived,
+    choice: CenterChoice,
+    /// 手の選択を守っているジョブ(替われば手の選択を捨てる)
+    job_key: Option<JobKey>,
+    /// 3D かサムネイルが読めている(T6 が立てる)
+    model_ok: bool,
+    /// カメラが使える(T7 が立てる)
+    camera_ok: bool,
+    /// 今の候補(`tick` で作り直す)
+    cands: Vec<CenterMode>,
+    /// エラーのカードを畳んだ発生番号。新しい発生番号が来れば開き直す(つなぎ直しで同じ番号が戻れば畳んだまま)
+    folded_occ: Option<u64>,
+    /// 最後に作った描画の値と、そのときの条件
+    view: Option<PrinterView>,
+    built: Option<BuiltFor>,
+    /// 最後に描いた値
+    drawn: Option<PrinterView>,
+}
+
+impl PrinterScreen {
+    pub fn new(stale_secs: u64) -> Self {
+        Self {
+            stale_secs,
+            visible: false,
+            display_on: true,
+            last_now: Instant::now(),
+            // 最初は未取得と同じ(`is_empty()` = true)。World を読む前に巡回の最初の選択がこれを見る
+            state: Derived {
+                empty: true,
+                link: "none".to_string(),
+                ..Derived::default()
+            },
+            choice: CenterChoice::new(),
+            job_key: None,
+            model_ok: false,
+            camera_ok: false,
+            cands: vec![CenterMode::Plain],
+            folded_occ: None,
+            view: None,
+            built: None,
+            drawn: None,
+        }
+    }
+
+    /// 中央の候補(描画・`5` キー・ラベル・`page()` が共有する)。
+    fn candidates(&self) -> Vec<CenterMode> {
+        candidate_list(self.state.printing, self.camera_ok, self.model_ok)
+    }
+
+    /// 確かめられたエラーのカードを開いている(畳んでいない)。畳むとき、その発生番号を返す。
+    fn open_card(&self) -> Option<u64> {
+        self.state
+            .error
+            .filter(|&(occ, confirmed)| confirmed && Some(occ) != self.folded_occ)
+            .map(|(occ, _)| occ)
+    }
+
+    /// 描画の値。`now` と壁時計は `World` から(画面は実時計を読まない)。
+    fn build(&self, world: &World) -> PrinterView {
+        let wall = world.wall();
+        match world.printer.as_deref() {
+            Some(snap) => {
+                let folded = shown_error(snap, self.last_now, self.stale_secs)
+                    .is_some_and(|(e, _)| Some(e.occurrence) == self.folded_occ);
+                let clock = Clock {
+                    now: self.last_now,
+                    wall,
+                };
+                // 中央は T4 では `Plain` だけ(`Camera` / `Model` は T6 / T7 が `Framed` を作る)
+                view_of(snap, &clock, self.stale_secs, CenterView::Plain, folded)
+            }
+            None => PrinterView {
+                clock: clock_text(&wall),
+                ..PrinterView::connecting()
+            },
+        }
+    }
+
+    /// 次の描画で値を作り直させる(キーで畳んだ・切り替えたとき)。
+    fn rebuild_now(&mut self) {
+        self.view = None;
+        self.built = None;
+        self.drawn = None;
+    }
+}
+
+impl Screen for PrinterScreen {
+    fn id(&self) -> ScreenId {
+        "printer"
+    }
+
+    fn title(&self) -> &'static str {
+        "PRINTER"
+    }
+
+    fn on_enter(&mut self, now: Instant) {
+        self.visible = true;
+        self.last_now = now;
+        self.rebuild_now();
+    }
+
+    fn on_leave(&mut self, _now: Instant) {
+        self.visible = false;
+    }
+
+    fn set_presentation(&mut self, visible: bool, _covered: bool, display_on: bool, _now: Instant) {
+        self.visible = visible;
+        self.display_on = display_on;
+        if !(visible && display_on) {
+            self.drawn = None;
+        }
+    }
+
+    fn tick(&mut self, world: &World, now: Instant) -> bool {
+        self.last_now = now;
+        // 出すものが無いかは、見えていないときも毎周期決める(STALE は時間で変わるので世代が同じでも)
+        let d = derive(world.printer.as_deref(), now, self.stale_secs);
+        // 手の選択は、そのジョブの間だけ守る(替わった・終わったら捨てる)
+        if d.job != self.job_key {
+            self.choice.release();
+            self.job_key = d.job.clone();
+        }
+        self.state = d;
+        self.cands = self.candidates();
+        self.choice.settle(&self.cands);
+        if !(self.visible && self.display_on) {
+            return false;
+        }
+        let want = BuiltFor {
+            at: now,
+            generation: self.state.generation,
+            shown: self.choice.shown,
+            folded_occ: self.folded_occ,
+        };
+        let due = match (&self.view, &self.built) {
+            (Some(_), Some(b)) => {
+                b.generation != want.generation
+                    || b.shown != want.shown
+                    || b.folded_occ != want.folded_occ
+                    || now.saturating_duration_since(b.at) >= REBUILD
+            }
+            _ => true,
+        };
+        if !due {
+            return false;
+        }
+        let view = self.build(world);
+        let changed = self.drawn.as_ref() != Some(&view);
+        self.view = Some(view);
+        self.built = Some(want);
+        changed
+    }
+
+    fn handle_action(&mut self, action: ScreenAction, _now: Instant) -> Outcome {
+        if action != ScreenAction::Select {
+            return Outcome::Ignored;
+        }
+        if let Some(occ) = self.open_card() {
+            self.folded_occ = Some(occ);
+            self.rebuild_now();
+            return Outcome::Consumed;
+        }
+        if self.cands.len() >= 2 {
+            self.choice.advance(&self.cands);
+            self.rebuild_now();
+            return Outcome::Consumed;
+        }
+        Outcome::Ignored
+    }
+
+    fn key_labels(&self) -> KeyLabels {
+        let select = if self.open_card().is_some() {
+            Some("たたむ")
+        } else if self.cands.len() >= 2 {
+            Some("切替")
+        } else {
+            None
+        };
+        KeyLabels {
+            select,
+            ..KeyLabels::default()
+        }
+    }
+
+    fn render(&mut self, ctx: &mut RenderContext<'_>) {
+        let view = match self.view.take() {
+            Some(v) => v,
+            None => self.build(ctx.world),
+        };
+        printer_screen(ctx.canvas, ctx.text, &view);
+        self.drawn = Some(view.clone());
+        self.view = Some(view);
+    }
+
+    fn invalidate(&mut self) {
+        self.drawn = None;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.state.empty
+    }
+
+    fn page(&self) -> Option<&'static str> {
+        Some(self.choice.shown.name())
+    }
+
+    fn stats(&self, out: &mut Vec<(&'static str, String)>) {
+        out.push(("printer_link", self.state.link.clone()));
+        out.push(("printer_center", self.choice.shown.name().to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::printer::report::{
+        ErrorContext, ErrorSource, Job, JobEnd, PrinterError, PrinterState, ReportKind,
+    };
+    use crate::printer::{LinkError, TempSample};
+    use crate::screen::assert_key_labels_match_actions;
+    use chrono::TimeZone;
+    use miharashi_render::{Canvas, TextEngine};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    const STALE: u64 = 60;
+
+    fn wall() -> chrono::DateTime<chrono::Local> {
+        chrono::Local
+            .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
+            .single()
+            .unwrap_or_else(chrono::Local::now)
+    }
+
+    fn job(name: &str, end: Option<JobEnd>) -> Job {
+        Job {
+            filename: Some(name.to_string()),
+            state: None,
+            state_kind: None,
+            task_id: Some(1),
+            print_status: Some(1),
+            progress: Some(42),
+            curr_layer: Some(10),
+            total_layers: Some(100),
+            print_time_min: Some(30),
+            remain_time_min: Some(90),
+            paused: false,
+            end,
+        }
+    }
+
+    fn error(occurrence: u64) -> PrinterError {
+        PrinterError {
+            source: ErrorSource::Report(ReportKind::Info),
+            code: 5,
+            msg: "boom".to_string(),
+            occurrence,
+            opened_at: SystemTime::from(wall()),
+            at_open: ErrorContext::default(),
+        }
+    }
+
+    /// `Online` で最後の `info` が `now`。
+    fn online(now: Instant, job: Option<Job>) -> PrinterSnapshot {
+        PrinterSnapshot {
+            generation: 1,
+            link: Link::Online,
+            subscribed: true,
+            last_info_at: Some(now),
+            remain_at: Some(now),
+            state: PrinterState {
+                job,
+                ..PrinterState::default()
+            },
+            ..PrinterSnapshot::initial()
+        }
+    }
+
+    fn with_error(mut s: PrinterSnapshot, occurrence: u64) -> PrinterSnapshot {
+        s.state.errors.push(error(occurrence));
+        s
+    }
+
+    fn offline(mut s: PrinterSnapshot, now: Instant) -> PrinterSnapshot {
+        s.link = Link::Offline {
+            since: now,
+            reason: LinkError::Timeout,
+        };
+        s
+    }
+
+    fn world(s: PrinterSnapshot) -> World {
+        World {
+            printer: Some(Arc::new(s)),
+            wall: Some(wall()),
+            ..World::default()
+        }
+    }
+
+    fn visible_screen(now: Instant) -> PrinterScreen {
+        let mut s = PrinterScreen::new(STALE);
+        s.on_enter(now);
+        s.set_presentation(true, false, true, now);
+        s
+    }
+
+    fn empty_of(s: PrinterSnapshot, now: Instant) -> bool {
+        let mut screen = PrinterScreen::new(STALE);
+        screen.tick(&world(s), now);
+        screen.is_empty()
+    }
+
+    /// AC7: 状態の表の `is_empty()` の列。印刷中・確かめられたエラー中だけ false。
+    #[test]
+    fn is_empty_follows_the_state_table() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(STALE);
+        let printing = || online(t0, Some(job("a.gcode", None)));
+        // 画面を作った直後(まだ World を読んでいない)・World にプリンタが無い
+        assert!(PrinterScreen::new(STALE).is_empty());
+        let mut none = PrinterScreen::new(STALE);
+        none.tick(&World::default(), t0);
+        assert!(none.is_empty());
+        // 未取得(起動直後・初回の失敗を含む)・最初の info を待っている
+        assert!(empty_of(PrinterSnapshot::initial(), t0));
+        let mut failed = PrinterSnapshot::initial();
+        failed.link = Link::Offline {
+            since: t0,
+            reason: LinkError::Unreachable,
+        };
+        assert!(empty_of(failed, t0));
+        let mut waiting = PrinterSnapshot::initial();
+        waiting.subscribed = true;
+        assert!(empty_of(waiting, t0));
+        // 印刷中は false、待機中は true(終わったジョブ・ジョブなし)
+        assert!(!empty_of(printing(), t0));
+        assert!(empty_of(online(t0, None), t0));
+        assert!(empty_of(
+            online(t0, Some(job("a.gcode", Some(JobEnd::Finished)))),
+            t0
+        ));
+        // 確かめられたエラーは、印刷中でも待機中でも false
+        assert!(!empty_of(with_error(online(t0, None), 1), t0));
+        assert!(!empty_of(with_error(printing(), 1), t0));
+        // 未確認のエラー(つなぎ直したあと)は数えない
+        let mut unconfirmed = with_error(online(t0, None), 1);
+        unconfirmed.unconfirmed = BTreeSet::from([1]);
+        assert!(empty_of(unconfirmed, t0));
+        // STALE は印刷中でもエラー中でも true(時間だけで変わる: 世代は同じ)
+        assert!(empty_of(printing(), later));
+        assert!(empty_of(with_error(printing(), 1), later));
+        // 切断(一度取れたあと)は true。エラーは「未確認」として出るだけ
+        assert!(empty_of(offline(printing(), t0), t0));
+        assert!(empty_of(offline(with_error(printing(), 1), t0), t0));
+    }
+
+    /// STALE は時間で変わる: 世代が同じでも、見えていなくても、次の tick で `is_empty()` が変わる。
+    #[test]
+    fn staleness_changes_is_empty_without_a_new_generation_and_while_hidden() {
+        let t0 = Instant::now();
+        let w = world(online(t0, Some(job("a.gcode", None))));
+        let mut s = PrinterScreen::new(STALE);
+        assert!(!s.tick(&w, t0), "見えていない画面は再描画を求めない");
+        assert!(!s.is_empty());
+        s.tick(&w, t0 + Duration::from_secs(STALE - 1));
+        assert!(!s.is_empty());
+        s.tick(&w, t0 + Duration::from_secs(STALE));
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn id_title_and_keys() {
+        let mut s = PrinterScreen::new(STALE);
+        assert_eq!((s.id(), s.title()), ("printer", "PRINTER"));
+        assert_key_labels_match_actions(&mut s, Instant::now());
+        // 状態を読んだあとも、ラベルと処理が食い違わない(エラーのカードあり・なし)
+        let t0 = Instant::now();
+        for snap in [
+            online(t0, Some(job("a.gcode", None))),
+            with_error(online(t0, None), 1),
+        ] {
+            let mut s = visible_screen(t0);
+            s.tick(&world(snap), t0);
+            assert_key_labels_match_actions(&mut s, t0);
+        }
+    }
+
+    fn select(s: &mut PrinterScreen, now: Instant) -> Outcome {
+        s.handle_action(ScreenAction::Select, now)
+    }
+
+    /// `5` キー: エラーのカードを開いていれば畳み(たたむ)、候補が 1 つならラベルなし。新しい発生番号で開き直す。
+    /// 8・2 は使わない。
+    #[test]
+    fn the_five_key_folds_the_confirmed_card_and_a_new_occurrence_opens_it_again() {
+        let t0 = Instant::now();
+        let mut s = visible_screen(t0);
+        let w1 = world(with_error(online(t0, None), 1));
+        s.tick(&w1, t0);
+        assert_eq!(s.key_labels().select, Some("たたむ"));
+        assert_eq!((s.key_labels().up, s.key_labels().down), (None, None));
+        assert_eq!(s.handle_action(ScreenAction::Up, t0), Outcome::Ignored);
+        assert_eq!(s.handle_action(ScreenAction::Down, t0), Outcome::Ignored);
+        assert_eq!(select(&mut s, t0), Outcome::Consumed);
+        // 畳んだあと: 候補は 1 つなのでラベルなし・何もしない
+        assert_eq!(s.key_labels().select, None);
+        assert_eq!(select(&mut s, t0), Outcome::Ignored);
+        // 描画の値にも畳みが入る(次の tick を待たず、描画で作り直す)
+        let mut c = Canvas::new(1920, 1080);
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let mut ctx = RenderContext {
+            canvas: &mut c,
+            text: &mut t,
+            world: &w1,
+            covered: false,
+            force_overlay: false,
+        };
+        s.render(&mut ctx);
+        assert!(s.drawn.as_ref().unwrap().error.as_ref().unwrap().folded);
+        // 同じ発生が続く間は畳んだまま。世代が進んでも開き直さない
+        let mut next = with_error(online(t0, None), 1);
+        next.generation = 2;
+        s.tick(&world(next), t0 + Duration::from_secs(2));
+        assert_eq!(s.key_labels().select, None);
+        // 新しい発生番号で開き直す
+        let mut newer = with_error(online(t0, None), 2);
+        newer.generation = 3;
+        let w3 = world(newer);
+        assert!(s.tick(&w3, t0 + Duration::from_secs(3)));
+        assert_eq!(s.key_labels().select, Some("たたむ"));
+        assert!(!s.view.as_ref().unwrap().error.as_ref().unwrap().folded);
+        // エラーが解消すれば、ラベルも消える
+        s.tick(&world(online(t0, None)), t0 + Duration::from_secs(4));
+        assert_eq!(s.key_labels().select, None);
+        assert_key_labels_match_actions(&mut s, t0);
+    }
+
+    /// 切断中の「未確認」のカードは畳めない(ラベルなし)。つなぎ直して同じ発生番号が確かめられても、畳んだ発生は畳んだまま。
+    #[test]
+    fn an_unconfirmed_card_cannot_be_folded_and_a_folded_one_stays_folded_after_reconnecting() {
+        let t0 = Instant::now();
+        let mut s = visible_screen(t0);
+        let on = || with_error(online(t0, Some(job("a.gcode", None))), 7);
+        s.tick(&world(on()), t0);
+        assert_eq!(select(&mut s, t0), Outcome::Consumed);
+        // 切断: 灰色のカード(未確認)。畳めない
+        s.tick(&world(offline(on(), t0)), t0 + Duration::from_secs(1));
+        assert_eq!(s.key_labels().select, None);
+        assert_eq!(select(&mut s, t0), Outcome::Ignored);
+        assert!(!s.view.as_ref().unwrap().error.as_ref().unwrap().folded);
+        // つながり直して同じ発生番号が確かめられた: 畳んだまま
+        let mut again = on();
+        again.generation = 9;
+        s.tick(&world(again), t0 + Duration::from_secs(2));
+        assert!(s.view.as_ref().unwrap().error.as_ref().unwrap().folded);
+        assert_eq!(s.key_labels().select, None);
+    }
+
+    /// AC11: 候補(なし・3D だけ・カメラだけ・両方)× エラーのカードの開閉で、`5` キーの動き・ラベル・`page()` が合う。
+    /// T4 では候補を足す側(T6 / T7)が無いので、`model_ok` / `camera_ok` を直接立てて確かめる。
+    #[test]
+    fn candidates_drive_the_five_key_the_label_and_the_page() {
+        let t0 = Instant::now();
+        let printing = || online(t0, Some(job("a.gcode", None)));
+        // (カメラ, 3D, 候補の並び)
+        let cases = [
+            (false, false, vec![CenterMode::Plain]),
+            (false, true, vec![CenterMode::Model, CenterMode::Plain]),
+            (true, false, vec![CenterMode::Camera, CenterMode::Plain]),
+            (
+                true,
+                true,
+                vec![CenterMode::Camera, CenterMode::Model, CenterMode::Plain],
+            ),
+        ];
+        for (camera, model, want) in cases {
+            for card in [false, true] {
+                let mut s = visible_screen(t0);
+                s.camera_ok = camera;
+                s.model_ok = model;
+                let snap = if card {
+                    with_error(printing(), 1)
+                } else {
+                    printing()
+                };
+                let w = world(snap);
+                s.tick(&w, t0);
+                let tag = format!("camera={camera} model={model} card={card}");
+                assert_eq!(s.cands, want, "{tag}");
+                assert_eq!(s.page(), Some(want[0].name()), "{tag}: 既定は先頭");
+                if card {
+                    // (2) カードが先: 畳むだけで、候補は動かない
+                    assert_eq!(s.key_labels().select, Some("たたむ"), "{tag}");
+                    assert_eq!(select(&mut s, t0), Outcome::Consumed, "{tag}");
+                    assert_eq!(s.page(), Some(want[0].name()), "{tag}");
+                }
+                // (3) 候補が 2 つ以上なら次へ(1 周して戻る)。1 つならラベルなし・何もしない
+                if want.len() >= 2 {
+                    assert_eq!(s.key_labels().select, Some("切替"), "{tag}");
+                    for k in 1..=want.len() {
+                        assert_eq!(select(&mut s, t0), Outcome::Consumed, "{tag}");
+                        assert_eq!(s.page(), Some(want[k % want.len()].name()), "{tag}");
+                    }
+                } else {
+                    assert_eq!(s.key_labels().select, None, "{tag}");
+                    assert_eq!(select(&mut s, t0), Outcome::Ignored, "{tag}");
+                    assert_eq!(s.page(), Some("plain"), "{tag}");
+                }
+                assert_key_labels_match_actions(&mut s, t0);
+            }
+        }
+        // 待機中は、カメラと 3D が出せても候補は Plain だけ
+        let mut s = visible_screen(t0);
+        s.camera_ok = true;
+        s.model_ok = true;
+        s.tick(&world(online(t0, None)), t0);
+        assert_eq!(s.cands, [CenterMode::Plain]);
+        assert_eq!(s.key_labels().select, None);
+        assert_eq!(s.page(), Some("plain"));
+    }
+
+    /// 手で選んだら、そのジョブの間は守り、選んだものが候補から消えたときだけ次へ移る。
+    /// 手で選んでいなければ、前の候補が戻ってきたらそちらへ戻る。ジョブが替われば手の選択を捨てる。
+    #[test]
+    fn a_manual_choice_is_kept_for_the_job_and_moves_on_only_when_it_vanishes() {
+        let t0 = Instant::now();
+        let mut s = visible_screen(t0);
+        s.camera_ok = true;
+        s.model_ok = true;
+        let w = world(online(t0, Some(job("a.gcode", None))));
+        s.tick(&w, t0);
+        assert_eq!(s.page(), Some("camera"));
+        // 手で 3D にする。カメラが消えて戻っても、3D のまま
+        select(&mut s, t0);
+        assert_eq!(s.page(), Some("model"));
+        s.camera_ok = false;
+        s.tick(&w, t0);
+        assert_eq!(s.page(), Some("model"));
+        s.camera_ok = true;
+        s.tick(&w, t0);
+        assert_eq!(s.page(), Some("model"), "手の選択を守る");
+        // 選んだ 3D が消えたら、次の候補(Plain)へ
+        s.model_ok = false;
+        s.tick(&w, t0);
+        assert_eq!(s.page(), Some("plain"));
+        // 3D が戻っても、手の選択(いまは Plain)のまま
+        s.model_ok = true;
+        s.tick(&w, t0);
+        assert_eq!(s.page(), Some("plain"));
+        // ジョブが替われば手の選択を捨て、先頭の候補へ
+        let w2 = world(online(t0, Some(job("b.gcode", None))));
+        s.tick(&w2, t0);
+        assert_eq!(s.page(), Some("camera"));
+        // 手で選んでいなければ、前の候補が消えたら次へ、戻ったらそちらへ戻る
+        s.camera_ok = false;
+        s.tick(&w2, t0);
+        assert_eq!(s.page(), Some("model"));
+        s.camera_ok = true;
+        s.tick(&w2, t0);
+        assert_eq!(s.page(), Some("camera"));
+        // ジョブが終われば手の選択も捨てる
+        select(&mut s, t0);
+        assert_eq!(s.page(), Some("model"));
+        s.tick(&world(online(t0, None)), t0);
+        s.tick(&w2, t0);
+        assert_eq!(s.page(), Some("camera"));
+    }
+
+    #[test]
+    fn next_after_walks_the_fixed_order_and_wraps() {
+        use CenterMode::{Camera, Model, Plain};
+        assert_eq!(next_after(Camera, &[Camera, Model, Plain]), Model);
+        assert_eq!(next_after(Plain, &[Camera, Model, Plain]), Camera);
+        // 消えたもの(候補に無い)は、並びの順で後ろの候補へ
+        assert_eq!(next_after(Model, &[Camera, Plain]), Plain);
+        assert_eq!(next_after(Plain, &[Camera, Model]), Camera);
+        assert_eq!(next_after(Camera, &[Plain]), Plain);
+        assert_eq!(next_after(Plain, &[]), Plain);
+    }
+
+    /// `stats`: 種類だけ(宛先や受けた値を入れない)。
+    #[test]
+    fn stats_report_the_link_kind_and_the_center() {
+        let t0 = Instant::now();
+        let kinds = |snap: Option<PrinterSnapshot>, now: Instant| {
+            let mut s = PrinterScreen::new(STALE);
+            let w = match snap {
+                Some(p) => world(p),
+                None => World::default(),
+            };
+            s.tick(&w, now);
+            let mut out = Vec::new();
+            s.stats(&mut out);
+            out
+        };
+        let pair = |link: &str| {
+            vec![
+                ("printer_link", link.to_string()),
+                ("printer_center", "plain".to_string()),
+            ]
+        };
+        assert_eq!(kinds(None, t0), pair("none"));
+        assert_eq!(
+            kinds(Some(PrinterSnapshot::initial()), t0),
+            pair("connecting")
+        );
+        assert_eq!(kinds(Some(online(t0, None)), t0), pair("online"));
+        let stale = t0 + Duration::from_secs(STALE);
+        assert_eq!(kinds(Some(online(t0, None)), stale), pair("stale"));
+        assert_eq!(
+            kinds(Some(offline(online(t0, None), t0)), t0),
+            pair("offline:timeout")
+        );
+    }
+
+    /// 描き直しは、状態が変わったとき・1 秒ごとの数字や時計が変わったときだけ。見えていない・消灯中は求めない。
+    #[test]
+    fn it_rebuilds_once_a_second_and_asks_for_a_redraw_only_when_the_picture_changes() {
+        let t0 = Instant::now();
+        let mut snap = online(t0, Some(job("a.gcode", None)));
+        snap.temps.push(TempSample {
+            at: t0,
+            nozzle: Some(200),
+            bed: Some(60),
+        });
+        let w = world(snap);
+        let mut s = visible_screen(t0);
+        let mut c = Canvas::new(640, 360);
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let mut draw = |s: &mut PrinterScreen| {
+            let mut ctx = RenderContext {
+                canvas: &mut c,
+                text: &mut t,
+                world: &w,
+                covered: false,
+                force_overlay: false,
+            };
+            s.render(&mut ctx);
+        };
+        assert!(s.tick(&w, t0), "最初は描く");
+        draw(&mut s);
+        for ms in [100, 400, 900] {
+            assert!(
+                !s.tick(&w, t0 + Duration::from_millis(ms)),
+                "1 秒たつまで作り直さない({ms}ms)"
+            );
+        }
+        // 1 秒たつと温度の点が動くので、描き直す
+        assert!(s.tick(&w, t0 + Duration::from_secs(1)));
+        draw(&mut s);
+        assert!(!s.tick(&w, t0 + Duration::from_millis(1100)));
+        // 世代が進めば、1 秒たたなくても作り直す(値が同じなら描き直さない)
+        let mut next = (*w.printer.clone().unwrap()).clone();
+        next.generation = 2;
+        next.state.job = Some(Job {
+            progress: Some(43),
+            ..job("a.gcode", None)
+        });
+        let w2 = world(next);
+        assert!(s.tick(&w2, t0 + Duration::from_millis(1200)));
+        // 消灯中・見えていないときは求めない(is_empty だけ追う)
+        s.set_presentation(true, false, false, t0);
+        assert!(!s.tick(&w2, t0 + Duration::from_secs(5)));
+        s.set_presentation(false, false, true, t0);
+        assert!(!s.tick(&w2, t0 + Duration::from_secs(9)));
+        // 戻ったら、描き直す
+        s.set_presentation(true, false, true, t0);
+        assert!(s.tick(&w2, t0 + Duration::from_secs(10)));
+    }
+
+    fn painted(snap: Option<PrinterSnapshot>, size: (u32, u32)) -> Vec<u8> {
+        let t0 = Instant::now();
+        let w = match snap {
+            Some(p) => world(p),
+            None => World {
+                wall: Some(wall()),
+                ..World::default()
+            },
+        };
+        let mut s = visible_screen(t0);
+        s.tick(&w, t0);
+        let mut c = Canvas::new(size.0, size.1);
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let mut ctx = RenderContext {
+            canvas: &mut c,
+            text: &mut t,
+            world: &w,
+            covered: false,
+            force_overlay: false,
+        };
+        s.render(&mut ctx);
+        c.pixmap.data().to_vec()
+    }
+
+    /// どの状態でも、両方の解像度で描ける(落ちない・全部が同じ色にならない)。状態ごとに別の絵になる。
+    #[test]
+    fn it_draws_every_row_of_the_state_table_at_both_resolutions() {
+        let t0 = Instant::now();
+        let mut failed = PrinterSnapshot::initial();
+        failed.link = Link::Offline {
+            since: t0,
+            reason: LinkError::Unreachable,
+        };
+        let rows = [
+            None,
+            Some(PrinterSnapshot::initial()),
+            Some(failed),
+            Some(online(t0, Some(job("a.gcode", None)))),
+            Some(online(t0, None)),
+            Some(with_error(online(t0, Some(job("a.gcode", None))), 1)),
+            Some(offline(online(t0, Some(job("a.gcode", None))), t0)),
+        ];
+        for size in [(2560, 1080), (1920, 1080)] {
+            let pics: Vec<Vec<u8>> = rows.iter().map(|r| painted(r.clone(), size)).collect();
+            for (i, p) in pics.iter().enumerate() {
+                assert!(
+                    p.chunks(4).any(|px| px != &p[..4]),
+                    "{size:?} 行 {i}: 1 色だけ"
+                );
+            }
+            // 未取得・印刷中・待機中・エラー・切断は、それぞれ別の絵
+            for (a, b) in [(0, 3), (3, 4), (3, 5), (3, 6), (1, 2)] {
+                assert_ne!(pics[a], pics[b], "{size:?} 行 {a} と {b} が同じ絵");
+            }
+        }
+    }
+}

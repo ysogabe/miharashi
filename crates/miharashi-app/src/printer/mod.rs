@@ -186,7 +186,6 @@ impl PrinterSnapshot {
     }
 
     /// 確かめられているエラー: `Online` で STALE でない間に開いているもの(未確認のものは除く)。
-    #[allow(dead_code)] // アラート・画面(T4 以降)が読む
     pub fn confirmed_errors(&self, now: Instant, stale_secs: u64) -> Vec<&PrinterError> {
         if !matches!(self.link, Link::Online) || self.is_stale(now, stale_secs) {
             return Vec::new();
@@ -199,7 +198,6 @@ impl PrinterSnapshot {
     }
 
     /// 印刷中: `Online` で STALE でなく、ジョブがあって終わっていない。
-    #[allow(dead_code)] // 画面(T4 以降)が読む
     pub fn is_printing(&self, now: Instant, stale_secs: u64) -> bool {
         matches!(self.link, Link::Online)
             && !self.is_stale(now, stale_secs)

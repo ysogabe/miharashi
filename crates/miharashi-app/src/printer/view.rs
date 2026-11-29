@@ -178,8 +178,9 @@ pub fn alert_view(e: &PrinterError, confirmed: bool) -> PrinterAlertView {
 }
 
 /// 画面の中に出すエラー: 確かめられているもののうち、発生番号が最大(最新)のもの。
-/// 切断中は、確かめられていないものの最新を「未確認」として出す。
-fn shown_error(
+/// 切断中は、確かめられていないものの最新を「未確認」として出す。戻り値の `bool` は確かめられているか。
+/// 画面が、カードを畳んだ発生番号の判定(`5` キー)にも使う。
+pub(crate) fn shown_error(
     snap: &PrinterSnapshot,
     now: Instant,
     stale_secs: u64,

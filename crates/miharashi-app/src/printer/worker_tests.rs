@@ -3601,3 +3601,83 @@ fn dropping_the_provider_stops_the_worker() {
     handle.join().unwrap();
     assert!(t.elapsed() < Duration::from_secs(5));
 }
+
+// ---- 画面の値(T4。AC12: PrinterView・Debug・stats) ----
+
+/// 偽の秘密を、認証の欄だけでなく `msg`・ファイル名・機種名・材質にも混ぜて取り込み、そこから作る描画の値・
+/// アラートの値・`Debug`・画面の `stats` に、どの秘密も出ないこと。伏せた形が残っていること(空の確認にしない)。
+#[test]
+fn secrets_do_not_reach_the_printer_view_the_alert_view_debug_or_stats() {
+    use crate::app::screens::printer::PrinterScreen;
+    use crate::printer::report::MASK;
+    use crate::printer::view::{Clock, alert_view, view_of};
+    use crate::screen::{Screen, World};
+    use miharashi_render::printer::{CenterView, Phase};
+
+    let mut c = Collector::new(Arc::new(AtomicU64::new(0)));
+    c.begin_session(Redactor::new(secrets()));
+    let dirty = format!(
+        "{TOKEN} {USER}/{PASS} dev={DEVICE_ID} ip={LOCAL} mac={MAC} url=http://evil.example/up?k=1 \
+         rtsp://{LOCAL}:8554/live"
+    );
+    let file = format!("{USER}-{TOKEN}-{DEVICE_ID}-{MAC}.gcode.3mf");
+    let mut info = info_report(321, &dirty, &file, &format!("Kobra {USER}"));
+    info["data"]["printerName"] = json!(format!("Kobra {LOCAL}"));
+    info["data"]["version"] = json!(format!("2.4.6.7 {LOCAL}"));
+    info["data"]["last_project"] =
+        json!({"filename": format!("{PASS}-{MAC}.gcode"), "state": "finished", "print_status": 2});
+    assert!(apply(&mut c, info).valid_info);
+    apply(&mut c, box_report(&format!("PLA{TOKEN}")));
+    assert!(!c.state.errors.is_empty(), "エラーが開いている");
+
+    let now = Instant::now();
+    let snap = crate::printer::PrinterSnapshot {
+        generation: 1,
+        link: Link::Online,
+        subscribed: true,
+        last_info_at: c.last_info_at,
+        remain_at: c.remain_at,
+        state: c.state.clone(),
+        unconfirmed: c.unconfirmed.clone(),
+        camera_present: c.camera_present,
+        ..crate::printer::PrinterSnapshot::initial()
+    };
+    let clock = Clock {
+        now,
+        wall: chrono::Local::now(),
+    };
+    let view = view_of(&snap, &clock, 60, CenterView::Plain, false);
+
+    // 伏せた形が残っている(混ぜたものは、取り込みで消えたのであって、そもそも無かったのではない)
+    let Phase::Printing(job) = &view.phase else {
+        panic!("印刷中のはず: {:?}", view.phase);
+    };
+    assert!(job.name.contains(MASK), "{}", job.name);
+    let card = &view.error.as_ref().expect("エラーのカード").card;
+    assert!(card.message.contains(MASK), "{}", card.message);
+    assert!(card.filename.as_deref().is_some_and(|f| f.contains(MASK)));
+    assert_eq!(view.model_name, None, "混ぜ物のある機種名は「不明」");
+
+    let alert = alert_view(&snap.state.errors[0], true);
+    for (what, text) in [
+        ("PrinterView の Debug", format!("{view:?}")),
+        ("PrinterAlertView の Debug", format!("{alert:?}")),
+        ("PrinterSnapshot の Debug", format!("{snap:?}")),
+        ("描画の値のカード", format!("{card:?}")),
+    ] {
+        assert_no_secret(what, &text);
+    }
+
+    // 画面の stats と page(状態ログ・操作パネルに出るもの)
+    let mut screen = PrinterScreen::new(60);
+    let world = World {
+        printer: Some(Arc::new(snap)),
+        ..World::default()
+    };
+    screen.tick(&world, now);
+    let mut out = Vec::new();
+    screen.stats(&mut out);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_no_secret("stats", &format!("{out:?}"));
+    assert_no_secret("page", screen.page().unwrap_or_default());
+}

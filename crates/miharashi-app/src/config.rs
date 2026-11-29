@@ -2120,8 +2120,9 @@ impl Config {
         if !matches!(self.display.renderer.as_str(), "auto" | "cpu" | "gles") {
             return Err("display.renderer は auto / cpu / gles".into());
         }
-        const START_SCREENS: [&str; 6] =
-            ["status", "photo", "room", "aircraft", "agents", "daidai"];
+        const START_SCREENS: [&str; 7] = [
+            "status", "photo", "room", "aircraft", "agents", "daidai", "printer",
+        ];
         // 3D の画面(キューブ、状態を汚す試験画面)。有効にしたものだけ起動時の画面に選べる
         const GL_SCREENS: [&str; 4] = ["cube", "cube-third", "dirty-a", "dirty-b"];
         let (full, third) = self.cube.layouts();
@@ -2164,13 +2165,16 @@ impl Config {
                 ));
             }
         } else if !START_SCREENS.contains(&start) {
-            return Err("ui.start_screen は status / photo / room / aircraft / agents / daidai / cube / cube-third / dirty-a / dirty-b".into());
+            return Err("ui.start_screen は status / photo / room / aircraft / agents / daidai / printer / cube / cube-third / dirty-a / dirty-b".into());
         }
         if self.ui.start_screen == "agents" && !self.agents.enabled {
             return Err("ui.start_screen = agents には agents.enabled = true が必要".into());
         }
         if self.ui.start_screen == "daidai" && !self.daidai.enabled {
             return Err("ui.start_screen = daidai には daidai.enabled = true が必要".into());
+        }
+        if self.ui.start_screen == "printer" && !self.printer.enabled {
+            return Err("ui.start_screen = printer には printer.enabled = true が必要".into());
         }
         const REFRESH_SCREENS: [&str; 4] = ["status", "photo", "room", "aircraft"];
         if let Some(id) = self
@@ -2220,7 +2224,7 @@ impl Config {
                 && !GL_SCREENS.contains(&st.screen.as_str())
         }) {
             return Err(format!(
-                "rotation.steps に未知の画面 {:?}(status / photo / room / aircraft / agents / daidai / cube / cube-third / dirty-a / dirty-b)",
+                "rotation.steps に未知の画面 {:?}(status / photo / room / aircraft / agents / daidai / printer / cube / cube-third / dirty-a / dirty-b)",
                 st.screen
             ));
         }
@@ -2373,6 +2377,29 @@ mod tests {
         assert!(Config::parse(&format!("{start}{on}")).is_ok());
         let rot = "[rotation]\nenabled = true\nsteps = [{ screen = \"daidai\", secs = 30, skip_if_empty = true }]\n";
         assert!(Config::parse(rot).is_ok());
+    }
+
+    /// `printer` は起動時の画面と巡回の手順に書ける。画面が無効なら起動時の画面には選べない(daidai と同じ)。
+    #[test]
+    fn printer_screen_id_is_valid_for_start_screen_and_rotation_only_when_enabled() {
+        let start = "[ui]\nstart_screen = \"printer\"\n";
+        let on = "[printer]\nenabled = true\nhost = \"192.0.2.10\"\n";
+        let e = Config::parse(start).unwrap_err();
+        assert!(e.contains("printer.enabled"), "{e}");
+        assert!(Config::parse(&format!("{start}{on}")).is_ok());
+        // 有効でも host が無ければ、[printer] の検査で止まる
+        assert!(Config::parse(&format!("{start}[printer]\nenabled = true\n")).is_err());
+        let rot = "[rotation]\nenabled = true\nsteps = [{ screen = \"printer\", secs = 20, skip_if_empty = true }]\n";
+        assert!(
+            Config::parse(rot).is_ok(),
+            "巡回の手順は、無効でも書ける(登録が無ければ飛ばす)"
+        );
+        assert!(Config::parse(&format!("{rot}{on}")).is_ok());
+        // 管理ページの対象(焼き付き対策の画面)には足さない
+        assert!(Config::parse("[ui]\nrefresh_screens = [\"printer\"]\n").is_err());
+        // 画面 id の案内に printer が入る
+        let e = Config::parse("[ui]\nstart_screen = \"x\"\n").unwrap_err();
+        assert!(e.contains("printer"), "{e}");
     }
 
     #[test]
