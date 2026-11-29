@@ -161,44 +161,29 @@ mod tests {
 
     const FAMILY: &str = "Noto Sans CJK JP";
 
-    /// 幅 `max_w` に収まる「W」の数(1 文字ずつ測る素朴な探索)。
-    fn fit(t: &mut TextEngine, text: &str, size: f32, max_w: f32) -> usize {
-        let chars: Vec<char> = text.chars().collect();
-        let mut n = 0;
-        while n < chars.len() {
-            let s: String = chars[..n + 1].iter().collect::<String>() + "…";
-            if t.measure(&s, size) > max_w {
-                break;
-            }
-            n += 1;
-        }
-        n
-    }
-
-    /// 通常の太さで覚えた結果が、`with_weight(700)` にした後に使い回されない(太字は広いので、
-    /// 通常の結果のままだと指定の幅を超える)。
+    /// 同じキーなら覚えた結果を返し(`compute` を呼ばない)、字の太さが変わると別のキーとして再計算する
+    /// (フォントの字幅に依存しない: `compute` の呼び出し回数と戻り値で確かめる)。
     #[test]
-    fn cached_cut_does_not_reuse_a_result_across_weights() {
-        let (text, size) = ("W".repeat(40), 30.0);
-        let mut normal = TextEngine::new(FAMILY);
-        let w700 = TextEngine::new(FAMILY)
-            .with_weight(700)
-            .measure("WWWWWWWWWW", size);
-        let w400 = normal.measure("WWWWWWWWWW", size);
-        assert!(w700 > w400 + 1.0, "太字の W は広い前提 {w700} {w400}");
-        // 通常の太さでちょうど「W」8 個と「…」が入る幅(太字ではそれより少ない)
-        let max_w = normal.measure(&format!("{}…", "W".repeat(8)), size) + 0.5;
-        // 新しい太字の結果(基準)
-        let mut fresh = TextEngine::new(FAMILY).with_weight(700);
-        let want = fresh.cached_cut(1, &text, size, max_w, |t| fit(t, &text, size, max_w));
-        // 通常で覚えてから太字に切り替える
-        let regular = normal.cached_cut(1, &text, size, max_w, |t| fit(t, &text, size, max_w));
-        assert!(regular > want, "通常のほうが多く入る {regular} {want}");
-        let mut engine = normal.with_weight(700);
-        let got = engine.cached_cut(1, &text, size, max_w, |t| fit(t, &text, size, max_w));
-        assert_eq!(got, want);
-        let s: String = text.chars().take(got).collect::<String>() + "…";
-        assert!(engine.measure(&s, size) <= max_w);
+    fn cached_cut_hits_on_the_same_key_and_recomputes_when_the_weight_changes() {
+        let calls = std::cell::Cell::new(0);
+        let cut = |t: &mut TextEngine, ret: usize| {
+            t.cached_cut(1, "WWWW", 30.0, 120.0, |_| {
+                calls.set(calls.get() + 1);
+                ret
+            })
+        };
+        let mut t = TextEngine::new(FAMILY);
+        assert_eq!(cut(&mut t, 7), 7);
+        assert_eq!(calls.get(), 1);
+        // 同じキー: 覚えた 7 を返し、compute は呼ばれない(別の値を返す compute でも 7 のまま)
+        assert_eq!(cut(&mut t, 9), 7);
+        assert_eq!(calls.get(), 1);
+        // 太さを変えると別のキー: 再計算して新しい値になる
+        let mut bold = t.with_weight(700);
+        assert_eq!(cut(&mut bold, 3), 3);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(cut(&mut bold, 5), 3, "太字の結果も覚える");
+        assert_eq!(calls.get(), 2);
     }
 
     /// 上限を超えても全部は捨てず、古いものから 1 件ずつ追い出す(新しいものは覚えたまま)。

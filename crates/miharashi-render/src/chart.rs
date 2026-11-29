@@ -66,7 +66,8 @@ pub fn line_chart_ex(
         .fold(0.0, f32::max);
     let max = scale.resolve(peak);
     let legend: Vec<(&str, [u8; 4])> = series.iter().map(|s| (s.name, s.color)).collect();
-    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, (0.0, max), unit);
+    // 既存の画面の絵は変えない(目盛りのラベルは間引かず、全部描く)
+    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, (0.0, max), unit, false);
     if series.iter().all(|s| s.data.len() < 2) {
         no_data(c, t, (px, py, pw, ph));
     }
@@ -100,7 +101,8 @@ impl Scale {
 
 type Rect = (f32, f32, f32, f32);
 
-/// 枠・題名・凡例・縦軸の目盛りを描き、プロット領域(x, y, 幅, 高さ)を返す。
+/// 枠・題名・凡例・縦軸の目盛りを描き、プロット領域(x, y, 幅, 高さ)を返す。`thin_labels` が真なら、
+/// 重なる目盛りのラベルを間引く(`visible_labels`)。偽なら全部描く。
 #[allow(clippy::too_many_arguments)]
 fn frame(
     c: &mut Canvas,
@@ -110,6 +112,7 @@ fn frame(
     legend: &[(&str, [u8; 4])],
     (lo, max): (f32, f32),
     unit: &str,
+    thin_labels: bool,
 ) -> Rect {
     c.fill_rect(x, y, w, h, rgba(16, 24, 36, 255));
     c.stroke_rect(x, y, w, h, 1.0, rgba(60, 80, 105, 255));
@@ -137,12 +140,12 @@ fn frame(
 
     let (px, py, pw, ph) = (x + 84.0, y + 56.0, w - 108.0, h - 80.0);
     let ticks = tick_lines(lo, max, py, ph);
-    // 目盛りの線はすべて引く。ラベルだけ、重なるものを間引く
+    // 目盛りの線はすべて引く。ラベルは、`thin_labels` のときだけ重なるものを間引く
     for &(_, gy) in &ticks {
         c.hline(px, gy, pw, rgba(50, 66, 86, 255));
     }
     let small = max < 10.0;
-    for i in visible_labels(&ticks) {
+    for i in labels_to_draw(&ticks, thin_labels) {
         let (v, gy) = ticks[i];
         let label = if small {
             format!("{v:.1}{unit}")
@@ -177,6 +180,15 @@ fn tick_lines(lo: f32, max: f32, py: f32, ph: f32) -> Vec<(f32, f32)> {
         .into_iter()
         .map(|v| (v, py + ph * (1.0 - (v - lo) / (max - lo))))
         .collect()
+}
+
+/// ラベルを描く目盛りの番号。`thin` が偽なら全部、真なら `visible_labels` で間引く。
+fn labels_to_draw(ticks: &[(f32, f32)], thin: bool) -> Vec<usize> {
+    if thin {
+        visible_labels(ticks)
+    } else {
+        (0..ticks.len()).collect()
+    }
 }
 
 /// ラベルを描く目盛りの番号(昇順)。`ticks` は (値, 線の y) で下から上へ並ぶ。線の座標はそのままで、
@@ -294,7 +306,8 @@ pub fn timed_chart(
         .fold(0.0, f32::min);
     let lo = axis_lo(lowest, max);
     let legend: Vec<(&str, [u8; 4])> = series.iter().map(|s| (s.name, s.color)).collect();
-    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, (lo, max), unit);
+    // プリンタの温度グラフは背が低くなるので、重なる目盛りのラベルを間引く
+    let (px, py, pw, ph) = frame(c, t, (x, y, w, h), title, &legend, (lo, max), unit, true);
     if runs.iter().flatten().all(|r| r.len() < 2) {
         no_data(c, t, (px, py, pw, ph));
     }
@@ -556,6 +569,43 @@ mod tests {
         // 十分に広ければ全部残す
         let tall = tick_lines(0.0, 60.0, 0.0, 400.0);
         assert_eq!(visible_labels(&tall), [0, 1, 2, 3, 4]);
+    }
+
+    /// `line_chart_ex`(状況画面など)は、背が低くても目盛りのラベルを全部描く(間引くのは温度グラフだけ)。
+    #[test]
+    fn line_chart_ex_draws_every_tick_label_even_when_short() {
+        assert_eq!(labels_to_draw(&[(0.0, 0.0); 5], false), [0, 1, 2, 3, 4]);
+        let mut t = TextEngine::new("Noto Sans CJK JP");
+        let bg = [16u8, 24, 36, 255];
+        // 間引かれる高さ(間隔 = ph / 4 が 20 未満)で、隣のラベルの矩形と重ならない(間隔 18 以上)範囲
+        for ph in [76.0f32, 77.0, 79.0] {
+            let (w, h) = (500.0, ph + 80.0);
+            let mut c = Canvas::new(w as u32, h as u32);
+            c.clear(rgba(0, 0, 0, 255));
+            line_chart_ex(
+                &mut c,
+                &mut t,
+                0.0,
+                0.0,
+                w,
+                h,
+                "T",
+                &[],
+                Scale::Fixed(100.0),
+                "%",
+            );
+            let (py, ph) = (56.0, h - 80.0);
+            for i in 0..=4 {
+                let gy = py + ph * (1.0 - i as f32 / 4.0);
+                let top = (gy - LABEL_DY).max(0.0);
+                // 文字の置かれる左の余白(プロットの手前)に、背景と違う画素がある
+                let drawn = (10..76).any(|x| {
+                    (top as u32..(top + LABEL_SIZE) as u32)
+                        .any(|yy| px(&c, x as f32, yy as f32) != bg)
+                });
+                assert!(drawn, "ph={ph}: {} 番目のラベルが描かれる", i);
+            }
+        }
     }
 
     /// プリンタの `Auto { min: 60 }` で -50°C の線は、底辺(-60)より上に描かれる。固定の軸の外の値は
