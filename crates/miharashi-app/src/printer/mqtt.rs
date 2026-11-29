@@ -331,24 +331,29 @@ impl Framer {
         Ok(n)
     }
 
-    /// `bytes` を全部受け取り、そろったパケットを順に返す(1 回の読み取りに上限ちょうどのパケットと次の
-    /// パケットが続いていても、溜まる量は上限を超えない)。
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Packet>, LinkError> {
-        let mut packets = Vec::new();
+    /// `bytes` を全部受け取り、そろったパケットを 1 つずつ `on_packet` に渡す(1 回の読み取りに上限ちょうどの
+    /// パケットと次のパケットが続いていても、溜まる量は上限を超えない)。不正なヘッダ・満杯に達した時点で
+    /// `Err` を返すが、それまでに取り出せた正常なパケットは渡し済み(同じ読み取りの正常分を捨てない)。
+    pub fn feed(
+        &mut self,
+        bytes: &[u8],
+        mut on_packet: impl FnMut(Packet),
+    ) -> Result<(), LinkError> {
         let mut rest = bytes;
         while !rest.is_empty() {
             let n = self.push(rest)?;
             rest = rest.get(n..).unwrap_or(&[]);
-            let before = packets.len();
+            let mut taken = false;
             while let Some(p) = self.next_packet()? {
-                packets.push(p);
+                taken = true;
+                on_packet(p);
             }
             // 受け取れず、取り出せるものも無い(溜めたものが有効なパケットになりえない)
-            if n == 0 && packets.len() == before {
+            if n == 0 && !taken {
                 return Err(LinkError::Mqtt);
             }
         }
-        Ok(packets)
+        Ok(())
     }
 
     /// 1 パケットそろっていれば取り出す。足りなければ `None`。
@@ -774,9 +779,38 @@ mod tests {
     fn feed_all(f: &mut Framer, bytes: &[u8], step: usize) -> Vec<Packet> {
         let mut out = Vec::new();
         for chunk in bytes.chunks(step) {
-            out.extend(f.feed(chunk).unwrap());
+            f.feed(chunk, |p| out.push(p)).unwrap();
         }
         out
+    }
+
+    /// 取り出せたパケットと、`feed` の結果(エラーでも、それまでの正常なパケットは渡されている)。
+    fn feed_collect(f: &mut Framer, bytes: &[u8]) -> (Vec<Packet>, Result<(), LinkError>) {
+        let mut out = Vec::new();
+        let r = f.feed(bytes, |p| out.push(p));
+        (out, r)
+    }
+
+    #[test]
+    fn feed_hands_over_the_good_packets_before_an_invalid_header() {
+        let a = publish_qos0("topic/a", b"hello").unwrap();
+        let b = pingreq();
+        // 正常なパケット 2 つのあとに、不正なヘッダ(種類 15)が同じ読み取りで続く
+        let mut stream = a.clone();
+        stream.extend_from_slice(&b);
+        stream.extend_from_slice(&[0xF0, 0x00]);
+        let (got, r) = feed_collect(&mut Framer::new(), &stream);
+        assert_eq!(r, Err(LinkError::Mqtt));
+        assert_eq!(
+            got.iter().map(|p| p.kind()).collect::<Vec<_>>(),
+            [3, 12],
+            "正常な 2 つは渡し済み"
+        );
+        // 長さの符号化が 5 バイト以上の不正も同じ
+        let mut stream = a.clone();
+        stream.extend_from_slice(&[0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]);
+        let (got, r) = feed_collect(&mut Framer::new(), &stream);
+        assert_eq!((got.len(), r), (1, Err(LinkError::Mqtt)));
     }
 
     #[test]
@@ -871,7 +905,8 @@ mod tests {
         assert_eq!(f.push(&stream[n..]), Ok(stream.len() - n));
         assert_eq!(f.next_packet().unwrap().map(|p| p.first), Some(0xC0));
         // `feed` は同じことを 1 回の呼び出しでする(1 回の読み取りが上限のパケット 2 つ以上でも)
-        let got = Framer::new().feed(&stream).unwrap();
+        let (got, r) = feed_collect(&mut Framer::new(), &stream);
+        assert_eq!(r, Ok(()));
         assert_eq!(
             got.iter().map(|p| p.first).collect::<Vec<_>>(),
             [0x30, 0xC0]
@@ -879,16 +914,21 @@ mod tests {
         let mut two = ok.clone();
         two.extend_from_slice(&ok);
         let mut f = Framer::new();
-        assert_eq!(f.feed(&two).unwrap().len(), 2);
+        let (got, r) = feed_collect(&mut f, &two);
+        assert_eq!((got.len(), r), (2, Ok(())));
         assert_eq!(f.buffered(), 0);
         // 上限ちょうどのあとに続くバイトが不正ならエラー
         let mut bad = ok.clone();
         bad.extend_from_slice(&[0xF0, 0x00]);
-        assert_eq!(Framer::new().feed(&bad), Err(LinkError::Mqtt));
+        let (got, r) = feed_collect(&mut Framer::new(), &bad);
+        assert_eq!(r, Err(LinkError::Mqtt));
+        // 不正に達するまでに取り出せた正常なパケットは、捨てずに渡している
+        assert_eq!(got.len(), 1);
+        assert_eq!(got.first().map(|p| p.body.len()), Some(MAX_PACKET_BYTES));
         // 満杯のまま(取り出していない)足そうとしたらエラー。空の追加は何も受け取らない
         let mut f = Framer::new();
         f.push(&vec![0u8; FRAMER_CAPACITY]).unwrap();
-        assert_eq!(f.feed(&[1]), Err(LinkError::Mqtt));
+        assert_eq!(feed_collect(&mut f, &[1]), (vec![], Err(LinkError::Mqtt)));
         assert_eq!(f.push(&[]), Ok(0));
     }
 

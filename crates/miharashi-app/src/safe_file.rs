@@ -159,17 +159,6 @@ mod tests {
             read_bounded(&[2u8; 101][..], 100).unwrap_err(),
             SafeFileError::TooLarge
         );
-        // `limit + 1` があふれる上限は、上限なしで読まずにエラー(入力は読まない)
-        struct Never;
-        impl Read for Never {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                panic!("上限があふれるときは読まない");
-            }
-        }
-        assert_eq!(
-            read_bounded(Never, usize::MAX).unwrap_err(),
-            SafeFileError::TooLarge
-        );
         assert_eq!(
             read_bounded(&[1u8; 11][..], 10).unwrap_err(),
             SafeFileError::TooLarge
@@ -194,5 +183,22 @@ mod tests {
             SafeFileError::TooLarge
         );
         assert!(e.0 <= 8192 + 101, "読みすぎ: {}", e.0);
+    }
+
+    /// `limit + 1` があふれる上限は、上限なしで読まずにエラー(入力は読まない)。`usize::MAX + 1` が
+    /// `u64` からあふれるのは、`usize` が 64 ビットのときだけ。
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn read_bounded_with_an_overflowing_limit_does_not_read() {
+        struct Never;
+        impl Read for Never {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("上限があふれるときは読まない");
+            }
+        }
+        assert_eq!(
+            read_bounded(Never, usize::MAX).unwrap_err(),
+            SafeFileError::TooLarge
+        );
     }
 }
