@@ -701,7 +701,15 @@ impl Screen for PrinterScreen {
     }
 
     fn set_gl_ok(&mut self, ok: bool) {
+        if self.gl_ok == ok {
+            return;
+        }
         self.gl_ok = ok;
+        // GL の可否は候補(3D だけのモデルを出せるか)を変える。次の `observe` を待つと、実行ループでは
+        // キー入力が tick より先なので、`page()`・ラベル・`5` キーに古い候補が残る。`observe` と同じに整える
+        self.cands = self.candidates();
+        self.choice.settle(&self.cands);
+        self.rebuild_now();
     }
 
     /// CPU の経路: 完成画面を描く(3D は出さない。サムネイルか元の案 2)。
@@ -1814,6 +1822,52 @@ mod tests {
         s.set_gl_ok(true);
         cycle(&mut s, &w, t0);
         assert_eq!(s.cands, [CenterMode::Model, CenterMode::Plain]);
+    }
+
+    /// GL の失敗の通知(`set_gl_ok(false)`)は、次の `observe` を待たずに候補・`5` キー・ラベル・`page()` に効く
+    /// (実行ループはキー入力が tick より先)。GL が戻れば、すぐ候補が戻る。
+    #[test]
+    fn a_gl_change_updates_the_candidates_before_the_next_observe() {
+        let t0 = Instant::now();
+        let w = printing_world(t0, "a.gcode", 1);
+        // 3D だけ(サムネイルなし): GL が失敗すると、直後から MODEL ではない
+        let (mut s, h) = linked_screen(t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(None, true)));
+        cycle(&mut s, &w, t0);
+        assert_eq!(s.page(), Some("MODEL"));
+        assert_eq!(s.key_labels().select, Some("切替"));
+        s.set_gl_ok(false);
+        assert_eq!(s.cands, [CenterMode::Plain]);
+        assert_eq!(s.page(), Some("PLAIN"));
+        assert_eq!(s.key_labels().select, None);
+        assert_eq!(select(&mut s, t0), Outcome::Ignored);
+        assert_eq!(s.page(), Some("PLAIN"));
+        // 描く前にも、ラベルと値が作り直される(次の tick で MODEL の絵に戻らない)
+        cycle(&mut s, &w, t0);
+        assert_eq!(s.page(), Some("PLAIN"));
+        // GL が戻れば、すぐ候補に戻る
+        s.set_gl_ok(true);
+        assert_eq!(s.cands, [CenterMode::Model, CenterMode::Plain]);
+        assert_eq!(s.page(), Some("MODEL"));
+        assert_eq!(s.key_labels().select, Some("切替"));
+        // 手で MODEL を選んでいても、候補から消えれば Plain へ移る
+        assert_eq!(select(&mut s, t0), Outcome::Consumed);
+        assert_eq!(s.page(), Some("PLAIN"));
+        assert_eq!(select(&mut s, t0), Outcome::Consumed);
+        assert_eq!(s.page(), Some("MODEL"));
+        s.set_gl_ok(false);
+        assert_eq!(s.page(), Some("PLAIN"));
+        assert_key_labels_match_actions(&mut s, t0);
+        // 同じ値を渡しても何も変わらない(手の選択を壊さない)
+        let (mut s, h) = linked_screen(t0);
+        cycle(&mut s, &w, t0);
+        h.deliver(Some(model_3d(Some([10, 200, 30]), true)));
+        cycle(&mut s, &w, t0);
+        assert_eq!(select(&mut s, t0), Outcome::Consumed);
+        assert_eq!(s.page(), Some("PLAIN"));
+        s.set_gl_ok(true);
+        assert_eq!(s.page(), Some("PLAIN"));
     }
 
     /// 下地: サムネイルがあれば中央の枠にサムネイルが出る(Gl を返すときも、CPU の `render` でも)。

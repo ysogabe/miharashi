@@ -7,8 +7,10 @@
 //! - ファイル名は `job.filename` の最後の要素だけを使い、文字の規則に合うものだけを探す(`candidate_names`)。
 //!   `model_dir` の直下だけを見て、`safe_file::open_regular_nofollow`(リンクをたどらない・FIFO で止まらない)で開く。
 //!   報告された名前が `.gcode` でも `.gcode` そのものは開かず、`.gcode.3mf` → `.3mf` を探す
-//! - ファイルの大きさ 200 MiB は最初の `fstat` の値で見て、読み取りの範囲もその大きさに固定する(`Window`。同じ FD に
-//!   あとから追記されても、固定した範囲の外は読まない)
+//! - ファイルの大きさ 200 MiB は最初の `fstat` の値で見て、その大きさだけを同じ FD から**1 回で**メモリに読む
+//!   (`snapshot`。確保は大きさちょうど。途中で大きさが変わっていたら拒否)。以後の EOCD・中央ディレクトリの検査も
+//!   zip crate への入力(`Cursor<&[u8]>`)も、そのバイト列だけを使う。ファイルはその後読まないので、同じ inode への
+//!   書き込みで検査と読み取りの間がずれない
 //! - ZIP の項目の数 1 万: 末尾の EOCD を自分で検証して(コメントの長さがファイルの末尾に一致・ディスク番号 0・ZIP64
 //!   なし・中央ディレクトリが EOCD の直前に収まる)、中央ディレクトリの実際のレコードを数えて件数と一致させる。
 //!   検証した 1 つのディレクトリだけを zip crate に読ませ、開いたあとに開始位置と件数をもう一度突き合わせ、
@@ -16,7 +18,8 @@
 //! - 読むのは無圧縮と deflate だけ。暗号化は読まない。展開後の大きさは**実際に読んだバイト**で数える
 //!   (XML の項目 1 つ 64 MiB・合計 256 MiB、PNG 8 MiB。ZIP の見出しの `size` は信用しない)
 //! - XML は DOM を作らず、quick-xml のイベントを 1 つずつ読む(`parse_model`)。DOCTYPE は拒否し、深さ・要素の数・
-//!   属性の数(1 つの要素と全体)・読む属性値の長さ・頂点・参照の数を読みながら制限する。`transform` は 12 個と
+//!   属性の数(1 つの要素と全体)・読む属性値の長さ(組み込みの実体と数値文字参照を解決する前と後)・頂点・参照の数を
+//!   読みながら制限する。`transform` は 12 個と
 //!   余分の有無だけ読む。`.model` は 1 つずつ読んで、頂点と三角形だけを残す
 //! - 参照を展開したあとの三角形は 30 万まで。三角形ごとに必要な頂点だけを変換する(未使用の頂点は触らない)。
 //!   components の深さは 4 まで、循環は拒否。頂点の番号の範囲外・非有限の座標や行列も拒否
@@ -33,8 +36,9 @@ use crate::safe_file::{self, SafeFileError};
 use miharashi_render::Pixmap;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -409,7 +413,8 @@ pub fn load_model(
         .into_data()
 }
 
-/// ZIP の本体。`size` は読み手の大きさ(最初の `fstat` の値)。読むのはその範囲だけ。
+/// ZIP の本体。`size` は読み手の大きさ(最初の `fstat` の値)。ファイルはここで 1 回だけ読み(`snapshot`)、
+/// 以後の検査も zip crate への入力も、そのメモリ上のバイト列だけを使う。
 pub fn load_archive<R: Read + Seek>(
     reader: R,
     size: u64,
@@ -418,28 +423,61 @@ pub fn load_archive<R: Read + Seek>(
     load_archive_with(reader, size, limits, &|| false)
 }
 
-/// ZIP の本体。`size` は読み手の大きさ(最初の `fstat` の値)。読むのはその範囲だけ。`cancel` が真になれば途中でやめる。
+/// `load_archive` に打ち切りの印を渡す版。`cancel` が真になれば途中でやめる。
 pub fn load_archive_with<R: Read + Seek>(
     reader: R,
     size: u64,
     limits: &Limits,
     cancel: Cancel<'_>,
 ) -> Result<Loaded, OpenError> {
+    let bytes = snapshot(reader, size, limits)?;
+    // 読み終えたら、ファイルは二度と読まない(同じ inode への書き込みは、ここから先に見えない)
+    load_bytes(&bytes, limits, cancel)
+}
+
+/// 同じ FD から、最初の `fstat` の大きさ `size` だけを 1 回でメモリに読む。上限を超えるなら読まずに `TooLarge`。
+/// 確保は `size` ちょうど(伸ばしながら読まない。ピークは `size` の 1 本分)。途中で大きさが変わっていたら
+/// (短い・もう 1 バイト読める)`BrokenZip`。
+fn snapshot<R: Read + Seek>(
+    mut reader: R,
+    size: u64,
+    limits: &Limits,
+) -> Result<Vec<u8>, OpenError> {
     if size > limits.file_bytes {
         return Err(OpenError::TooLarge);
     }
-    // 最初の `fstat` の大きさより後ろは、あとから追記されても見えない
-    // バッファは窓の外側: 窓が範囲を切るので、バッファが先の追記を取り込んでも見えない
-    let mut window = BufReader::new(Window::new(reader, size));
-    let dir = scan_directory(&mut window, size, limits)?;
-    window
+    let len = usize::try_from(size).map_err(|_| OpenError::TooLarge)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| OpenError::TooLarge)?;
+    reader
         .seek(SeekFrom::Start(0))
         .map_err(|_| OpenError::BrokenZip)?;
+    let got = (&mut reader)
+        .take(size)
+        .read_to_end(&mut bytes)
+        .map_err(|_| OpenError::BrokenZip)?;
+    if got != len {
+        return Err(OpenError::BrokenZip);
+    }
+    // もう 1 バイト読めるなら、読んでいる間に大きくなった
+    let mut probe = [0u8; 1];
+    match reader.read(&mut probe) {
+        Ok(0) => Ok(bytes),
+        _ => Err(OpenError::BrokenZip),
+    }
+}
+
+/// メモリ上の ZIP を読む。EOCD・中央ディレクトリの検査も、zip crate の入力も、この `bytes` だけ。
+fn load_bytes(bytes: &[u8], limits: &Limits, cancel: Cancel<'_>) -> Result<Loaded, OpenError> {
+    let dir = scan_directory(bytes, limits)?;
     // 検証した EOCD の直前に収まるディレクトリだけを読ませる(`Known(0)`: 先頭からの位置のまま、ほかの候補を探さない)
     let config = Config {
         archive_offset: ArchiveOffset::Known(0),
     };
-    let mut archive = ZipArchive::with_config(config, window).map_err(|_| OpenError::BrokenZip)?;
+    let mut archive =
+        ZipArchive::with_config(config, Cursor::new(bytes)).map_err(|_| OpenError::BrokenZip)?;
     // ライブラリが採用したディレクトリが、検証したものと同じか
     if archive.central_directory_start() != dir.cd_offset || archive.len() != dir.count {
         return Err(OpenError::BrokenZip);
@@ -462,57 +500,6 @@ pub fn load_archive_with<R: Read + Seek>(
     Ok(Loaded { mesh, thumbnail })
 }
 
-/// 最初の `fstat` の大きさ `len` までしか読ませない読み手。`len` より後ろは終わりとして扱う。
-/// 内側の位置は、必要なときだけ動かす(`BufReader` のバッファを無駄に捨てない)。
-struct Window<R> {
-    inner: R,
-    len: u64,
-    pos: u64,
-    inner_pos: Option<u64>,
-}
-
-impl<R: Read + Seek> Window<R> {
-    fn new(inner: R, len: u64) -> Self {
-        Self {
-            inner,
-            len,
-            pos: 0,
-            inner_pos: None,
-        }
-    }
-}
-
-impl<R: Read + Seek> Read for Window<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.len.saturating_sub(self.pos);
-        let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
-        if n == 0 {
-            return Ok(0);
-        }
-        if self.inner_pos != Some(self.pos) {
-            self.inner_pos = None;
-            self.inner.seek(SeekFrom::Start(self.pos))?;
-        }
-        let got = self.inner.read(&mut buf[..n])?;
-        self.pos += got as u64;
-        self.inner_pos = Some(self.pos);
-        Ok(got)
-    }
-}
-
-impl<R: Read + Seek> Seek for Window<R> {
-    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "範囲外の位置");
-        let next = match to {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => self.len.checked_add_signed(d),
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
-        };
-        self.pos = next.ok_or_else(bad)?;
-        Ok(self.pos)
-    }
-}
-
 /// 検証した ZIP のディレクトリ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Directory {
@@ -531,22 +518,13 @@ struct Directory {
 /// - ディスク番号は 0、このディスクの件数と全体の件数は同じ
 /// - 中央ディレクトリは `cd_offset + cd_size == EOCD の位置` に収まり、その中に `PK\x01\x02` のレコードが
 ///   件数ぶん並んで、最後がちょうどディレクトリの終わりに届く
-fn scan_directory<R: Read + Seek>(
-    reader: &mut R,
-    size: u64,
-    limits: &Limits,
-) -> Result<Directory, OpenError> {
+fn scan_directory(bytes: &[u8], limits: &Limits) -> Result<Directory, OpenError> {
     const EOCD: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     const ZIP64_LOCATOR: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
     const CENTRAL: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
-    let broken = |_| OpenError::BrokenZip;
     // EOCD は 22 バイト + 末尾のコメント(最大 65535 バイト)。locator(20 バイト)も含める
-    let tail_len = size.min(22 + 65_535 + 20);
-    let tail_len_usize = usize::try_from(tail_len).map_err(|_| OpenError::BrokenZip)?;
-    let tail_start = size - tail_len;
-    reader.seek(SeekFrom::Start(tail_start)).map_err(broken)?;
-    let mut tail = vec![0u8; tail_len_usize];
-    reader.read_exact(&mut tail).map_err(broken)?;
+    let tail_start = bytes.len().saturating_sub(22 + 65_535 + 20);
+    let tail = bytes.get(tail_start..).ok_or(OpenError::BrokenZip)?;
     let pos = tail
         .windows(4)
         .rposition(|w| w == EOCD)
@@ -585,27 +563,25 @@ fn scan_directory<R: Read + Seek>(
     if disk != 0 || cd_disk != 0 || on_disk != total {
         return Err(OpenError::BrokenZip);
     }
-    let eocd_pos = tail_start + pos as u64;
-    let (cd_offset, cd_size) = (u64::from(cd_offset), u64::from(cd_size));
-    let cd_end = cd_offset + cd_size;
+    let eocd_pos = tail_start + pos;
+    let (cd_offset, cd_size) = (cd_offset as usize, cd_size as usize);
+    let cd_end = cd_offset.checked_add(cd_size).ok_or(OpenError::BrokenZip)?;
     if cd_end != eocd_pos {
         return Err(OpenError::BrokenZip);
     }
     // 中央ディレクトリの実際のレコードを数える(各レコードの先頭を見て、名前・拡張・コメントの長さの分だけ進む)
     let mut at = cd_offset;
     for _ in 0..total {
-        let mut head = [0u8; 46];
         if at + 46 > cd_end {
             return Err(OpenError::BrokenZip);
         }
-        reader.seek(SeekFrom::Start(at)).map_err(broken)?;
-        reader.read_exact(&mut head).map_err(broken)?;
+        let head = bytes.get(at..at + 46).ok_or(OpenError::BrokenZip)?;
         if head[..4] != CENTRAL {
             return Err(OpenError::BrokenZip);
         }
-        let var = u64::from(u16::from_le_bytes([head[28], head[29]]))
-            + u64::from(u16::from_le_bytes([head[30], head[31]]))
-            + u64::from(u16::from_le_bytes([head[32], head[33]]));
+        let var = usize::from(u16::from_le_bytes([head[28], head[29]]))
+            + usize::from(u16::from_le_bytes([head[30], head[31]]))
+            + usize::from(u16::from_le_bytes([head[32], head[33]]));
         at += 46 + var;
         if at > cd_end {
             return Err(OpenError::BrokenZip);
@@ -616,7 +592,7 @@ fn scan_directory<R: Read + Seek>(
     }
     Ok(Directory {
         count: usize::from(total),
-        cd_offset,
+        cd_offset: cd_offset as u64,
     })
 }
 
@@ -906,6 +882,8 @@ struct ParsedModel {
 /// XML を読む時間・確保を、ファイルの大きさとは別に抑える。
 #[derive(Default)]
 struct Budget {
+    /// 読んだイベントの全部(要素・文字列・注釈など。打ち切りの確認の間隔を数える)
+    events: u64,
     /// 読んだ要素(開始タグと空要素)
     elements: u64,
     /// 読んだ属性
@@ -981,13 +959,15 @@ struct ModelParser<'l> {
 
 /// 属性値を、読みたい名前(最後の要素名・`p:` などの接頭辞は除いた名前)ごとに集める。数える・重複を見るのは
 /// この中だけ(quick-xml の重複の検査は属性の数の二乗の時間なので切って、数は上限で止める)。
+/// 読む属性の値は、生の長さを見てから、組み込みの実体(`&amp;` など)と数値文字参照だけを解決し(ほかの実体は
+/// 拒否)、解決したあとの長さにも上限を掛ける。
 fn pick_attrs<'e, const N: usize>(
     e: &'e BytesStart<'_>,
     names: [&str; N],
     limits: &Limits,
     budget: &mut Budget,
-) -> Result<[Option<&'e str>; N], MeshError> {
-    let mut found: [Option<&'e str>; N] = [None; N];
+) -> Result<[Option<Cow<'e, str>>; N], MeshError> {
+    let mut found: [Option<Cow<'e, str>>; N] = std::array::from_fn(|_| None);
     let mut count = 0usize;
     let mut attrs = e.attributes();
     attrs.with_checks(false);
@@ -1002,9 +982,13 @@ fn pick_attrs<'e, const N: usize>(
         let Some(i) = names.iter().position(|n| *n == key.as_ref()) else {
             continue;
         };
-        let std::borrow::Cow::Borrowed(value) = a.value else {
+        let Cow::Borrowed(raw) = a.value else {
             return Err(MeshError::Xml);
         };
+        if raw.len() > limits.xml_attr_bytes {
+            return Err(MeshError::Xml);
+        }
+        let value = quick_xml::escape::unescape(raw).map_err(|_| MeshError::Xml)?;
         if value.len() > limits.xml_attr_bytes {
             return Err(MeshError::Xml);
         }
@@ -1078,9 +1062,6 @@ impl ModelParser<'_> {
         if self.budget.elements > u64::from(self.limits.xml_nodes) {
             return Err(MeshError::Xml);
         }
-        if self.budget.elements.is_multiple_of(u64::from(CANCEL_EVERY)) && (self.cancel)() {
-            return Err(MeshError::Cancelled);
-        }
         if self.stack.len() >= self.limits.xml_depth {
             return Err(MeshError::Xml);
         }
@@ -1097,7 +1078,11 @@ impl ModelParser<'_> {
                 if self.budget.vertices > self.limits.vertices {
                     return Err(MeshError::TooMany);
                 }
-                let v = [f32_of(x)?, f32_of(y)?, f32_of(z)?];
+                let v = [
+                    f32_of(x.as_deref())?,
+                    f32_of(y.as_deref())?,
+                    f32_of(z.as_deref())?,
+                ];
                 if let Some(o) = self.obj.as_mut() {
                     o.mesh.pos.push(v);
                 }
@@ -1108,7 +1093,11 @@ impl ModelParser<'_> {
                 if self.budget.triangles > self.limits.triangles {
                     return Err(MeshError::TooMany);
                 }
-                let t = [u32_of(v1)?, u32_of(v2)?, u32_of(v3)?];
+                let t = [
+                    u32_of(v1.as_deref())?,
+                    u32_of(v2.as_deref())?,
+                    u32_of(v3.as_deref())?,
+                ];
                 if let Some(o) = self.obj.as_mut() {
                     o.mesh.tris.push(t);
                 }
@@ -1118,9 +1107,9 @@ impl ModelParser<'_> {
                     pick_attrs(e, ["objectid", "path", "transform"], limits, budget)?;
                 self.take_ref()?;
                 let c = Component {
-                    id: u32_of(id)?,
-                    path: path_of(path)?,
-                    tf: transform_of(tf)?,
+                    id: u32_of(id.as_deref())?,
+                    path: path_of(path.as_deref())?,
+                    tf: transform_of(tf.as_deref())?,
                 };
                 if let Some(o) = self.obj.as_mut() {
                     o.comps.push(c);
@@ -1131,16 +1120,16 @@ impl ModelParser<'_> {
                     pick_attrs(e, ["objectid", "path", "transform"], limits, budget)?;
                 self.take_ref()?;
                 self.out.items.push(Item {
-                    id: u32_of(id)?,
-                    path: path_of(path)?,
-                    tf: transform_of(tf)?,
+                    id: u32_of(id.as_deref())?,
+                    path: path_of(path.as_deref())?,
+                    tf: transform_of(tf.as_deref())?,
                 });
             }
             _ if ctx == Ctx::Object => {
                 let [id] = pick_attrs(e, ["id"], limits, budget)?;
                 self.take_ref()?;
                 self.obj = Some(ObjectAcc {
-                    id: u32_of(id)?,
+                    id: u32_of(id.as_deref())?,
                     mesh_seen: false,
                     mesh: RawMesh {
                         pos: Vec::new(),
@@ -1234,7 +1223,13 @@ fn parse_model(
         out: ParsedModel::default(),
     };
     loop {
-        match reader.read_event().map_err(|_| MeshError::Xml)? {
+        let event = reader.read_event().map_err(|_| MeshError::Xml)?;
+        // 打ち切りの確認は、要素だけでなく全部のイベント(文字列・注釈なども)の数で見る
+        p.budget.events += 1;
+        if p.budget.events.is_multiple_of(u64::from(CANCEL_EVERY)) && (p.cancel)() {
+            return Err(MeshError::Cancelled);
+        }
+        match event {
             Event::Start(e) => p.element(&e, false)?,
             Event::Empty(e) => p.element(&e, true)?,
             Event::End(e) => p.end(e.local_name().as_ref().as_bytes())?,
@@ -2539,75 +2534,88 @@ mod tests {
         assert_eq!(load(&broken, &l).unwrap_err(), OpenError::BrokenZip);
     }
 
-    /// 読む範囲は最初の `fstat` の大きさに固定する: 開いたあとに同じ FD の先へ追記(偽の EOCD・ZIP)されても、
-    /// 元のファイルが読めて、固定した大きさの先は読まない。
+    /// ファイルは最初の `fstat` の大きさだけを 1 回でメモリに読み、そのあとは読まない。読んだあとに同じファイルを
+    /// 書き換えても結果は変わらない。途中で大きさが変わっていたら(短い・長い)読まない。
     #[test]
-    fn the_read_range_is_fixed_to_the_first_fstat_size() {
-        use std::cell::Cell;
+    fn the_file_is_read_once_into_memory_and_not_again() {
         use std::io::Write;
-        /// 読んだ最大の位置を覚える読み手
-        struct Spy<R> {
-            inner: R,
-            pos: u64,
-            max: Rc<Cell<u64>>,
+        let l = Limits::PRODUCTION;
+        let good = standard_3mf(Some(&tiny_png(16, 16)));
+        // 読んだあとで、同じ inode を別の中身に書き換える
+        let d = Dir::new("snapshot");
+        let path = d.path("a.gcode.3mf");
+        std::fs::write(&path, &good).unwrap();
+        let (file, meta) = safe_file::open_regular_nofollow(path.to_str().unwrap()).unwrap();
+        let snap = snapshot(file, meta.len(), &l).unwrap();
+        assert_eq!(snap, good);
+        std::fs::write(&path, vec![7u8; 4096]).unwrap();
+        let loaded = load_bytes(&snap, &l, &|| false).unwrap();
+        assert_eq!(loaded.mesh.unwrap().triangles, 2, "書き換えの前の中身");
+        assert!(loaded.thumbnail.is_ok());
+        // 読み手: 全部を返して終わりを知らせたあとの読み・位置の移動は、すべて失敗する
+        struct OneShot {
+            inner: Cursor<Vec<u8>>,
+            ended: bool,
         }
-        impl<R: Read> Read for Spy<R> {
+        impl Read for OneShot {
             fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if self.ended {
+                    return Err(std::io::Error::other("終わりのあとの読み"));
+                }
                 let n = self.inner.read(b)?;
-                self.pos += n as u64;
-                self.max.set(self.max.get().max(self.pos));
+                self.ended = n == 0;
                 Ok(n)
             }
         }
-        impl<R: Seek> Seek for Spy<R> {
+        impl Seek for OneShot {
             fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-                self.pos = self.inner.seek(to)?;
-                Ok(self.pos)
+                if self.ended {
+                    return Err(std::io::Error::other("終わりのあとの位置の移動"));
+                }
+                self.inner.seek(to)
             }
         }
-        // 実際のファイル: 開いて大きさを測ったあとに追記する
-        let d = Dir::new("append");
-        let good = standard_3mf(Some(&tiny_png(16, 16)));
-        std::fs::write(d.path("a.gcode.3mf"), &good).unwrap();
-        let (file, meta) =
-            safe_file::open_regular_nofollow(d.path("a.gcode.3mf").to_str().unwrap()).unwrap();
-        let size = meta.len();
-        // 同じファイルに別の ZIP(中身が違う: 偽の EOCD つき)と大量のデータを足す
+        let once = OneShot {
+            inner: Cursor::new(good.clone()),
+            ended: false,
+        };
+        let r = load_archive(once, good.len() as u64, &l).unwrap();
+        assert_eq!(r.mesh.unwrap().triangles, 2);
+        // 大きさが変わった: 開いたあとに追記された(読む前にもう 1 バイト読める)・縮んだ
+        std::fs::write(&path, &good).unwrap();
+        let (file, meta) = safe_file::open_regular_nofollow(path.to_str().unwrap()).unwrap();
         let mut app = std::fs::OpenOptions::new()
             .append(true)
-            .open(d.path("a.gcode.3mf"))
+            .open(&path)
             .unwrap();
         app.write_all(&fake_eocd()).unwrap();
-        app.write_all(&only_root(&model_with_triangles(3))).unwrap();
-        app.write_all(&vec![7u8; 1 << 20]).unwrap();
         app.flush().unwrap();
-        let loaded = load_archive(file, size, &Limits::PRODUCTION).unwrap();
-        assert_eq!(loaded.mesh.unwrap().triangles, 2, "元のファイルの中身");
-        assert!(loaded.thumbnail.is_ok());
-        // 窓: 固定した大きさの先は、読み手が持っていても読めない
-        let max = Rc::new(Cell::new(0u64));
-        let mut padded = good.clone();
-        padded.extend_from_slice(&fake_eocd());
-        let spy = Spy {
-            inner: Cursor::new(padded),
-            pos: 0,
-            max: max.clone(),
-        };
-        let r = load_archive(spy, good.len() as u64, &Limits::PRODUCTION).unwrap();
-        assert!(r.mesh.is_ok());
-        assert!(
-            max.get() <= good.len() as u64,
-            "固定した大きさの先を読んだ: {} > {}",
-            max.get(),
-            good.len()
+        assert_eq!(
+            load_archive(file, meta.len(), &l).unwrap_err(),
+            OpenError::BrokenZip
         );
-        let mut w = Window::new(Cursor::new(vec![1u8; 100]), 10);
-        let mut buf = Vec::new();
-        w.read_to_end(&mut buf).unwrap();
-        assert_eq!(buf.len(), 10);
-        assert_eq!(w.seek(SeekFrom::End(0)).unwrap(), 10);
-        assert_eq!(w.read(&mut [0u8; 4]).unwrap(), 0);
-        assert!(w.seek(SeekFrom::End(-11)).is_err());
+        let (file, meta) = safe_file::open_regular_nofollow(path.to_str().unwrap()).unwrap();
+        std::fs::write(&path, &good[..good.len() - 10]).unwrap();
+        assert_eq!(
+            load_archive(file, meta.len() + 10, &l).unwrap_err(),
+            OpenError::BrokenZip
+        );
+        // 上限を超える大きさは、読まずに断る(確保もしない)
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("上限を超えるファイルを読んだ")
+            }
+        }
+        impl Seek for NoRead {
+            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+                panic!("上限を超えるファイルを読んだ")
+            }
+        }
+        assert_eq!(
+            load_archive(NoRead, l.file_bytes + 1, &l).unwrap_err(),
+            OpenError::TooLarge
+        );
     }
 
     /// ローカルヘッダと中央ディレクトリの食い違い(名前・圧縮方式・大きさ)は読まない。
@@ -2679,6 +2687,92 @@ mod tests {
             .collect();
         let l = load(&fixture::zip_stream_of(&stored), &Limits::PRODUCTION).unwrap();
         assert_eq!(l.mesh.unwrap().triangles, 2);
+    }
+
+    // ---- XML の実体・中断(T6 の再レビュー) ----
+
+    /// 頂点の座標・番号・行列・パスの属性値は、組み込みの実体と数値文字参照を解決してから読む。
+    #[test]
+    fn attribute_values_resolve_builtin_entities_and_character_references() {
+        let l = Limits::PRODUCTION;
+        let model = |x: &str, tf: &str| {
+            format!(
+                r#"<model><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="{x}" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="&#48;" v2="&#x31;" v3="&#50;"/></triangles></mesh></object></resources><build><item objectid="&#49;" transform="{tf}"/></build></model>"#
+            )
+        };
+        let id = "1 0 0 0 1 0 0 0 1 0 0 0";
+        let mesh = load(&only_root(&model("&#49;&#48;", id)), &l)
+            .unwrap()
+            .mesh
+            .unwrap();
+        assert_eq!(mesh.bbox.max[0], 10.0);
+        // 行列の区切りが文字参照(空白の `&#32;` / `&#x20;`)・数字が文字参照
+        let tf = "1&#32;0 0 0&#x20;1 0 0 0 1 &#53; 0 0";
+        let mesh = load(&only_root(&model("1", tf)), &l).unwrap().mesh.unwrap();
+        assert_eq!(mesh.bbox.min[0], 5.0);
+        // `p:path` の `/` を文字参照で
+        let root = ROOT_MODEL.replace(
+            "/3D/Objects/object_1.model",
+            "&#x2F;3D&#x2F;Objects&#x2F;object_1.model",
+        );
+        let z = zip_of(&[
+            entry("3D/3dmodel.model", root.as_bytes()),
+            entry("3D/Objects/object_1.model", OBJECT_MODEL.as_bytes()),
+        ]);
+        assert_eq!(load(&z, &l).unwrap().mesh.unwrap().triangles, 2);
+        // `&amp;` を含む名前(`a&b.model`)
+        let root = ROOT_MODEL.replace("object_1.model", "a&amp;b.model");
+        let z = zip_of(&[
+            entry("3D/3dmodel.model", root.as_bytes()),
+            entry("3D/Objects/a&b.model", OBJECT_MODEL.as_bytes()),
+        ]);
+        assert_eq!(load(&z, &l).unwrap().mesh.unwrap().triangles, 2);
+        // ほかの実体・壊れた参照・不正な文字・閉じていない参照は読まない
+        for bad in ["&foo;", "&#xD800;", "&#;", "&#x110000;", "&amp", "&lt;1"] {
+            assert!(
+                matches!(
+                    mesh_err(&only_root(&model(bad, id)), &l),
+                    MeshError::Xml | MeshError::BadValue
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            mesh_err(&only_root(&model("&foo;", id)), &l),
+            MeshError::Xml
+        );
+        // 生の長さの上限は、解決する前に見る(`&#49;` を 1000 個 = 5000 バイト > 4096)
+        let many = "&#49;".repeat(1000);
+        assert_eq!(mesh_err(&only_root(&model(&many, id)), &l), MeshError::Xml);
+        // 解決後は短くなる: 生の長さが上限の内(`1.` + `&#48;` × 818 = 4092 バイト → 820 文字)なら読める
+        let fits = format!("1.{}", "&#48;".repeat(818));
+        assert!(
+            load(&only_root(&model(&fits, id)), &l)
+                .unwrap()
+                .mesh
+                .is_ok()
+        );
+    }
+
+    /// 打ち切りの確認は、要素だけでなく全部のイベント(注釈・文字列など)の数で見る。
+    #[test]
+    fn cancellation_is_checked_by_every_event_not_only_elements() {
+        let l = Limits::PRODUCTION;
+        let text = format!("<model>{}</model>", "<!---->".repeat(5000));
+        let calls = std::cell::Cell::new(0u32);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let r = parse_model(&text, &l, &mut Budget::default(), &cancel);
+        assert!(matches!(r, Err(MeshError::Cancelled)), "注釈だけが並ぶ入力");
+        assert!(calls.get() >= 1);
+        let text = format!("<model>{}</model>", "text<!---->".repeat(3000));
+        let r = parse_model(&text, &l, &mut Budget::default(), &|| true);
+        assert!(matches!(r, Err(MeshError::Cancelled)), "文字列と注釈");
+        // 少ないイベントなら確かめない(毎回は見ない)
+        let r = parse_model("<model><a/></model>", &l, &mut Budget::default(), &|| true);
+        assert!(r.is_ok());
     }
 
     // ---- XML のストリーム読み(T6 のレビュー) ----
