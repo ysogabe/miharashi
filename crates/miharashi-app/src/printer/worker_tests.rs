@@ -494,6 +494,7 @@ impl Rig {
         let sleeps = t.sleeps.clone();
         let stop = t.stop.clone();
         let stop_after = t.stop_after;
+        let hold = t.hold_first_sleep.clone();
         Wiring {
             connector: Box::new(TestConnector {
                 calls: 0,
@@ -507,10 +508,17 @@ impl Rig {
             timings: test_timings(),
             log: Arc::new(move |l| log.lock().unwrap().push(l.to_string())),
             sleep: Box::new(move |d| {
-                let mut v = sleeps.lock().unwrap();
-                v.push(d);
-                if v.len() >= stop_after {
-                    stop.store(true, Ordering::Relaxed);
+                let first = {
+                    let mut v = sleeps.lock().unwrap();
+                    v.push(d);
+                    if v.len() >= stop_after {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    v.len() == 1
+                };
+                // 最初の待ちで止まり、試験が最新の公開を確かめて放すまで次の接続に進まない
+                if first && let Some(h) = &hold {
+                    h.wait_released();
                 }
             }),
             gate: Arc::new(Gate::default()),
@@ -551,6 +559,48 @@ impl Connector for TestConnector {
     }
 }
 
+/// 最初の再試行の待ちで worker を止める仕掛け。`Shared` は最新の公開だけを持つので、待ちを即座に返すと、
+/// 試験が読む前に次の接続の状態が上書きしうる。待ちに入った(`reached`)のを確かめ、読んだら `release` で放す。
+struct SleepHold {
+    state: Mutex<(bool, bool)>, // (待ちに入った, 放された)
+    cv: std::sync::Condvar,
+}
+
+impl SleepHold {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, false)),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    /// worker 側: 待ちに入ったことを知らせ、放されるまで止まる(試験が壊れても 20 秒で諦める)
+    fn wait_released(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.0 = true;
+        self.cv.notify_all();
+        let (_g, _) = self
+            .cv
+            .wait_timeout_while(g, Duration::from_secs(20), |s| !s.1)
+            .unwrap();
+    }
+
+    /// 試験側: worker が最初の待ちに入るまで待つ
+    fn wait_reached(&self) {
+        let g = self.state.lock().unwrap();
+        let (g, r) = self
+            .cv
+            .wait_timeout_while(g, Duration::from_secs(20), |s| !s.0)
+            .unwrap();
+        assert!(!r.timed_out() && g.0, "待ちきれない: 最初の再試行の待ち");
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.cv.notify_all();
+    }
+}
+
 /// 試験ごとの記録(ログ・待ち・停止)。
 struct Harness {
     log: Arc<Mutex<Vec<String>>>,
@@ -559,6 +609,7 @@ struct Harness {
     stop_after: usize,
     panic_on: Option<usize>,
     panic_apply: Option<usize>,
+    hold_first_sleep: Option<Arc<SleepHold>>,
 }
 
 impl Harness {
@@ -570,6 +621,7 @@ impl Harness {
             stop_after: usize::MAX,
             panic_on: None,
             panic_apply: None,
+            hold_first_sleep: None,
         }
     }
 
@@ -879,6 +931,9 @@ fn a_panic_restarts_through_the_same_wait_and_the_occurrence_counter_does_not_re
     );
     let mut h = Harness::new();
     h.panic_on = Some(2);
+    // 最初の待ちで止めて、1 回目のエラー(発生番号 1)を確かめてから 2 回目以降へ進める
+    let hold = SleepHold::new();
+    h.hold_first_sleep = Some(hold.clone());
     let shared = Shared::new();
     let handle = spawn(
         &local_config(),
@@ -887,9 +942,17 @@ fn a_panic_restarts_through_the_same_wait_and_the_occurrence_counter_does_not_re
         h.stop.clone(),
     )
     .unwrap();
-    wait_until("1 回目のエラー", || {
-        shared.load().state.errors.iter().any(|e| e.occurrence == 1)
-    });
+    hold.wait_reached();
+    let first_errors: Vec<u64> = shared
+        .load()
+        .state
+        .errors
+        .iter()
+        .map(|e| e.occurrence)
+        .collect();
+    assert_eq!(first_errors, [1], "1 回目のエラーは発生番号 1");
+    assert_eq!(h.sleeps(), [5], "最初の待ちは 5 秒");
+    hold.release();
     wait_until("panic のあとに新しい発生", || {
         shared.load().state.errors.iter().any(|e| e.occurrence == 2)
     });
