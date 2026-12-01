@@ -183,7 +183,7 @@ fn series(h: &TempHistory, now: Instant) -> TempSeries {
     }
 }
 
-/// 表示する ACE の箱: 給紙中のスロットがある箱、なければ最初の箱。
+/// 表示する ACE の箱: 使用中のスロットがある箱、なければ最初の箱。
 fn ace_view(boxes: &[AceBox]) -> Option<AceView> {
     let b = boxes
         .iter()

@@ -580,7 +580,7 @@ pub struct AceBox {
     pub id: u8,
     /// 直近の `feed_status.code`(`AceFeed` のエラーの元。部分更新を合成しても残る)
     pub feed_code: Option<i64>,
-    /// 給紙中のスロット。`-1`(無し)は `None`
+    /// 使用中のスロット。`-1`(無し)は `None`
     pub loaded_slot: Option<u8>,
     pub temp: Option<i32>,
     pub drying: Drying,
@@ -2001,7 +2001,7 @@ mod tests {
         assert_eq!(b.loaded_slot, Some(3));
         assert_eq!(b.slots, full[0].slots);
 
-        // feedFilament: loaded_slot と feed_status。-1 は「給紙中なし」
+        // feedFilament: loaded_slot と feed_status。-1 は「使用中なし」
         rig.apply(json!({"type": "multiColorBox", "action": "feedFilament", "code": 200,
             "data": {"multi_color_box": [{"id": 0, "loaded_slot": -1, "feed_status": {"code": 200}}]}}));
         let b = &rig.state.ace[0];

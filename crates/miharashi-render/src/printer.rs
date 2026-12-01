@@ -220,7 +220,7 @@ pub struct SlotView {
     pub number: u8,
     pub material: Option<String>,
     pub color: Option<[u8; 3]>,
-    /// 給紙中
+    /// 使用中
     pub loaded: bool,
     /// 切れた・空は、材質・色より先に出す
     pub state: SlotState,
@@ -1348,7 +1348,7 @@ fn slot_row(c: &mut Canvas, t: &mut TextEngine, k: f32, rs: f32, r: Rect, _i: us
     let right_pad = 24.0 * k;
     let mut text_w = (x + w - right_pad - tx).max(0.0);
     if s.loaded {
-        let pill = "給紙中";
+        let pill = "使用中";
         let size = 26.0 * k * rs;
         let pw = t.measure(pill, size) + 28.0 * k;
         let px = x + w - right_pad - pw;

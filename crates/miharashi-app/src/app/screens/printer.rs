@@ -650,7 +650,7 @@ fn layer_ratio(snap: &PrinterSnapshot) -> Option<f32> {
     snap.state.job.as_ref().and_then(|j| j.layer_ratio())
 }
 
-/// 給紙中のスロットの色(給紙中が無い・色が無い・空のスロットなら既定の色)。
+/// 使用中のスロットの色(使用中が無い・色が無い・空のスロットなら既定の色)。
 fn loaded_color(snap: &PrinterSnapshot) -> [u8; 3] {
     let boxes = &snap.state.ace;
     let b = boxes.iter().find(|b| b.loaded_slot.is_some());
@@ -2291,7 +2291,7 @@ mod tests {
         }
     }
 
-    /// 印刷済みの割合と色: 全層が分からなければ全部を薄く(None)、色は給紙中のスロット(無ければ既定)。
+    /// 印刷済みの割合と色: 全層が分からなければ全部を薄く(None)、色は使用中のスロット(無ければ既定)。
     #[test]
     fn the_layer_ratio_and_the_color_come_from_the_job_and_the_loaded_slot() {
         use crate::printer::report::{AceBox, AceSlot, Drying};
@@ -2331,7 +2331,7 @@ mod tests {
         )];
         assert_eq!(loaded_color(&snap), [1, 2, 3]);
         snap.state.ace = vec![ace(None, vec![slot(0, Some([1, 2, 3]), None)])];
-        assert_eq!(loaded_color(&snap), DEFAULT_COLOR, "給紙中が無い");
+        assert_eq!(loaded_color(&snap), DEFAULT_COLOR, "使用中が無い");
         snap.state.ace = vec![ace(Some(0), vec![slot(0, Some([0, 0, 0]), None)])];
         assert_eq!(loaded_color(&snap), DEFAULT_COLOR, "黒(抜いた直後の値)");
         snap.state.ace = vec![ace(Some(0), vec![slot(0, Some([1, 2, 3]), Some(7))])];

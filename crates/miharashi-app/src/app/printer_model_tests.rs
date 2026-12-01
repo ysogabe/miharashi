@@ -20,7 +20,7 @@ const STALE: u64 = 60;
 /// サムネイルの色(枠の背景と違う、はっきりした色)
 const THUMB: [u8; 3] = [200, 30, 40];
 
-/// 下の部分の色(緑)。給紙中のスロットの色にする。
+/// 下の部分の色(緑)。使用中のスロットの色にする。
 const SLOT: [u8; 3] = [0, 200, 0];
 
 fn job(curr: u32, total: u32) -> Job {
@@ -615,7 +615,7 @@ mod gpu {
     }
 
     /// 3D は中央の枠の中だけに出る。枠の背景で塗るので下地のサムネイルは透けず、枠の外は下地のまま。
-    /// 印刷済みの分(`curr_layer / total_layers`)だけが給紙中のスロットの色になる。
+    /// 印刷済みの分(`curr_layer / total_layers`)だけが使用中のスロットの色になる。
     #[test]
     fn the_model_is_drawn_inside_the_frame_over_an_opaque_background() {
         let Some(off) = offscreen() else { return };
