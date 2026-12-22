@@ -196,31 +196,241 @@ impl Default for Admin {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Overlay {
-    pub geoframe: OverlayUrl,
-    pub agents: OverlayScreenUrl,
-    pub aircraft: OverlayScreenUrl,
-    pub room: OverlayScreen,
-    pub cube: OverlayScreen,
-    pub vrm: OverlayScreen,
+    pub geoframe: OverlayGeoframe,
+    pub agents: OverlayAgents,
+    pub aircraft: OverlayAircraft,
+    pub room: OverlayRoom,
+    pub daidai: OverlayDaidai,
+    pub printer: OverlayPrinter,
+    pub cube: OverlayCube,
+    pub vrm: OverlayVrm,
+    pub rotation: OverlayRotation,
+    pub ui: OverlayUi,
+    pub alerts: OverlayAlerts,
+    pub screen_power: OverlayScreenPower,
+    pub power: OverlayPower,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct OverlayUrl {
+pub struct OverlayGeoframe {
     pub url: Option<String>,
+    pub photo_interval_secs: Option<u64>,
+    pub card_secs: Option<u64>,
+    pub home_radius_km: Option<f64>,
+    pub reconnect_min_secs: Option<u64>,
+    pub reconnect_max_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct OverlayScreenUrl {
+pub struct OverlayAgents {
     pub enabled: Option<bool>,
     pub url: Option<String>,
+    pub poll_secs: Option<u64>,
+    pub timeout_secs: Option<u64>,
+    pub stale_secs: Option<u64>,
+    pub recent_hours: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct OverlayScreen {
+pub struct OverlayAircraft {
     pub enabled: Option<bool>,
+    pub url: Option<String>,
+    pub radius_km: Option<f64>,
+    pub poll_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayRoom {
+    pub enabled: Option<bool>,
+    pub forecast_area: Option<String>,
+    pub history_hours: Option<u64>,
+    pub poll_secs: Option<u64>,
+    pub history_minutes: Option<u64>,
+    pub forecast_minutes: Option<u64>,
+    pub tiles: Option<Vec<RoomTile>>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayDaidai {
+    pub enabled: Option<bool>,
+    pub poll_secs: Option<u64>,
+    pub video_max_fps: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayPrinter {
+    pub enabled: Option<bool>,
+    pub poll_secs: Option<u64>,
+    pub stale_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayCube {
+    pub enabled: Option<bool>,
+    pub layout: Option<String>,
+    pub fps: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayVrm {
+    pub enabled: Option<bool>,
+    pub screens: Option<Vec<String>>,
+    pub region: Option<String>,
+    pub fps: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayRotation {
+    pub enabled: Option<bool>,
+    pub steps: Option<Vec<RotationStep>>,
+    pub pause_after_input_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayUi {
+    pub start_screen: Option<String>,
+    pub refresh_minutes: Option<u64>,
+    pub refresh_screens: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayAlerts {
+    pub quake: Option<bool>,
+    pub disaster: Option<bool>,
+    pub disaster_radius_km: Option<f64>,
+    pub show_minutes: Option<u64>,
+    pub quake_poll_secs: Option<u64>,
+    pub disaster_poll_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayScreenPower {
+    pub idle_minutes: Option<u64>,
+    pub override_decay_minutes: Option<u64>,
+    pub poll_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayPower {
+    pub price_per_kwh: Option<f32>,
+}
+
+/// 上書きの文字列の長さの上限(バイト)。
+const MAX_OVERLAY_STR_BYTES: usize = 2048;
+
+// 上書き(`Overlay::check`)と管理 API(`panel/admin.rs` の `ITEMS`)で共有する数値の上下限。
+pub const GEOFRAME_PHOTO_INTERVAL_RANGE: (u64, u64) = (1, 86400);
+pub const GEOFRAME_CARD_SECS_RANGE: (u64, u64) = (1, 3600);
+pub const GEOFRAME_HOME_RADIUS_RANGE: (f64, f64) = (1.0, 1000.0);
+pub const GEOFRAME_RECONNECT_RANGE: (u64, u64) = (1, 3600);
+pub const ROOM_HISTORY_HOURS_RANGE: (u64, u64) = (1, 168);
+pub const ROOM_POLL_SECS_RANGE: (u64, u64) = (10, 3600);
+pub const ROOM_HISTORY_MINUTES_RANGE: (u64, u64) = (1, 1440);
+pub const ROOM_FORECAST_MINUTES_RANGE: (u64, u64) = (5, 1440);
+pub const AIRCRAFT_RADIUS_RANGE: (f64, f64) = (1.0, 400.0);
+pub const AIRCRAFT_POLL_SECS_RANGE: (u64, u64) = (2, 3600);
+pub const AGENTS_POLL_SECS_RANGE: (u64, u64) = (1, 3600);
+pub const AGENTS_TIMEOUT_SECS_RANGE: (u64, u64) = (1, 60);
+pub const AGENTS_STALE_SECS_RANGE: (u64, u64) = (1, 86400);
+pub const AGENTS_RECENT_HOURS_RANGE: (u64, u64) = (1, 8760);
+pub const DAIDAI_POLL_SECS_RANGE: (u64, u64) = (1, 3600);
+pub const DAIDAI_VIDEO_MAX_FPS_RANGE: (u32, u32) = (1, 30);
+pub const PRINTER_POLL_SECS_RANGE: (u64, u64) = (2, 60);
+pub const PRINTER_STALE_SECS_RANGE: (u64, u64) = (4, 3600);
+pub const CUBE_FPS_RANGE: (u32, u32) = (0, 240);
+pub const VRM_FPS_RANGE: (u32, u32) = (1, 60);
+pub const ROTATION_PAUSE_RANGE: (u64, u64) = (0, 86400);
+pub const ROTATION_STEP_SECS_RANGE: (u64, u64) = (5, 86400);
+pub const UI_REFRESH_MINUTES_RANGE: (u64, u64) = (0, 1440);
+pub const ALERTS_RADIUS_RANGE: (f64, f64) = (1.0, 300.0);
+pub const ALERTS_SHOW_MINUTES_RANGE: (u64, u64) = (1, 1440);
+pub const ALERTS_QUAKE_POLL_RANGE: (u64, u64) = (10, 3600);
+pub const ALERTS_DISASTER_POLL_RANGE: (u64, u64) = (30, 3600);
+pub const SCREEN_POWER_IDLE_RANGE: (u64, u64) = (1, 1440);
+pub const SCREEN_POWER_DECAY_RANGE: (u64, u64) = (1, 1440);
+pub const SCREEN_POWER_POLL_RANGE: (u64, u64) = (1, 3600);
+pub const POWER_PRICE_RANGE: (f32, f32) = (0.0, 10000.0);
+
+fn check_u64_range(label: &str, v: Option<u64>, (min, max): (u64, u64)) -> Result<(), String> {
+    if let Some(x) = v
+        && !(min..=max).contains(&x)
+    {
+        return Err(format!("{label} は {min}〜{max}"));
+    }
+    Ok(())
+}
+
+fn check_u32_range(label: &str, v: Option<u32>, (min, max): (u32, u32)) -> Result<(), String> {
+    if let Some(x) = v
+        && !(min..=max).contains(&x)
+    {
+        return Err(format!("{label} は {min}〜{max}"));
+    }
+    Ok(())
+}
+
+fn check_f64_range(label: &str, v: Option<f64>, (min, max): (f64, f64)) -> Result<(), String> {
+    if let Some(x) = v
+        && (!x.is_finite() || !(min..=max).contains(&x))
+    {
+        return Err(format!("{label} は {min}〜{max} の有限な数"));
+    }
+    Ok(())
+}
+
+/// Home Assistant の entity_id(`domain.object_id`)として妥当か。
+/// 全体 3〜128 バイト、domain は英小文字で始まり英小文字・数字・`_` の 1〜32 バイト、
+/// object_id は英小文字・数字・`_` の 1〜95 バイト。パス区切り・クエリ・空白・大文字などは不可。
+pub fn is_valid_ha_entity_id(s: &str) -> bool {
+    if !(3..=128).contains(&s.len()) || !s.is_ascii() {
+        return false;
+    }
+    let Some((domain, object_id)) = s.split_once('.') else {
+        return false;
+    };
+    let ok_char = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    let db = domain.as_bytes();
+    let ob = object_id.as_bytes();
+    (1..=32).contains(&db.len())
+        && db[0].is_ascii_lowercase()
+        && db.iter().copied().all(ok_char)
+        && (1..=95).contains(&ob.len())
+        && ob.iter().copied().all(ok_char)
+}
+
+fn check_overlay_str_len(label: &str, s: &str) -> Result<(), String> {
+    if s.len() > MAX_OVERLAY_STR_BYTES {
+        return Err(format!(
+            "{label}: 値が長すぎる({MAX_OVERLAY_STR_BYTES} バイトまで)"
+        ));
+    }
+    Ok(())
+}
+
+fn check_string_list(label: &str, list: &[String], max_len: usize) -> Result<(), String> {
+    if list.len() > max_len {
+        return Err(format!("{label}: {max_len} 件まで"));
+    }
+    for (i, s) in list.iter().enumerate() {
+        check_overlay_str_len(&format!("{label}[{i}]"), s)?;
+        if list[..i].contains(s) {
+            return Err(format!("{label}: {s:?} が重複している"));
+        }
+    }
+    Ok(())
 }
 
 impl Overlay {
@@ -229,11 +439,38 @@ impl Overlay {
         if let Some(v) = &self.geoframe.url {
             cfg.geoframe.url = v.clone();
         }
+        if let Some(v) = self.geoframe.photo_interval_secs {
+            cfg.geoframe.photo_interval_secs = v;
+        }
+        if let Some(v) = self.geoframe.card_secs {
+            cfg.geoframe.card_secs = v;
+        }
+        if let Some(v) = self.geoframe.home_radius_km {
+            cfg.geoframe.home_radius_km = v;
+        }
+        if let Some(v) = self.geoframe.reconnect_min_secs {
+            cfg.geoframe.reconnect_min_secs = v;
+        }
+        if let Some(v) = self.geoframe.reconnect_max_secs {
+            cfg.geoframe.reconnect_max_secs = v;
+        }
         if let Some(v) = self.agents.enabled {
             cfg.agents.enabled = v;
         }
         if let Some(v) = &self.agents.url {
             cfg.agents.url = v.clone();
+        }
+        if let Some(v) = self.agents.poll_secs {
+            cfg.agents.poll_secs = v;
+        }
+        if let Some(v) = self.agents.timeout_secs {
+            cfg.agents.timeout_secs = v;
+        }
+        if let Some(v) = self.agents.stale_secs {
+            cfg.agents.stale_secs = v;
+        }
+        if let Some(v) = self.agents.recent_hours {
+            cfg.agents.recent_hours = v;
         }
         if let Some(v) = self.aircraft.enabled {
             cfg.aircraft.enabled = v;
@@ -241,14 +478,119 @@ impl Overlay {
         if let Some(v) = &self.aircraft.url {
             cfg.aircraft.url = v.clone();
         }
+        if let Some(v) = self.aircraft.radius_km {
+            cfg.aircraft.radius_km = v;
+        }
+        if let Some(v) = self.aircraft.poll_secs {
+            cfg.aircraft.poll_secs = v;
+        }
         if let Some(v) = self.room.enabled {
             cfg.room.enabled = v;
+        }
+        if let Some(v) = &self.room.forecast_area {
+            cfg.room.forecast_area = v.clone();
+        }
+        if let Some(v) = self.room.history_hours {
+            cfg.room.history_hours = v;
+        }
+        if let Some(v) = self.room.poll_secs {
+            cfg.room.poll_secs = v;
+        }
+        if let Some(v) = self.room.history_minutes {
+            cfg.room.history_minutes = v;
+        }
+        if let Some(v) = self.room.forecast_minutes {
+            cfg.room.forecast_minutes = v;
+        }
+        if let Some(v) = &self.room.tiles {
+            cfg.room.tiles = v.clone();
+        }
+        if let Some(v) = self.daidai.enabled {
+            cfg.daidai.enabled = v;
+        }
+        if let Some(v) = self.daidai.poll_secs {
+            cfg.daidai.poll_secs = v;
+        }
+        if let Some(v) = self.daidai.video_max_fps {
+            cfg.daidai.video_max_fps = v;
+        }
+        if let Some(v) = self.printer.enabled {
+            cfg.printer.enabled = v;
+        }
+        if let Some(v) = self.printer.poll_secs {
+            cfg.printer.poll_secs = v;
+        }
+        if let Some(v) = self.printer.stale_secs {
+            cfg.printer.stale_secs = v;
         }
         if let Some(v) = self.cube.enabled {
             cfg.cube.enabled = v;
         }
+        if let Some(v) = &self.cube.layout {
+            cfg.cube.layout = v.clone();
+        }
+        if let Some(v) = self.cube.fps {
+            cfg.cube.fps = v;
+        }
         if let Some(v) = self.vrm.enabled {
             cfg.vrm.enabled = v;
+        }
+        if let Some(v) = &self.vrm.screens {
+            cfg.vrm.screens = v.clone();
+        }
+        if let Some(v) = &self.vrm.region {
+            cfg.vrm.region = v.clone();
+        }
+        if let Some(v) = self.vrm.fps {
+            cfg.vrm.fps = v;
+        }
+        if let Some(v) = self.rotation.enabled {
+            cfg.rotation.enabled = v;
+        }
+        if let Some(v) = &self.rotation.steps {
+            cfg.rotation.steps = v.clone();
+        }
+        if let Some(v) = self.rotation.pause_after_input_secs {
+            cfg.rotation.pause_after_input_secs = v;
+        }
+        if let Some(v) = &self.ui.start_screen {
+            cfg.ui.start_screen = v.clone();
+        }
+        if let Some(v) = self.ui.refresh_minutes {
+            cfg.ui.refresh_minutes = v;
+        }
+        if let Some(v) = &self.ui.refresh_screens {
+            cfg.ui.refresh_screens = v.clone();
+        }
+        if let Some(v) = self.alerts.quake {
+            cfg.alerts.quake = v;
+        }
+        if let Some(v) = self.alerts.disaster {
+            cfg.alerts.disaster = v;
+        }
+        if let Some(v) = self.alerts.disaster_radius_km {
+            cfg.alerts.disaster_radius_km = v;
+        }
+        if let Some(v) = self.alerts.show_minutes {
+            cfg.alerts.show_minutes = v;
+        }
+        if let Some(v) = self.alerts.quake_poll_secs {
+            cfg.alerts.quake_poll_secs = v;
+        }
+        if let Some(v) = self.alerts.disaster_poll_secs {
+            cfg.alerts.disaster_poll_secs = v;
+        }
+        if let Some(v) = self.screen_power.idle_minutes {
+            cfg.screen_power.idle_minutes = v;
+        }
+        if let Some(v) = self.screen_power.override_decay_minutes {
+            cfg.screen_power.override_decay_minutes = v;
+        }
+        if let Some(v) = self.screen_power.poll_secs {
+            cfg.screen_power.poll_secs = v;
+        }
+        if let Some(v) = self.power.price_per_kwh {
+            cfg.power.price_per_kwh = v;
         }
     }
 
@@ -258,11 +600,38 @@ impl Overlay {
         if let Some(x) = &self.geoframe.url {
             v.push(("geoframe.url", x.clone()));
         }
+        if let Some(x) = self.geoframe.photo_interval_secs {
+            v.push(("geoframe.photo_interval_secs", x.to_string()));
+        }
+        if let Some(x) = self.geoframe.card_secs {
+            v.push(("geoframe.card_secs", x.to_string()));
+        }
+        if let Some(x) = self.geoframe.home_radius_km {
+            v.push(("geoframe.home_radius_km", x.to_string()));
+        }
+        if let Some(x) = self.geoframe.reconnect_min_secs {
+            v.push(("geoframe.reconnect_min_secs", x.to_string()));
+        }
+        if let Some(x) = self.geoframe.reconnect_max_secs {
+            v.push(("geoframe.reconnect_max_secs", x.to_string()));
+        }
         if let Some(x) = self.agents.enabled {
             v.push(("agents.enabled", x.to_string()));
         }
         if let Some(x) = &self.agents.url {
             v.push(("agents.url", x.clone()));
+        }
+        if let Some(x) = self.agents.poll_secs {
+            v.push(("agents.poll_secs", x.to_string()));
+        }
+        if let Some(x) = self.agents.timeout_secs {
+            v.push(("agents.timeout_secs", x.to_string()));
+        }
+        if let Some(x) = self.agents.stale_secs {
+            v.push(("agents.stale_secs", x.to_string()));
+        }
+        if let Some(x) = self.agents.recent_hours {
+            v.push(("agents.recent_hours", x.to_string()));
         }
         if let Some(x) = self.aircraft.enabled {
             v.push(("aircraft.enabled", x.to_string()));
@@ -270,19 +639,125 @@ impl Overlay {
         if let Some(x) = &self.aircraft.url {
             v.push(("aircraft.url", x.clone()));
         }
+        if let Some(x) = self.aircraft.radius_km {
+            v.push(("aircraft.radius_km", x.to_string()));
+        }
+        if let Some(x) = self.aircraft.poll_secs {
+            v.push(("aircraft.poll_secs", x.to_string()));
+        }
         if let Some(x) = self.room.enabled {
             v.push(("room.enabled", x.to_string()));
+        }
+        if let Some(x) = &self.room.forecast_area {
+            v.push(("room.forecast_area", x.clone()));
+        }
+        if let Some(x) = self.room.history_hours {
+            v.push(("room.history_hours", x.to_string()));
+        }
+        if let Some(x) = self.room.poll_secs {
+            v.push(("room.poll_secs", x.to_string()));
+        }
+        if let Some(x) = self.room.history_minutes {
+            v.push(("room.history_minutes", x.to_string()));
+        }
+        if let Some(x) = self.room.forecast_minutes {
+            v.push(("room.forecast_minutes", x.to_string()));
+        }
+        if let Some(x) = &self.room.tiles {
+            v.push(("room.tiles", format!("{} 枚", x.len())));
+        }
+        if let Some(x) = self.daidai.enabled {
+            v.push(("daidai.enabled", x.to_string()));
+        }
+        if let Some(x) = self.daidai.poll_secs {
+            v.push(("daidai.poll_secs", x.to_string()));
+        }
+        if let Some(x) = self.daidai.video_max_fps {
+            v.push(("daidai.video_max_fps", x.to_string()));
+        }
+        if let Some(x) = self.printer.enabled {
+            v.push(("printer.enabled", x.to_string()));
+        }
+        if let Some(x) = self.printer.poll_secs {
+            v.push(("printer.poll_secs", x.to_string()));
+        }
+        if let Some(x) = self.printer.stale_secs {
+            v.push(("printer.stale_secs", x.to_string()));
         }
         if let Some(x) = self.cube.enabled {
             v.push(("cube.enabled", x.to_string()));
         }
+        if let Some(x) = &self.cube.layout {
+            v.push(("cube.layout", x.clone()));
+        }
+        if let Some(x) = self.cube.fps {
+            v.push(("cube.fps", x.to_string()));
+        }
         if let Some(x) = self.vrm.enabled {
             v.push(("vrm.enabled", x.to_string()));
+        }
+        if let Some(x) = &self.vrm.screens {
+            v.push(("vrm.screens", x.join(", ")));
+        }
+        if let Some(x) = &self.vrm.region {
+            v.push(("vrm.region", x.clone()));
+        }
+        if let Some(x) = self.vrm.fps {
+            v.push(("vrm.fps", x.to_string()));
+        }
+        if let Some(x) = self.rotation.enabled {
+            v.push(("rotation.enabled", x.to_string()));
+        }
+        if let Some(x) = &self.rotation.steps {
+            v.push(("rotation.steps", format!("{} 件", x.len())));
+        }
+        if let Some(x) = self.rotation.pause_after_input_secs {
+            v.push(("rotation.pause_after_input_secs", x.to_string()));
+        }
+        if let Some(x) = &self.ui.start_screen {
+            v.push(("ui.start_screen", x.clone()));
+        }
+        if let Some(x) = self.ui.refresh_minutes {
+            v.push(("ui.refresh_minutes", x.to_string()));
+        }
+        if let Some(x) = &self.ui.refresh_screens {
+            v.push(("ui.refresh_screens", x.join(", ")));
+        }
+        if let Some(x) = self.alerts.quake {
+            v.push(("alerts.quake", x.to_string()));
+        }
+        if let Some(x) = self.alerts.disaster {
+            v.push(("alerts.disaster", x.to_string()));
+        }
+        if let Some(x) = self.alerts.disaster_radius_km {
+            v.push(("alerts.disaster_radius_km", x.to_string()));
+        }
+        if let Some(x) = self.alerts.show_minutes {
+            v.push(("alerts.show_minutes", x.to_string()));
+        }
+        if let Some(x) = self.alerts.quake_poll_secs {
+            v.push(("alerts.quake_poll_secs", x.to_string()));
+        }
+        if let Some(x) = self.alerts.disaster_poll_secs {
+            v.push(("alerts.disaster_poll_secs", x.to_string()));
+        }
+        if let Some(x) = self.screen_power.idle_minutes {
+            v.push(("screen_power.idle_minutes", x.to_string()));
+        }
+        if let Some(x) = self.screen_power.override_decay_minutes {
+            v.push(("screen_power.override_decay_minutes", x.to_string()));
+        }
+        if let Some(x) = self.screen_power.poll_secs {
+            v.push(("screen_power.poll_secs", x.to_string()));
+        }
+        if let Some(x) = self.power.price_per_kwh {
+            v.push(("power.price_per_kwh", x.to_string()));
         }
         v
     }
 
     /// 上書きに固有の規則。読み込みと保存の両方から呼ぶ(1 か所に書く)。
+    /// - 文字列の長さ上限(2048 バイト)
     /// - 3 つの url: 共通の文字の検査(制御文字・空白・`"`・`\`・`@` を拒否、authority は ASCII だけで `%` も不可、
     ///   http(s) で始まり、`Uri` で読めて host が空でなく、port があれば数字)
     /// - agents.url: 画面が無効でも `agents::check_url` を通す。さらに origin(scheme・host・port)が次のどれかと一致すること:
@@ -290,16 +765,270 @@ impl Overlay {
     ///   (b) `base.admin.allowed_hosts` の各要素(host か host:port。port が無ければ scheme の既定ポートだけ)
     ///   設定ファイルの agents.url が https なら、上書きは (b) に書かれていても https だけ(http への格下げは認めない。PRD R5)
     /// - aircraft.url / geoframe.url: 共通の文字の検査だけ(トークンを送らない)
+    /// - 浮動小数点の有限・範囲検査
+    /// - agents / daidai / printer の各間隔・範囲は、画面が無効でも検査する(`Config::validate` は無効時に飛ばすため)
+    /// - room.tiles / rotation.steps / vrm.screens / ui.refresh_screens の件数・形式検査
     pub fn check(&self, base: &Config, base_agents_url: Option<&str>) -> Result<(), String> {
         if let Some(u) = &self.geoframe.url {
+            check_overlay_str_len("geoframe.url", u)?;
             parse_url_strict("geoframe.url", u)?;
         }
+        check_u64_range(
+            "geoframe.photo_interval_secs",
+            self.geoframe.photo_interval_secs,
+            GEOFRAME_PHOTO_INTERVAL_RANGE,
+        )?;
+        check_u64_range(
+            "geoframe.card_secs",
+            self.geoframe.card_secs,
+            GEOFRAME_CARD_SECS_RANGE,
+        )?;
+        check_f64_range(
+            "geoframe.home_radius_km",
+            self.geoframe.home_radius_km,
+            GEOFRAME_HOME_RADIUS_RANGE,
+        )?;
+        check_u64_range(
+            "geoframe.reconnect_min_secs",
+            self.geoframe.reconnect_min_secs,
+            GEOFRAME_RECONNECT_RANGE,
+        )?;
+        check_u64_range(
+            "geoframe.reconnect_max_secs",
+            self.geoframe.reconnect_max_secs,
+            GEOFRAME_RECONNECT_RANGE,
+        )?;
+        if self.geoframe.reconnect_min_secs.is_some() || self.geoframe.reconnect_max_secs.is_some()
+        {
+            let min = self
+                .geoframe
+                .reconnect_min_secs
+                .unwrap_or(base.geoframe.reconnect_min_secs);
+            let max = self
+                .geoframe
+                .reconnect_max_secs
+                .unwrap_or(base.geoframe.reconnect_max_secs);
+            if max < min {
+                return Err("geoframe.reconnect_max_secs は reconnect_min_secs 以上".into());
+            }
+        }
         if let Some(u) = &self.aircraft.url {
+            check_overlay_str_len("aircraft.url", u)?;
             parse_url_strict("aircraft.url", u)?;
+        }
+        check_f64_range(
+            "aircraft.radius_km",
+            self.aircraft.radius_km,
+            AIRCRAFT_RADIUS_RANGE,
+        )?;
+        check_u64_range(
+            "aircraft.poll_secs",
+            self.aircraft.poll_secs,
+            AIRCRAFT_POLL_SECS_RANGE,
+        )?;
+        check_u64_range(
+            "agents.poll_secs",
+            self.agents.poll_secs,
+            AGENTS_POLL_SECS_RANGE,
+        )?;
+        check_u64_range(
+            "agents.timeout_secs",
+            self.agents.timeout_secs,
+            AGENTS_TIMEOUT_SECS_RANGE,
+        )?;
+        check_u64_range(
+            "agents.stale_secs",
+            self.agents.stale_secs,
+            AGENTS_STALE_SECS_RANGE,
+        )?;
+        if self.agents.poll_secs.is_some() || self.agents.stale_secs.is_some() {
+            let poll = self.agents.poll_secs.unwrap_or(base.agents.poll_secs);
+            let stale = self.agents.stale_secs.unwrap_or(base.agents.stale_secs);
+            if stale < poll {
+                return Err("agents.stale_secs は poll_secs 以上".into());
+            }
+        }
+        check_u64_range(
+            "agents.recent_hours",
+            self.agents.recent_hours,
+            AGENTS_RECENT_HOURS_RANGE,
+        )?;
+        check_u64_range(
+            "daidai.poll_secs",
+            self.daidai.poll_secs,
+            DAIDAI_POLL_SECS_RANGE,
+        )?;
+        check_u32_range(
+            "daidai.video_max_fps",
+            self.daidai.video_max_fps,
+            DAIDAI_VIDEO_MAX_FPS_RANGE,
+        )?;
+        check_u64_range(
+            "printer.poll_secs",
+            self.printer.poll_secs,
+            PRINTER_POLL_SECS_RANGE,
+        )?;
+        check_u64_range(
+            "printer.stale_secs",
+            self.printer.stale_secs,
+            PRINTER_STALE_SECS_RANGE,
+        )?;
+        if self.printer.poll_secs.is_some() || self.printer.stale_secs.is_some() {
+            let poll = self.printer.poll_secs.unwrap_or(base.printer.poll_secs);
+            let stale = self.printer.stale_secs.unwrap_or(base.printer.stale_secs);
+            if stale < poll.saturating_mul(2) {
+                return Err("printer.stale_secs は poll_secs × 2 以上、3600 以下".into());
+            }
+        }
+        if let Some(s) = &self.room.forecast_area {
+            check_overlay_str_len("room.forecast_area", s)?;
+        }
+        check_u64_range(
+            "room.history_hours",
+            self.room.history_hours,
+            ROOM_HISTORY_HOURS_RANGE,
+        )?;
+        check_u64_range("room.poll_secs", self.room.poll_secs, ROOM_POLL_SECS_RANGE)?;
+        check_u64_range(
+            "room.history_minutes",
+            self.room.history_minutes,
+            ROOM_HISTORY_MINUTES_RANGE,
+        )?;
+        check_u64_range(
+            "room.forecast_minutes",
+            self.room.forecast_minutes,
+            ROOM_FORECAST_MINUTES_RANGE,
+        )?;
+        if let Some(tiles) = &self.room.tiles {
+            if tiles.len() > miharashi_render::room::MAX_TILES {
+                return Err(format!(
+                    "room.tiles は {} 枚まで",
+                    miharashi_render::room::MAX_TILES
+                ));
+            }
+            for (i, t) in tiles.iter().enumerate() {
+                let at = format!("room.tiles[{i}]");
+                check_overlay_str_len(&format!("{at}.label"), &t.label)?;
+                check_overlay_str_len(&format!("{at}.entity"), &t.entity)?;
+                check_overlay_str_len(&format!("{at}.second"), &t.second)?;
+                let label = t.label.trim();
+                let n = label.chars().count();
+                if n == 0 || n > 32 {
+                    return Err(format!("{at}.label は 1〜32 文字"));
+                }
+                if let Some(ch) = label.chars().find(|&ch| is_forbidden_label_char(ch)) {
+                    return Err(format!("{at}.label に使えない文字 {ch:?} を含む"));
+                }
+                if !is_valid_ha_entity_id(&t.entity) {
+                    return Err(format!(
+                        "{at}.entity は Home Assistant の entity_id 形式(例: sensor.living_temperature)"
+                    ));
+                }
+                if !t.second.is_empty() && !is_valid_ha_entity_id(&t.second) {
+                    return Err(format!(
+                        "{at}.second は Home Assistant の entity_id 形式か空"
+                    ));
+                }
+                if t.warn.is_some_and(|v| !v.is_finite()) {
+                    return Err(format!("{at}.warn は有限な数"));
+                }
+                if t.alert.is_some_and(|v| !v.is_finite()) {
+                    return Err(format!("{at}.alert は有限な数"));
+                }
+                check_u64_range(
+                    &format!("{at}.trend_hours"),
+                    t.trend_hours,
+                    ROOM_HISTORY_HOURS_RANGE,
+                )?;
+            }
+        }
+        if let Some(s) = &self.cube.layout {
+            check_overlay_str_len("cube.layout", s)?;
+        }
+        check_u32_range("cube.fps", self.cube.fps, CUBE_FPS_RANGE)?;
+        if let Some(s) = &self.vrm.region {
+            check_overlay_str_len("vrm.region", s)?;
+        }
+        check_u32_range("vrm.fps", self.vrm.fps, VRM_FPS_RANGE)?;
+        if let Some(list) = &self.vrm.screens {
+            check_string_list("vrm.screens", list, 8)?;
+        }
+        check_u64_range(
+            "rotation.pause_after_input_secs",
+            self.rotation.pause_after_input_secs,
+            ROTATION_PAUSE_RANGE,
+        )?;
+        if let Some(steps) = &self.rotation.steps {
+            if steps.len() > 64 {
+                return Err("rotation.steps は 64 件まで".into());
+            }
+            for (i, st) in steps.iter().enumerate() {
+                check_overlay_str_len(&format!("rotation.steps[{i}].screen"), &st.screen)?;
+                check_u64_range(
+                    &format!("rotation.steps[{i}].secs"),
+                    Some(st.secs),
+                    ROTATION_STEP_SECS_RANGE,
+                )?;
+            }
+        }
+        if let Some(s) = &self.ui.start_screen {
+            check_overlay_str_len("ui.start_screen", s)?;
+        }
+        check_u64_range(
+            "ui.refresh_minutes",
+            self.ui.refresh_minutes,
+            UI_REFRESH_MINUTES_RANGE,
+        )?;
+        if let Some(list) = &self.ui.refresh_screens {
+            check_string_list("ui.refresh_screens", list, 8)?;
+        }
+        check_f64_range(
+            "alerts.disaster_radius_km",
+            self.alerts.disaster_radius_km,
+            ALERTS_RADIUS_RANGE,
+        )?;
+        check_u64_range(
+            "alerts.show_minutes",
+            self.alerts.show_minutes,
+            ALERTS_SHOW_MINUTES_RANGE,
+        )?;
+        check_u64_range(
+            "alerts.quake_poll_secs",
+            self.alerts.quake_poll_secs,
+            ALERTS_QUAKE_POLL_RANGE,
+        )?;
+        check_u64_range(
+            "alerts.disaster_poll_secs",
+            self.alerts.disaster_poll_secs,
+            ALERTS_DISASTER_POLL_RANGE,
+        )?;
+        check_u64_range(
+            "screen_power.idle_minutes",
+            self.screen_power.idle_minutes,
+            SCREEN_POWER_IDLE_RANGE,
+        )?;
+        check_u64_range(
+            "screen_power.override_decay_minutes",
+            self.screen_power.override_decay_minutes,
+            SCREEN_POWER_DECAY_RANGE,
+        )?;
+        check_u64_range(
+            "screen_power.poll_secs",
+            self.screen_power.poll_secs,
+            SCREEN_POWER_POLL_RANGE,
+        )?;
+        if let Some(p) = self.power.price_per_kwh
+            && (!p.is_finite() || !(POWER_PRICE_RANGE.0..=POWER_PRICE_RANGE.1).contains(&p))
+        {
+            return Err(format!(
+                "power.price_per_kwh は {}〜{} の有限な数",
+                POWER_PRICE_RANGE.0, POWER_PRICE_RANGE.1
+            ));
         }
         let Some(u) = &self.agents.url else {
             return Ok(());
         };
+        check_overlay_str_len("agents.url", u)?;
         let (_, origin) = parse_url_strict("agents.url", u)?;
         // 画面が無効でも検査する。check_url は origin だけを受け付ける(パス・クエリ・fragment 付きは Err)
         crate::agents::check_url(u).map_err(|e| format!("agents.url: {e}"))?;
@@ -1009,7 +1738,8 @@ pub struct ConfigDaidai {
 
 /// 3D プリンタの印刷状況(画面 `printer`。Issue #105、設計は docs/printer/design.md)。既定は無効。
 /// 検証は `enabled` のときだけ。エラー文に `host` と `model_dir` の値は入れない(`check-config` の出力は公開の
-/// Issue に貼られうる)。管理ページの上書き(`admin.toml`)では変えられない(つなぐ先と読む場所を変えさせない)。
+/// Issue に貼られうる)。管理ページの上書き(`admin.toml`)では `host`・`model_dir`・`camera` は変えられない
+/// (つなぐ先と読む場所・カメラ制御を守り、`enabled`・`poll_secs`・`stale_secs` だけ変えられる)。
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConfigPrinter {
@@ -1351,19 +2081,22 @@ pub struct Room {
 }
 
 /// 室内センサーのタイル 1 枚。単位は HA のもの(mbar は hPa と書く)。
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RoomTile {
     pub label: String,
     pub entity: String,
     /// 値の右に並べる 2 つ目の entity(玄関の湿度など)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub second: String,
     /// この値以上で黄
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warn: Option<f64>,
     /// この値以上で赤
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert: Option<f64>,
     /// この時間前からの変化で上昇・下降を出す(気圧)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend_hours: Option<u64>,
 }
 
@@ -1394,7 +2127,7 @@ pub struct Rotation {
 }
 
 /// 巡回の手順 1 つ。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RotationStep {
     pub screen: String,
@@ -2074,15 +2807,59 @@ impl Config {
     pub fn value(&self, key: &str) -> Option<String> {
         Some(match key {
             "geoframe.url" => self.geoframe.url.clone(),
+            "geoframe.photo_interval_secs" => self.geoframe.photo_interval_secs.to_string(),
+            "geoframe.card_secs" => self.geoframe.card_secs.to_string(),
+            "geoframe.home_radius_km" => self.geoframe.home_radius_km.to_string(),
+            "geoframe.reconnect_min_secs" => self.geoframe.reconnect_min_secs.to_string(),
+            "geoframe.reconnect_max_secs" => self.geoframe.reconnect_max_secs.to_string(),
             "home_assistant.url" => self.home_assistant.url.clone(),
             "agents.url" => self.agents.url.clone(),
             "agents.token_file" => self.agents.token_file.clone(),
             "agents.enabled" => self.agents.enabled.to_string(),
+            "agents.poll_secs" => self.agents.poll_secs.to_string(),
+            "agents.timeout_secs" => self.agents.timeout_secs.to_string(),
+            "agents.stale_secs" => self.agents.stale_secs.to_string(),
+            "agents.recent_hours" => self.agents.recent_hours.to_string(),
             "aircraft.url" => self.aircraft.url.clone(),
             "aircraft.enabled" => self.aircraft.enabled.to_string(),
+            "aircraft.radius_km" => self.aircraft.radius_km.to_string(),
+            "aircraft.poll_secs" => self.aircraft.poll_secs.to_string(),
             "room.enabled" => self.room.enabled.to_string(),
+            "room.forecast_area" => self.room.forecast_area.clone(),
+            "room.history_hours" => self.room.history_hours.to_string(),
+            "room.poll_secs" => self.room.poll_secs.to_string(),
+            "room.history_minutes" => self.room.history_minutes.to_string(),
+            "room.forecast_minutes" => self.room.forecast_minutes.to_string(),
+            "daidai.enabled" => self.daidai.enabled.to_string(),
+            "daidai.poll_secs" => self.daidai.poll_secs.to_string(),
+            "daidai.video_max_fps" => self.daidai.video_max_fps.to_string(),
+            "printer.enabled" => self.printer.enabled.to_string(),
+            "printer.poll_secs" => self.printer.poll_secs.to_string(),
+            "printer.stale_secs" => self.printer.stale_secs.to_string(),
             "cube.enabled" => self.cube.enabled.to_string(),
+            "cube.layout" => self.cube.layout.clone(),
+            "cube.fps" => self.cube.fps.to_string(),
             "vrm.enabled" => self.vrm.enabled.to_string(),
+            "vrm.screens" => self.vrm.screens.join(", "),
+            "vrm.region" => self.vrm.region.clone(),
+            "vrm.fps" => self.vrm.fps.to_string(),
+            "rotation.enabled" => self.rotation.enabled.to_string(),
+            "rotation.pause_after_input_secs" => self.rotation.pause_after_input_secs.to_string(),
+            "ui.start_screen" => self.ui.start_screen.clone(),
+            "ui.refresh_minutes" => self.ui.refresh_minutes.to_string(),
+            "ui.refresh_screens" => self.ui.refresh_screens.join(", "),
+            "alerts.quake" => self.alerts.quake.to_string(),
+            "alerts.disaster" => self.alerts.disaster.to_string(),
+            "alerts.disaster_radius_km" => self.alerts.disaster_radius_km.to_string(),
+            "alerts.show_minutes" => self.alerts.show_minutes.to_string(),
+            "alerts.quake_poll_secs" => self.alerts.quake_poll_secs.to_string(),
+            "alerts.disaster_poll_secs" => self.alerts.disaster_poll_secs.to_string(),
+            "screen_power.idle_minutes" => self.screen_power.idle_minutes.to_string(),
+            "screen_power.override_decay_minutes" => {
+                self.screen_power.override_decay_minutes.to_string()
+            }
+            "screen_power.poll_secs" => self.screen_power.poll_secs.to_string(),
+            "power.price_per_kwh" => self.power.price_per_kwh.to_string(),
             _ => return None,
         })
     }
@@ -2970,7 +3747,9 @@ mod tests {
         for t in [
             "[panel]\nlisten = \"192.0.2.5:8095\"\n",
             "[agents]\ntoken_file = \"/x\"\n",
-            "[geoframe]\nphoto_interval_secs = 1\n",
+            "[vrm]\nmodel = \"/tmp/m.vrm\"\n",
+            "[printer]\nhost = \"192.0.2.10\"\n",
+            "[screen_power]\nmode_entity = \"input_select.mode\"\n",
             "[home_assistant]\nurl = \"http://192.0.2.10:8123\"\n",
         ] {
             let e = toml::from_str::<Overlay>(t).unwrap_err();
@@ -4641,5 +5420,266 @@ mod tests {
         assert!(o.check(&base, Some("http://192.0.2.10:3773")).is_err());
         let o = overlay("[agents]\nurl = \"http://192.0.2.10:3773\"\n");
         o.check(&base, Some("http://192.0.2.10:3773")).unwrap();
+    }
+
+    #[test]
+    fn ha_entity_id_validation_rejects_injection_and_malformed_ids() {
+        for ok in [
+            "sensor.living_temperature",
+            "sensor.co2_1",
+            "binary_sensor.door_open",
+            "a.b",
+            &format!("sensor.{}", "a".repeat(95)),
+        ] {
+            assert!(is_valid_ha_entity_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "sensor",
+            ".temp",
+            "sensor.",
+            "sensor.a.b",
+            "Sensor.temp",
+            "sensor.Temp",
+            "1sensor.temp",
+            "sensor.temp/../../api",
+            "sensor.temp?foo=1",
+            "sensor.temp#frag",
+            "sensor.temp&x=1",
+            "sensor.temp%20a",
+            "sensor.temp a",
+            "sensor.temp-1",
+            "sensor.日本語",
+            &format!("sensor.{}", "a".repeat(96)),
+            &format!("{}.a", "a".repeat(33)),
+        ] {
+            assert!(!is_valid_ha_entity_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn expanded_overlay_round_trips_tables_arrays_and_empty_lists() {
+        let mut o = Overlay::default();
+        o.room.tiles = Some(vec![
+            RoomTile {
+                label: "リビング温度".into(),
+                entity: "sensor.living_temperature".into(),
+                second: "sensor.living_humidity".into(),
+                warn: Some(28.0),
+                alert: Some(32.5),
+                trend_hours: Some(3),
+            },
+            RoomTile {
+                label: "CO2".into(),
+                entity: "sensor.co2".into(),
+                ..RoomTile::default()
+            },
+        ]);
+        o.rotation.enabled = Some(true);
+        o.rotation.steps = Some(vec![
+            RotationStep {
+                screen: "photo".into(),
+                secs: 600,
+                skip_if_empty: false,
+            },
+            RotationStep {
+                screen: "aircraft".into(),
+                secs: 60,
+                skip_if_empty: true,
+            },
+        ]);
+        o.rotation.pause_after_input_secs = Some(180);
+        o.vrm.screens = Some(vec![]);
+        o.ui.refresh_screens = Some(vec!["status".into(), "aircraft".into()]);
+        o.daidai.enabled = Some(true);
+        o.daidai.video_max_fps = Some(15);
+        o.printer.enabled = Some(true);
+        o.printer.poll_secs = Some(10);
+        o.printer.stale_secs = Some(30);
+        o.power.price_per_kwh = Some(31.5);
+
+        let text = render_overlay(&o).unwrap();
+        let back: Overlay = toml::from_str(&text).unwrap();
+        assert_eq!(back, o, "{text}");
+
+        // 空の配列もテーブルごと消えずに残る
+        let mut empty_tiles = Overlay::default();
+        empty_tiles.room.tiles = Some(vec![]);
+        let empty_text = render_overlay(&empty_tiles).unwrap();
+        let empty_back: Overlay = toml::from_str(&empty_text).unwrap();
+        assert_eq!(empty_back.room.tiles, Some(vec![]), "{empty_text}");
+
+        // entries の要約表記
+        let entries = o.entries();
+        assert!(entries.contains(&("room.tiles", "2 枚".into())));
+        assert!(entries.contains(&("rotation.steps", "2 件".into())));
+        assert!(entries.contains(&("ui.refresh_screens", "status, aircraft".into())));
+        assert!(entries.contains(&("vrm.screens", "".into())));
+
+        // 検証を通る
+        let base = Config::default();
+        o.check(&base, None).unwrap();
+        let mut merged = base.clone();
+        o.apply(&mut merged);
+        assert_eq!(merged.room.tiles.len(), 2);
+        assert_eq!(merged.rotation.steps.len(), 2);
+        assert_eq!(merged.vrm.screens, Vec::<String>::new());
+        assert_eq!(merged.power.price_per_kwh, 31.5);
+    }
+
+    #[test]
+    fn expanded_overlay_checks_disabled_sections_and_restricted_keys() {
+        let base = Config::default();
+        assert!(!base.agents.enabled && !base.daidai.enabled && !base.printer.enabled);
+        for bad in [
+            "[agents]\npoll_secs = 0\n",
+            "[agents]\ntimeout_secs = 61\n",
+            "[agents]\nstale_secs = 1\n",
+            "[agents]\nrecent_hours = 0\n",
+            "[daidai]\npoll_secs = 0\n",
+            "[daidai]\nvideo_max_fps = 31\n",
+            "[printer]\npoll_secs = 1\n",
+            "[printer]\nstale_secs = 5\n",
+            "[printer]\nstale_secs = 3601\n",
+            "[geoframe]\nhome_radius_km = 0.5\n",
+            "[aircraft]\nradius_km = 500.0\n",
+            "[alerts]\ndisaster_radius_km = 0.0\n",
+            "[power]\nprice_per_kwh = -1.0\n",
+            "[power]\nprice_per_kwh = 10001.0\n",
+            "[vrm]\nscreens = [\"photo\", \"photo\"]\n",
+            "[ui]\nrefresh_screens = [\"room\", \"room\"]\n",
+            "[[room.tiles]]\nlabel = \"  \"\nentity = \"sensor.temp\"\n",
+            "[[room.tiles]]\nlabel = \"温度\"\nentity = \"sensor.temp/../../api\"\n",
+            "[[room.tiles]]\nlabel = \"温度\"\nentity = \"sensor.temp\"\nsecond = \"bad/id\"\n",
+            "[[room.tiles]]\nlabel = \"温度\"\nentity = \"sensor.temp\"\ntrend_hours = 0\n",
+            "[[rotation.steps]]\nscreen = \"photo\"\nsecs = 4\n",
+            "[[rotation.steps]]\nscreen = \"photo\"\nsecs = 86401\n",
+        ] {
+            let o = overlay(bad);
+            assert!(o.check(&base, None).is_err(), "{bad}");
+        }
+        // NaN / Inf は拒否
+        let mut o = Overlay::default();
+        o.power.price_per_kwh = Some(f32::NAN);
+        assert!(o.check(&base, None).is_err());
+        let mut o = Overlay::default();
+        o.room.tiles = Some(vec![RoomTile {
+            label: "温度".into(),
+            entity: "sensor.temp".into(),
+            warn: Some(f64::INFINITY),
+            ..RoomTile::default()
+        }]);
+        assert!(o.check(&base, None).is_err());
+        // 7 枚の room.tiles は拒否
+        let mut o = Overlay::default();
+        o.room.tiles = Some(
+            (0..7)
+                .map(|i| RoomTile {
+                    label: format!("T{i}"),
+                    entity: format!("sensor.t{i}"),
+                    ..RoomTile::default()
+                })
+                .collect(),
+        );
+        assert!(o.check(&base, None).is_err());
+        // 65 件の rotation.steps は拒否
+        let mut o = Overlay::default();
+        o.rotation.steps = Some(
+            (0..65)
+                .map(|_| RotationStep {
+                    screen: "photo".into(),
+                    secs: 60,
+                    skip_if_empty: false,
+                })
+                .collect(),
+        );
+        assert!(o.check(&base, None).is_err());
+        // セキュリティ上 TOML 専用のキーはすべて unknown field として拒否される
+        for forbidden in [
+            "[home_assistant]\nurl = \"http://192.0.2.10:8123\"\n",
+            "[screen_power]\npresence_entity = \"person.a\"\n",
+            "[screen_power]\nmode_entity = \"input_select.mode\"\n",
+            "[printer]\nhost = \"192.0.2.10\"\n",
+            "[printer]\nmodel_dir = \"/tmp\"\n",
+            "[printer]\ncamera = \"auto\"\n",
+            "[daidai]\nsource = \"file\"\n",
+            "[daidai]\nfeed_path = \"/tmp/feed.json\"\n",
+            "[daidai]\navatar_dir = \"/tmp/avatar\"\n",
+            "[daidai]\nnotice_state_path = \"/tmp/n.json\"\n",
+            "[vrm]\nmodel = \"/tmp/m.vrm\"\n",
+            "[ui]\nfont = \"/tmp/f.ttc\"\n",
+            "[power]\nstate_file = \"/tmp/e.json\"\n",
+            "[power]\nrapl_helper_file = \"/tmp/r\"\n",
+            "[alerts]\ndemo_after_secs = 10\n",
+            "[agents]\ntoken_file = \"/tmp/t\"\n",
+            "[agents]\nrotation_state_dir = \"/tmp/s\"\n",
+            "[[agents.extra_servers]]\nid = \"x\"\nurl = \"http://192.0.2.11:3773\"\ntoken_file = \"/tmp/x\"\n",
+            "[panel]\nlisten = \"192.0.2.1:8790\"\n",
+            "[admin]\nenabled = false\n",
+            "[display]\nrenderer = \"cpu\"\n",
+            "[runtime]\nseat = \"auto\"\n",
+            "[input]\ndevices = []\n",
+            "[metrics]\ninterval_secs = 1\n",
+            "[gl_check]\nenabled = true\n",
+        ] {
+            assert!(toml::from_str::<Overlay>(forbidden).is_err(), "{forbidden}");
+        }
+        // room.tiles の label に制御文字・bidi を拒否
+        let mut o = Overlay::default();
+        o.room.tiles = Some(vec![RoomTile {
+            label: "温度\u{202E}x".into(),
+            entity: "sensor.temp".into(),
+            ..RoomTile::default()
+        }]);
+        assert!(o.check(&base, None).is_err());
+    }
+
+    #[test]
+    fn expanded_overlay_enforces_upper_bounds_and_reconnect_order() {
+        let base = Config::default();
+        for bad in [
+            "[geoframe]\nphoto_interval_secs = 86401\n",
+            "[geoframe]\ncard_secs = 3601\n",
+            "[geoframe]\nreconnect_min_secs = 3601\n",
+            "[geoframe]\nreconnect_max_secs = 3601\n",
+            "[geoframe]\nreconnect_min_secs = 120\n",
+            "[room]\nhistory_hours = 169\n",
+            "[room]\npoll_secs = 3601\n",
+            "[room]\nhistory_minutes = 1441\n",
+            "[room]\nforecast_minutes = 1441\n",
+            "[aircraft]\npoll_secs = 3601\n",
+            "[rotation]\npause_after_input_secs = 86401\n",
+            "[ui]\nrefresh_minutes = 1441\n",
+            "[alerts]\nshow_minutes = 1441\n",
+            "[alerts]\nquake_poll_secs = 3601\n",
+            "[alerts]\ndisaster_poll_secs = 3601\n",
+            "[screen_power]\nidle_minutes = 1441\n",
+            "[screen_power]\noverride_decay_minutes = 1441\n",
+            "[screen_power]\npoll_secs = 3601\n",
+            "[cube]\nfps = 241\n",
+            "[vrm]\nfps = 61\n",
+        ] {
+            let o = overlay(bad);
+            assert!(o.check(&base, None).is_err(), "{bad}");
+        }
+        // u64::MAX は Overlay::check で拒否される(TOML 変換エラーにしない)
+        let mut o = Overlay::default();
+        o.screen_power.idle_minutes = Some(u64::MAX);
+        assert!(o.check(&base, None).is_err());
+        let mut o = Overlay::default();
+        o.geoframe.photo_interval_secs = Some(u64::MAX);
+        assert!(o.check(&base, None).is_err());
+        // 境界のちょうど上端は通る
+        for ok in [
+            "[geoframe]\nphoto_interval_secs = 86400\ncard_secs = 3600\nreconnect_min_secs = 3600\nreconnect_max_secs = 3600\n",
+            "[room]\nhistory_hours = 168\npoll_secs = 3600\nhistory_minutes = 1440\nforecast_minutes = 1440\n",
+            "[aircraft]\npoll_secs = 3600\n",
+            "[rotation]\npause_after_input_secs = 86400\n",
+            "[ui]\nrefresh_minutes = 1440\n",
+            "[alerts]\nshow_minutes = 1440\nquake_poll_secs = 3600\ndisaster_poll_secs = 3600\n",
+            "[screen_power]\nidle_minutes = 1440\noverride_decay_minutes = 1440\npoll_secs = 3600\n",
+        ] {
+            overlay(ok).check(&base, None).unwrap();
+        }
     }
 }

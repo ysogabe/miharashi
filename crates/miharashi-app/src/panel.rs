@@ -89,6 +89,7 @@ enum Route {
     AdminOverview,
     AdminRestart,
     AdminConfig,
+    AdminHaSensors,
     /// `/admin`、`/admin/app.js`、`/admin/app.css`(静的ファイル。T5)
     AdminPage,
     /// 管理の名前空間にあるが、表に無い経路
@@ -111,6 +112,7 @@ impl Route {
             "/api/v1/admin/overview" => (Route::AdminOverview, Auth::Admin),
             "/api/v1/admin/restart" => (Route::AdminRestart, Auth::Admin),
             "/api/v1/admin/config" => (Route::AdminConfig, Auth::Admin),
+            "/api/v1/admin/ha/sensors" => (Route::AdminHaSensors, Auth::Admin),
             "/admin" | "/admin/app.js" | "/admin/app.css" => (Route::AdminPage, Auth::Open),
             p if p == "/api/v1/admin"
                 || p.starts_with("/api/v1/admin/")
@@ -128,6 +130,7 @@ impl Route {
             Route::AdminOverview
                 | Route::AdminRestart
                 | Route::AdminConfig
+                | Route::AdminHaSensors
                 | Route::AdminPage
                 | Route::AdminOther
         )
@@ -137,9 +140,11 @@ impl Route {
     fn allows(self, method: &Method) -> bool {
         match self {
             Route::Healthz | Route::Unknown | Route::AdminOther => true,
-            Route::Status | Route::Events | Route::AdminOverview | Route::AdminPage => {
-                *method == Method::Get
-            }
+            Route::Status
+            | Route::Events
+            | Route::AdminOverview
+            | Route::AdminHaSensors
+            | Route::AdminPage => *method == Method::Get,
             Route::Input
             | Route::Screen
             | Route::Display
