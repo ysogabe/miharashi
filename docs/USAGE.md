@@ -468,17 +468,21 @@ printer-check: errors=0
 
 ### 管理ページ(ブラウザ)
 
-SSH で設定ファイルを直さなくても、ブラウザから画面の有効/無効と接続先を変え、キオスクを再起動できます。設計は [管理ページの設計](admin-web/design.md) にあります。
+SSH で設定ファイルを直さなくても、ブラウザから画面の有効/無効・接続先・室内センサータイル・自動巡回・表示/アラート・電源タイマーなどを変え、キオスクを再起動できます。設計は [管理ページの設計](admin-web/design.md) にあります。
 
 できること:
 
-- 画面の有効/無効(`agents`・`aircraft`・`room`・`cube`・`vrm`)。
-- 接続先の変更。GEOFRAME(`geoframe.url`)、tar1090(`aircraft.url`)、T3(`agents.url`。`allowed_hosts` の範囲だけ)。
-- 保存した値を反映するキオスクの再起動。保存しただけでは今の表示は変わらず、再起動すると効きます(ページに「効いている値」「ファイルの値」「上書き」「次回起動」が並びます)。
+- 画面設定: `geoframe`(URL・切替間隔・カード時間・自宅半径・再接続間隔)、`room`(有効/無効・予報地域・履歴時間・**センサータイル最大 6 枚の編集と HA センサー一覧からの選択**・取得間隔)、`aircraft`(有効/無効・URL・半径・間隔)、`agents`(有効/無効・URL(`allowed_hosts` の範囲)・表示/取得間隔)、`daidai`(有効/無効・動画 fps・間隔)、`printer`(有効/無効・取得/stale 秒数)、`cube`(有効/無効・レイアウト・fps)、`vrm`(有効/無効・対象画面・領域・fps)。
+- 自動巡回(`rotation`): 有効/無効、操作後の停止秒数、巡回ステップ(追加・削除・並替・秒数プリセット・`skip_if_empty`・1 周プレビュー)。
+- 表示・アラート(`ui`・`alerts`): 起動時の画面、焼き付き対策(間隔・対象画面)、地震・災害アラート(有効/無効・半径・表示時間・取得間隔)。
+- 電源・電力(`screen_power`・`power`): 不在消灯・オーバーライド減衰・問い合わせ間隔、電気代単価(`price_per_kwh`)。
+- Home Assistant の `sensor.*` 一覧の取得(`GET /api/v1/admin/ha/sensors`。読み取り専用。トークン値や `sensor.*` 以外のエンティティは返しません)。
+- 保存した値を反映するキオスクの再起動。ファイル値と違う項目を自動で上書き扱いにして差分を確認でき、保存しただけでは今の表示は変わらず、再起動すると効きます。
 
 できないこと:
 
 - Home Assistant の接続先(`home_assistant.url`)は**表示だけ**です。変えるには SSH で設定ファイルを直します。
+- `printer.host`・`printer.model_dir`・`printer.camera`、`screen_power.presence_entity`・`mode_entity`、`vrm.model`、`daidai.feed_path`・`avatar_dir`・`notice_state_path`、`agents.extra_servers`、`ui.font`、`power.state_file` などの秘密・ローカルパス・接続制御項目は設定ファイル専用です。
 - トークンは入力できません。各トークンのファイルは、置いてあるか・権限が合っているかだけを表示します。
 - 設定ファイル全体は編集しません。管理ページが書くのは、下の上書きファイルだけです。
 

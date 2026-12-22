@@ -109,6 +109,7 @@ flowchart LR
 | GET | `/api/v1/admin/overview` | 管理トークン。管理ページが読む状態(効いている値・上書き・次回起動・取得元・トークンの状態) |
 | PUT | `/api/v1/admin/config` | 管理トークン。上書きの保存(世代の比較、検証、原子的な書き込み)。`409`・`400`・`413` |
 | POST | `/api/v1/admin/restart` | 管理トークン。キオスクの再起動。`202`、起動から 120 秒未満は `429` |
+| GET | `/api/v1/admin/ha/sensors` | 管理トークン。Home Assistant の `sensor.*` 一覧を読み取り専用で返す(リダイレクト不追跡、最大 500 件、同時 1 本まで) |
 | OPTIONS | `/api/v1/admin/*` ほか全部 | `405`(CORS の事前確認には応えない) |
 
 - `screen.page`: 状況画面の `OVERVIEW` / `DETAILS`。ページのない画面では `null`。

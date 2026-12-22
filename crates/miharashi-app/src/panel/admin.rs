@@ -2,7 +2,8 @@
 //! 管理の `Request` をここの管理ワーカー(1 本)に渡す。本文の読み取り・処理・応答はワーカーで行うので、
 //! 遅いクライアントがいても操作パネルのキーは待たされない。
 //!
-//! 今ある経路: `GET /api/v1/admin/overview`、`POST /api/v1/admin/restart`、`PUT /api/v1/admin/config`。
+//! 今ある経路: `GET /api/v1/admin/overview`、`POST /api/v1/admin/restart`、`PUT /api/v1/admin/config`、
+//! `GET /api/v1/admin/ha/sensors`。
 //! 静的ファイル `/admin`、`/admin/app.js`、`/admin/app.css` も同じワーカーで返す(埋め込み。認証なし)。
 use super::{
     AdminSources, HttpError, PanelInput, RateLimit, Reaper, Route, Shared, TokenState,
@@ -80,8 +81,10 @@ struct Ctx {
     loaded: LoadedConfig,
     started: Instant,
     sources: AdminSources,
-    /// `restart` と、T3 の `PUT config` で共有する(1 秒に 5 回)
+    /// `restart`・`PUT config`・`ha/sensors` で共有する(1 秒に 5 回)
     limiter: Mutex<RateLimit>,
+    /// HA センサー一覧の取得中(同時に 1 本まで)
+    ha_sensors_busy: Arc<AtomicBool>,
     /// 再起動を受け付けて、終了を待っている
     restart_requested: AtomicBool,
     shared: Arc<Shared>,
@@ -154,6 +157,7 @@ pub(super) fn prepare(
         started: ctx.started,
         sources: ctx.sources,
         limiter: Mutex::new(RateLimit::new(5)),
+        ha_sensors_busy: Arc::new(AtomicBool::new(false)),
         restart_requested: AtomicBool::new(false),
         shared: shared.clone(),
         keys: keys.clone(),
@@ -208,6 +212,7 @@ fn handle(job: Job, ctx: &Ctx) {
         }
         Route::AdminRestart => restart(req, ctx, &who),
         Route::AdminConfig => put_config(req, ctx, &who, &body),
+        Route::AdminHaSensors => spawn_ha_sensors(req, ctx, &who),
         Route::AdminPage => {
             let resp = static_file(req.url().split('?').next().unwrap_or(""));
             let _ = req.respond(resp);
@@ -237,6 +242,7 @@ fn static_file(path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     };
     let h = |name: &str, value: &str| Header::from_bytes(name, value).unwrap();
     Response::from_data(body.as_bytes().to_vec())
+        .with_chunked_threshold(usize::MAX)
         .with_header(h("Content-Type", content_type))
         .with_header(h("Content-Security-Policy", PAGE_CSP))
         .with_header(h("X-Frame-Options", "DENY"))
@@ -385,36 +391,857 @@ fn rfc3339(t: chrono::DateTime<chrono::Local>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }
 
-/// 管理ページに見せる項目。(キー, 種類)。`home_assistant.url` は表示だけ。
-const ITEMS: [(&str, &str); 9] = [
-    ("geoframe.url", "url"),
-    ("home_assistant.url", "readonly"),
-    ("agents.url", "url"),
-    ("agents.enabled", "bool"),
-    ("aircraft.url", "url"),
-    ("aircraft.enabled", "bool"),
-    ("room.enabled", "bool"),
-    ("cube.enabled", "bool"),
-    ("vrm.enabled", "bool"),
-];
+/// 管理ページに見せる 1 項目の定義。
+struct ItemSpec {
+    key: &'static str,
+    section: &'static str,
+    kind: &'static str,
+    label: &'static str,
+    note: Option<&'static str>,
+    unit: Option<&'static str>,
+    min: Option<f64>,
+    max: Option<f64>,
+    step: Option<f64>,
+    options: &'static [&'static str],
+    advanced: bool,
+}
 
-fn item_note(key: &str) -> Option<&'static str> {
-    match key {
-        "room.enabled" => Some("HA の url か room.forecast_area が無いと画面は出ない"),
-        "vrm.enabled" => Some("有効にするには vrm.model と vrm.screens が設定ファイルに要る"),
-        "agents.url" => Some("ホストは allowed_hosts の範囲"),
-        "home_assistant.url" => Some("設定ファイルでだけ変えられる"),
-        _ => None,
+const fn item_spec(
+    key: &'static str,
+    section: &'static str,
+    kind: &'static str,
+    label: &'static str,
+) -> ItemSpec {
+    ItemSpec {
+        key,
+        section,
+        kind,
+        label,
+        note: None,
+        unit: None,
+        min: None,
+        max: None,
+        step: None,
+        options: &[],
+        advanced: false,
     }
 }
 
-/// `Config::value` の文字列を、種類に合った JSON の値にする。
-fn typed(kind: &str, s: &str) -> Value {
-    if kind == "bool" {
-        Value::Bool(s == "true")
-    } else {
-        Value::String(s.to_string())
+impl ItemSpec {
+    const fn note(mut self, note: &'static str) -> Self {
+        self.note = Some(note);
+        self
     }
+
+    const fn options(mut self, options: &'static [&'static str]) -> Self {
+        self.options = options;
+        self
+    }
+
+    const fn unit(mut self, unit: &'static str) -> Self {
+        self.unit = Some(unit);
+        self
+    }
+
+    const fn range_u64(mut self, (min, max): (u64, u64), step: f64) -> Self {
+        self.min = Some(min as f64);
+        self.max = Some(max as f64);
+        self.step = Some(step);
+        self
+    }
+
+    const fn range_u32(mut self, (min, max): (u32, u32), step: f64) -> Self {
+        self.min = Some(min as f64);
+        self.max = Some(max as f64);
+        self.step = Some(step);
+        self
+    }
+
+    const fn range_f64(mut self, (min, max): (f64, f64), step: f64) -> Self {
+        self.min = Some(min);
+        self.max = Some(max);
+        self.step = Some(step);
+        self
+    }
+
+    const fn range_f32(mut self, (min, max): (f32, f32), step: f64) -> Self {
+        self.min = Some(min as f64);
+        self.max = Some(max as f64);
+        self.step = Some(step);
+        self
+    }
+
+    const fn advanced(mut self) -> Self {
+        self.advanced = true;
+        self
+    }
+}
+
+const CUBE_LAYOUTS: &[&str] = &["full", "third", "both"];
+const VRM_SCREENS: &[&str] = &["photo", "agents"];
+const VRM_REGIONS: &[&str] = &["left", "center", "right"];
+const START_SCREENS: &[&str] = &[
+    "status",
+    "photo",
+    "room",
+    "aircraft",
+    "agents",
+    "daidai",
+    "printer",
+    "cube",
+    "cube-third",
+    "dirty-a",
+    "dirty-b",
+];
+const REFRESH_SCREENS: &[&str] = &["status", "photo", "room", "aircraft"];
+
+/// 管理ページに見せる全項目。`home_assistant.url` は表示だけ。
+const ITEMS: [ItemSpec; 53] = [
+    // geoframe (6)
+    item_spec("geoframe.url", "geoframe", "url", "GEOFRAME の URL"),
+    item_spec(
+        "geoframe.photo_interval_secs",
+        "geoframe",
+        "int",
+        "写真の切替間隔",
+    )
+    .unit("秒")
+    .range_u64(config::GEOFRAME_PHOTO_INTERVAL_RANGE, 1.0),
+    item_spec(
+        "geoframe.card_secs",
+        "geoframe",
+        "int",
+        "旅・季節カードの表示時間",
+    )
+    .unit("秒")
+    .range_u64(config::GEOFRAME_CARD_SECS_RANGE, 1.0),
+    item_spec(
+        "geoframe.home_radius_km",
+        "geoframe",
+        "float",
+        "自宅判定の半径",
+    )
+    .unit("km")
+    .range_f64(config::GEOFRAME_HOME_RADIUS_RANGE, 1.0),
+    item_spec(
+        "geoframe.reconnect_min_secs",
+        "geoframe",
+        "int",
+        "再接続の最小間隔",
+    )
+    .unit("秒")
+    .range_u64(config::GEOFRAME_RECONNECT_RANGE, 1.0)
+    .advanced(),
+    item_spec(
+        "geoframe.reconnect_max_secs",
+        "geoframe",
+        "int",
+        "再接続の最大間隔",
+    )
+    .unit("秒")
+    .range_u64(config::GEOFRAME_RECONNECT_RANGE, 1.0)
+    .advanced(),
+    // home_assistant (1)
+    item_spec(
+        "home_assistant.url",
+        "home_assistant",
+        "readonly",
+        "Home Assistant の URL",
+    )
+    .note("設定ファイルでだけ変えられる"),
+    // room (7)
+    item_spec("room.enabled", "room", "bool", "室内の画面")
+        .note("HA の url か room.forecast_area が無いと画面は出ない"),
+    item_spec(
+        "room.forecast_area",
+        "room",
+        "string",
+        "天気予報の地域コード",
+    )
+    .note("気象庁 class10 の 6 桁コード(例: 130010)。空なら HA の自宅位置から自動判定"),
+    item_spec("room.history_hours", "room", "int", "履歴グラフの範囲")
+        .unit("時間")
+        .range_u64(config::ROOM_HISTORY_HOURS_RANGE, 1.0),
+    item_spec("room.tiles", "room", "room_tiles", "室内センサーのタイル")
+        .note("最大 6 枚。HA からセンサー一覧を取得して選べます"),
+    item_spec("room.poll_secs", "room", "int", "センサーの取得間隔")
+        .unit("秒")
+        .range_u64(config::ROOM_POLL_SECS_RANGE, 1.0)
+        .advanced(),
+    item_spec("room.history_minutes", "room", "int", "履歴の更新間隔")
+        .unit("分")
+        .range_u64(config::ROOM_HISTORY_MINUTES_RANGE, 1.0)
+        .advanced(),
+    item_spec("room.forecast_minutes", "room", "int", "天気予報の更新間隔")
+        .unit("分")
+        .range_u64(config::ROOM_FORECAST_MINUTES_RANGE, 1.0)
+        .advanced(),
+    // aircraft (4)
+    item_spec("aircraft.enabled", "aircraft", "bool", "航空機の画面"),
+    item_spec("aircraft.url", "aircraft", "url", "tar1090 の URL"),
+    item_spec(
+        "aircraft.radius_km",
+        "aircraft",
+        "float",
+        "レーダー表示半径",
+    )
+    .unit("km")
+    .range_f64(config::AIRCRAFT_RADIUS_RANGE, 1.0),
+    item_spec("aircraft.poll_secs", "aircraft", "int", "機体の取得間隔")
+        .unit("秒")
+        .range_u64(config::AIRCRAFT_POLL_SECS_RANGE, 1.0)
+        .advanced(),
+    // agents (6)
+    item_spec("agents.enabled", "agents", "bool", "T3(エージェント)画面"),
+    item_spec("agents.url", "agents", "url", "T3(エージェント)の URL")
+        .note("ホストは allowed_hosts の範囲"),
+    item_spec(
+        "agents.recent_hours",
+        "agents",
+        "int",
+        "最近の活動とみなす時間",
+    )
+    .unit("時間")
+    .range_u64(config::AGENTS_RECENT_HOURS_RANGE, 1.0),
+    item_spec("agents.stale_secs", "agents", "int", "古いとみなす秒数")
+        .unit("秒")
+        .range_u64(config::AGENTS_STALE_SECS_RANGE, 1.0),
+    item_spec("agents.poll_secs", "agents", "int", "取得間隔")
+        .unit("秒")
+        .range_u64(config::AGENTS_POLL_SECS_RANGE, 1.0)
+        .advanced(),
+    item_spec("agents.timeout_secs", "agents", "int", "通信タイムアウト")
+        .unit("秒")
+        .range_u64(config::AGENTS_TIMEOUT_SECS_RANGE, 1.0)
+        .advanced(),
+    // daidai (3)
+    item_spec("daidai.enabled", "daidai", "bool", "だいだい画面"),
+    item_spec(
+        "daidai.video_max_fps",
+        "daidai",
+        "int",
+        "ポーズ動画の上限 fps",
+    )
+    .unit("fps")
+    .range_u32(config::DAIDAI_VIDEO_MAX_FPS_RANGE, 1.0),
+    item_spec("daidai.poll_secs", "daidai", "int", "フィードの読込間隔")
+        .unit("秒")
+        .range_u64(config::DAIDAI_POLL_SECS_RANGE, 1.0)
+        .advanced(),
+    // printer (3)
+    item_spec("printer.enabled", "printer", "bool", "3D プリンタ画面")
+        .note("有効にするには設定ファイルで printer.host の設定が必要"),
+    item_spec("printer.poll_secs", "printer", "int", "状態の取得間隔")
+        .unit("秒")
+        .range_u64(config::PRINTER_POLL_SECS_RANGE, 1.0),
+    item_spec("printer.stale_secs", "printer", "int", "古いとみなす秒数")
+        .unit("秒")
+        .range_u64(config::PRINTER_STALE_SECS_RANGE, 1.0),
+    // cube (3)
+    item_spec("cube.enabled", "cube", "bool", "キューブの画面"),
+    item_spec("cube.layout", "cube", "select", "レイアウト").options(CUBE_LAYOUTS),
+    item_spec("cube.fps", "cube", "int", "上限 fps")
+        .unit("fps")
+        .range_u32(config::CUBE_FPS_RANGE, 1.0)
+        .note("0 は上限なし(vsync のみ)"),
+    // vrm (4)
+    item_spec("vrm.enabled", "vrm", "bool", "VRM の画面")
+        .note("有効にするには設定ファイルに vrm.model と、1 つ以上の vrm.screens が要る"),
+    item_spec("vrm.screens", "vrm", "multi_select", "表示する画面").options(VRM_SCREENS),
+    item_spec("vrm.region", "vrm", "select", "表示位置").options(VRM_REGIONS),
+    item_spec("vrm.fps", "vrm", "int", "上限 fps")
+        .unit("fps")
+        .range_u32(config::VRM_FPS_RANGE, 1.0),
+    // rotation (3)
+    item_spec("rotation.enabled", "rotation", "bool", "自動巡回")
+        .note("有効にすると ui.start_screen より最初の手順が優先される"),
+    item_spec(
+        "rotation.pause_after_input_secs",
+        "rotation",
+        "int",
+        "操作後に一時停止する時間",
+    )
+    .unit("秒")
+    .range_u64(config::ROTATION_PAUSE_RANGE, 1.0),
+    item_spec(
+        "rotation.steps",
+        "rotation",
+        "rotation_steps",
+        "巡回ステップ",
+    )
+    .note("最大 64 件。無効な画面の手順は実行時にスキップされる"),
+    // ui (3)
+    item_spec("ui.start_screen", "ui", "select", "起動時の画面").options(START_SCREENS),
+    item_spec("ui.refresh_minutes", "ui", "int", "焼き付き対策の間隔")
+        .unit("分")
+        .range_u64(config::UI_REFRESH_MINUTES_RANGE, 1.0)
+        .note("0 なら焼き付き対策を行わない"),
+    item_spec(
+        "ui.refresh_screens",
+        "ui",
+        "multi_select",
+        "焼き付き対策の対象画面",
+    )
+    .options(REFRESH_SCREENS),
+    // alerts (6)
+    item_spec("alerts.quake", "alerts", "bool", "地震アラート"),
+    item_spec("alerts.disaster", "alerts", "bool", "災害アラート"),
+    item_spec(
+        "alerts.disaster_radius_km",
+        "alerts",
+        "float",
+        "災害アラートの半径",
+    )
+    .unit("km")
+    .range_f64(config::ALERTS_RADIUS_RANGE, 1.0),
+    item_spec("alerts.show_minutes", "alerts", "int", "表示を続ける時間")
+        .unit("分")
+        .range_u64(config::ALERTS_SHOW_MINUTES_RANGE, 1.0),
+    item_spec(
+        "alerts.quake_poll_secs",
+        "alerts",
+        "int",
+        "地震情報の取得間隔",
+    )
+    .unit("秒")
+    .range_u64(config::ALERTS_QUAKE_POLL_RANGE, 1.0)
+    .advanced(),
+    item_spec(
+        "alerts.disaster_poll_secs",
+        "alerts",
+        "int",
+        "警報の取得間隔",
+    )
+    .unit("秒")
+    .range_u64(config::ALERTS_DISASTER_POLL_RANGE, 1.0)
+    .advanced(),
+    // screen_power (3)
+    item_spec(
+        "screen_power.idle_minutes",
+        "screen_power",
+        "int",
+        "不在で消灯するまでの時間",
+    )
+    .unit("分")
+    .range_u64(config::SCREEN_POWER_IDLE_RANGE, 1.0),
+    item_spec(
+        "screen_power.override_decay_minutes",
+        "screen_power",
+        "int",
+        "HA 切断時に自動へ戻す時間",
+    )
+    .unit("分")
+    .range_u64(config::SCREEN_POWER_DECAY_RANGE, 1.0),
+    item_spec(
+        "screen_power.poll_secs",
+        "screen_power",
+        "int",
+        "HA への問い合わせ間隔",
+    )
+    .unit("秒")
+    .range_u64(config::SCREEN_POWER_POLL_RANGE, 1.0)
+    .advanced(),
+    // power (1)
+    item_spec("power.price_per_kwh", "power", "float", "電気代の単価")
+        .unit("円/kWh")
+        .range_f32(config::POWER_PRICE_RANGE, 0.1)
+        .note("0 なら電気代を表示しない"),
+];
+
+fn json_f32(v: f32) -> Value {
+    if !v.is_finite() {
+        return Value::Null;
+    }
+    let clean = format!("{v}").parse::<f64>().unwrap_or(v as f64);
+    json!(clean)
+}
+
+fn config_item_value(cfg: &Config, key: &str) -> Value {
+    match key {
+        "geoframe.url" => json!(cfg.geoframe.url),
+        "geoframe.photo_interval_secs" => json!(cfg.geoframe.photo_interval_secs),
+        "geoframe.card_secs" => json!(cfg.geoframe.card_secs),
+        "geoframe.home_radius_km" => json!(cfg.geoframe.home_radius_km),
+        "geoframe.reconnect_min_secs" => json!(cfg.geoframe.reconnect_min_secs),
+        "geoframe.reconnect_max_secs" => json!(cfg.geoframe.reconnect_max_secs),
+        "home_assistant.url" => json!(cfg.home_assistant.url),
+        "room.enabled" => json!(cfg.room.enabled),
+        "room.forecast_area" => json!(cfg.room.forecast_area),
+        "room.history_hours" => json!(cfg.room.history_hours),
+        "room.tiles" => serde_json::to_value(&cfg.room.tiles).unwrap_or_else(|_| json!([])),
+        "room.poll_secs" => json!(cfg.room.poll_secs),
+        "room.history_minutes" => json!(cfg.room.history_minutes),
+        "room.forecast_minutes" => json!(cfg.room.forecast_minutes),
+        "aircraft.enabled" => json!(cfg.aircraft.enabled),
+        "aircraft.url" => json!(cfg.aircraft.url),
+        "aircraft.radius_km" => json!(cfg.aircraft.radius_km),
+        "aircraft.poll_secs" => json!(cfg.aircraft.poll_secs),
+        "agents.enabled" => json!(cfg.agents.enabled),
+        "agents.url" => json!(cfg.agents.url),
+        "agents.recent_hours" => json!(cfg.agents.recent_hours),
+        "agents.stale_secs" => json!(cfg.agents.stale_secs),
+        "agents.poll_secs" => json!(cfg.agents.poll_secs),
+        "agents.timeout_secs" => json!(cfg.agents.timeout_secs),
+        "daidai.enabled" => json!(cfg.daidai.enabled),
+        "daidai.video_max_fps" => json!(cfg.daidai.video_max_fps),
+        "daidai.poll_secs" => json!(cfg.daidai.poll_secs),
+        "printer.enabled" => json!(cfg.printer.enabled),
+        "printer.poll_secs" => json!(cfg.printer.poll_secs),
+        "printer.stale_secs" => json!(cfg.printer.stale_secs),
+        "cube.enabled" => json!(cfg.cube.enabled),
+        "cube.layout" => json!(cfg.cube.layout),
+        "cube.fps" => json!(cfg.cube.fps),
+        "vrm.enabled" => json!(cfg.vrm.enabled),
+        "vrm.screens" => json!(cfg.vrm.screens),
+        "vrm.region" => json!(cfg.vrm.region),
+        "vrm.fps" => json!(cfg.vrm.fps),
+        "rotation.enabled" => json!(cfg.rotation.enabled),
+        "rotation.pause_after_input_secs" => json!(cfg.rotation.pause_after_input_secs),
+        "rotation.steps" => serde_json::to_value(&cfg.rotation.steps).unwrap_or_else(|_| json!([])),
+        "ui.start_screen" => json!(cfg.ui.start_screen),
+        "ui.refresh_minutes" => json!(cfg.ui.refresh_minutes),
+        "ui.refresh_screens" => json!(cfg.ui.refresh_screens),
+        "alerts.quake" => json!(cfg.alerts.quake),
+        "alerts.disaster" => json!(cfg.alerts.disaster),
+        "alerts.disaster_radius_km" => json!(cfg.alerts.disaster_radius_km),
+        "alerts.show_minutes" => json!(cfg.alerts.show_minutes),
+        "alerts.quake_poll_secs" => json!(cfg.alerts.quake_poll_secs),
+        "alerts.disaster_poll_secs" => json!(cfg.alerts.disaster_poll_secs),
+        "screen_power.idle_minutes" => json!(cfg.screen_power.idle_minutes),
+        "screen_power.override_decay_minutes" => json!(cfg.screen_power.override_decay_minutes),
+        "screen_power.poll_secs" => json!(cfg.screen_power.poll_secs),
+        "power.price_per_kwh" => json_f32(cfg.power.price_per_kwh),
+        _ => Value::Null,
+    }
+}
+
+fn overlay_item_value(ov: &Overlay, key: &str) -> Value {
+    match key {
+        "geoframe.url" => json!(ov.geoframe.url),
+        "geoframe.photo_interval_secs" => json!(ov.geoframe.photo_interval_secs),
+        "geoframe.card_secs" => json!(ov.geoframe.card_secs),
+        "geoframe.home_radius_km" => json!(ov.geoframe.home_radius_km),
+        "geoframe.reconnect_min_secs" => json!(ov.geoframe.reconnect_min_secs),
+        "geoframe.reconnect_max_secs" => json!(ov.geoframe.reconnect_max_secs),
+        "room.enabled" => json!(ov.room.enabled),
+        "room.forecast_area" => json!(ov.room.forecast_area),
+        "room.history_hours" => json!(ov.room.history_hours),
+        "room.tiles" => ov
+            .room
+            .tiles
+            .as_ref()
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or(Value::Null),
+        "room.poll_secs" => json!(ov.room.poll_secs),
+        "room.history_minutes" => json!(ov.room.history_minutes),
+        "room.forecast_minutes" => json!(ov.room.forecast_minutes),
+        "aircraft.enabled" => json!(ov.aircraft.enabled),
+        "aircraft.url" => json!(ov.aircraft.url),
+        "aircraft.radius_km" => json!(ov.aircraft.radius_km),
+        "aircraft.poll_secs" => json!(ov.aircraft.poll_secs),
+        "agents.enabled" => json!(ov.agents.enabled),
+        "agents.url" => json!(ov.agents.url),
+        "agents.recent_hours" => json!(ov.agents.recent_hours),
+        "agents.stale_secs" => json!(ov.agents.stale_secs),
+        "agents.poll_secs" => json!(ov.agents.poll_secs),
+        "agents.timeout_secs" => json!(ov.agents.timeout_secs),
+        "daidai.enabled" => json!(ov.daidai.enabled),
+        "daidai.video_max_fps" => json!(ov.daidai.video_max_fps),
+        "daidai.poll_secs" => json!(ov.daidai.poll_secs),
+        "printer.enabled" => json!(ov.printer.enabled),
+        "printer.poll_secs" => json!(ov.printer.poll_secs),
+        "printer.stale_secs" => json!(ov.printer.stale_secs),
+        "cube.enabled" => json!(ov.cube.enabled),
+        "cube.layout" => json!(ov.cube.layout),
+        "cube.fps" => json!(ov.cube.fps),
+        "vrm.enabled" => json!(ov.vrm.enabled),
+        "vrm.screens" => json!(ov.vrm.screens),
+        "vrm.region" => json!(ov.vrm.region),
+        "vrm.fps" => json!(ov.vrm.fps),
+        "rotation.enabled" => json!(ov.rotation.enabled),
+        "rotation.pause_after_input_secs" => json!(ov.rotation.pause_after_input_secs),
+        "rotation.steps" => ov
+            .rotation
+            .steps
+            .as_ref()
+            .and_then(|s| serde_json::to_value(s).ok())
+            .unwrap_or(Value::Null),
+        "ui.start_screen" => json!(ov.ui.start_screen),
+        "ui.refresh_minutes" => json!(ov.ui.refresh_minutes),
+        "ui.refresh_screens" => json!(ov.ui.refresh_screens),
+        "alerts.quake" => json!(ov.alerts.quake),
+        "alerts.disaster" => json!(ov.alerts.disaster),
+        "alerts.disaster_radius_km" => json!(ov.alerts.disaster_radius_km),
+        "alerts.show_minutes" => json!(ov.alerts.show_minutes),
+        "alerts.quake_poll_secs" => json!(ov.alerts.quake_poll_secs),
+        "alerts.disaster_poll_secs" => json!(ov.alerts.disaster_poll_secs),
+        "screen_power.idle_minutes" => json!(ov.screen_power.idle_minutes),
+        "screen_power.override_decay_minutes" => json!(ov.screen_power.override_decay_minutes),
+        "screen_power.poll_secs" => json!(ov.screen_power.poll_secs),
+        "power.price_per_kwh" => ov.power.price_per_kwh.map(json_f32).unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+fn config_item_eq(key: &str, a: &Config, b: &Config) -> bool {
+    match key {
+        "geoframe.url" => a.geoframe.url == b.geoframe.url,
+        "geoframe.photo_interval_secs" => {
+            a.geoframe.photo_interval_secs == b.geoframe.photo_interval_secs
+        }
+        "geoframe.card_secs" => a.geoframe.card_secs == b.geoframe.card_secs,
+        "geoframe.home_radius_km" => a.geoframe.home_radius_km == b.geoframe.home_radius_km,
+        "geoframe.reconnect_min_secs" => {
+            a.geoframe.reconnect_min_secs == b.geoframe.reconnect_min_secs
+        }
+        "geoframe.reconnect_max_secs" => {
+            a.geoframe.reconnect_max_secs == b.geoframe.reconnect_max_secs
+        }
+        "home_assistant.url" => a.home_assistant.url == b.home_assistant.url,
+        "room.enabled" => a.room.enabled == b.room.enabled,
+        "room.forecast_area" => a.room.forecast_area == b.room.forecast_area,
+        "room.history_hours" => a.room.history_hours == b.room.history_hours,
+        "room.tiles" => a.room.tiles == b.room.tiles,
+        "room.poll_secs" => a.room.poll_secs == b.room.poll_secs,
+        "room.history_minutes" => a.room.history_minutes == b.room.history_minutes,
+        "room.forecast_minutes" => a.room.forecast_minutes == b.room.forecast_minutes,
+        "aircraft.enabled" => a.aircraft.enabled == b.aircraft.enabled,
+        "aircraft.url" => a.aircraft.url == b.aircraft.url,
+        "aircraft.radius_km" => a.aircraft.radius_km == b.aircraft.radius_km,
+        "aircraft.poll_secs" => a.aircraft.poll_secs == b.aircraft.poll_secs,
+        "agents.enabled" => a.agents.enabled == b.agents.enabled,
+        "agents.url" => a.agents.url == b.agents.url,
+        "agents.recent_hours" => a.agents.recent_hours == b.agents.recent_hours,
+        "agents.stale_secs" => a.agents.stale_secs == b.agents.stale_secs,
+        "agents.poll_secs" => a.agents.poll_secs == b.agents.poll_secs,
+        "agents.timeout_secs" => a.agents.timeout_secs == b.agents.timeout_secs,
+        "daidai.enabled" => a.daidai.enabled == b.daidai.enabled,
+        "daidai.video_max_fps" => a.daidai.video_max_fps == b.daidai.video_max_fps,
+        "daidai.poll_secs" => a.daidai.poll_secs == b.daidai.poll_secs,
+        "printer.enabled" => a.printer.enabled == b.printer.enabled,
+        "printer.poll_secs" => a.printer.poll_secs == b.printer.poll_secs,
+        "printer.stale_secs" => a.printer.stale_secs == b.printer.stale_secs,
+        "cube.enabled" => a.cube.enabled == b.cube.enabled,
+        "cube.layout" => a.cube.layout == b.cube.layout,
+        "cube.fps" => a.cube.fps == b.cube.fps,
+        "vrm.enabled" => a.vrm.enabled == b.vrm.enabled,
+        "vrm.screens" => a.vrm.screens == b.vrm.screens,
+        "vrm.region" => a.vrm.region == b.vrm.region,
+        "vrm.fps" => a.vrm.fps == b.vrm.fps,
+        "rotation.enabled" => a.rotation.enabled == b.rotation.enabled,
+        "rotation.pause_after_input_secs" => {
+            a.rotation.pause_after_input_secs == b.rotation.pause_after_input_secs
+        }
+        "rotation.steps" => a.rotation.steps == b.rotation.steps,
+        "ui.start_screen" => a.ui.start_screen == b.ui.start_screen,
+        "ui.refresh_minutes" => a.ui.refresh_minutes == b.ui.refresh_minutes,
+        "ui.refresh_screens" => a.ui.refresh_screens == b.ui.refresh_screens,
+        "alerts.quake" => a.alerts.quake == b.alerts.quake,
+        "alerts.disaster" => a.alerts.disaster == b.alerts.disaster,
+        "alerts.disaster_radius_km" => a.alerts.disaster_radius_km == b.alerts.disaster_radius_km,
+        "alerts.show_minutes" => a.alerts.show_minutes == b.alerts.show_minutes,
+        "alerts.quake_poll_secs" => a.alerts.quake_poll_secs == b.alerts.quake_poll_secs,
+        "alerts.disaster_poll_secs" => a.alerts.disaster_poll_secs == b.alerts.disaster_poll_secs,
+        "screen_power.idle_minutes" => a.screen_power.idle_minutes == b.screen_power.idle_minutes,
+        "screen_power.override_decay_minutes" => {
+            a.screen_power.override_decay_minutes == b.screen_power.override_decay_minutes
+        }
+        "screen_power.poll_secs" => a.screen_power.poll_secs == b.screen_power.poll_secs,
+        "power.price_per_kwh" => a.power.price_per_kwh == b.power.price_per_kwh,
+        _ => true,
+    }
+}
+
+/// Home Assistant から取得するセンサー一覧の上限。
+const MAX_HA_SENSORS: usize = 500;
+/// HA への問い合わせの上限時間。
+const HA_SENSORS_TIMEOUT: Duration = Duration::from_secs(5);
+/// HA `/api/states` 応答の読み取り上限。
+const MAX_HA_STATES_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 制御文字・双方向制御文字・幅のない文字を取り除き、最大文字数で切る。
+fn clean_ha_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in s.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+            )
+        {
+            continue;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    let trimmed = out.trim().to_string();
+    if truncated {
+        format!("{trimmed}…")
+    } else {
+        trimmed
+    }
+}
+
+fn ha_sensor_priority(device_class: Option<&str>) -> u8 {
+    match device_class {
+        Some("temperature") => 0,
+        Some("humidity") => 1,
+        Some("carbon_dioxide") => 2,
+        Some("atmospheric_pressure") => 3,
+        Some("pressure") => 4,
+        Some("pm25") => 5,
+        Some("volatile_organic_compounds") => 6,
+        Some("illuminance") => 7,
+        Some("power") => 8,
+        Some("energy") => 9,
+        _ => 50,
+    }
+}
+
+/// Home Assistant `/api/states` の JSON から `sensor.*` の安全な要約だけを取り出す。
+/// 戻り値: (最大 500 件に並べ替えて切った一覧、該当センサーの総数)。
+fn extract_ha_sensors(doc: &Value) -> (Vec<Value>, usize) {
+    let Some(items) = doc.as_array() else {
+        return (Vec::new(), 0);
+    };
+    struct Row {
+        numeric: bool,
+        priority: u8,
+        sort_name: String,
+        entity_id: String,
+        value: Value,
+    }
+    let mut rows = Vec::new();
+    for entry in items {
+        let Some(entity_id) = entry.get("entity_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !entity_id.starts_with("sensor.") || !config::is_valid_ha_entity_id(entity_id) {
+            continue;
+        }
+        let attrs = entry.get("attributes").and_then(Value::as_object);
+        let raw_friendly = attrs
+            .and_then(|a| a.get("friendly_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cleaned_friendly = clean_ha_text(raw_friendly, 80);
+        let friendly_name = if cleaned_friendly.is_empty() {
+            entity_id.to_string()
+        } else {
+            cleaned_friendly
+        };
+        let unit = attrs
+            .and_then(|a| a.get("unit_of_measurement"))
+            .and_then(Value::as_str)
+            .map(|u| clean_ha_text(u, 24))
+            .unwrap_or_default();
+        let device_class = attrs
+            .and_then(|a| a.get("device_class"))
+            .and_then(Value::as_str)
+            .map(|d| clean_ha_text(d, 32))
+            .filter(|d| !d.is_empty());
+        let raw_state = entry
+            .get("state")
+            .and_then(Value::as_str)
+            .map(|s| clean_ha_text(s, 32))
+            .unwrap_or_default();
+        let numeric = raw_state.trim().parse::<f64>().is_ok_and(f64::is_finite);
+        // 非数値の state には SSID・住所・予定名など個人情報が入り得るため、unavailable / unknown 以外は伏せる
+        let state: Value = if numeric {
+            Value::String(raw_state)
+        } else if raw_state.eq_ignore_ascii_case("unavailable") {
+            Value::String("unavailable".into())
+        } else if raw_state.eq_ignore_ascii_case("unknown") {
+            Value::String("unknown".into())
+        } else {
+            Value::Null
+        };
+        let priority = ha_sensor_priority(device_class.as_deref());
+        let sort_name = friendly_name.to_lowercase();
+        rows.push(Row {
+            numeric,
+            priority,
+            sort_name,
+            entity_id: entity_id.to_string(),
+            value: json!({
+                "entity_id": entity_id,
+                "friendly_name": friendly_name,
+                "state": state,
+                "unit": unit,
+                "device_class": device_class,
+                "numeric": numeric,
+            }),
+        });
+    }
+    let total = rows.len();
+    rows.sort_by(|a, b| {
+        b.numeric
+            .cmp(&a.numeric)
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.sort_name.cmp(&b.sort_name))
+            .then_with(|| a.entity_id.cmp(&b.entity_id))
+    });
+    rows.truncate(MAX_HA_SENSORS);
+    (rows.into_iter().map(|r| r.value).collect(), total)
+}
+
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Home Assistant の `GET /api/states` を読み取り専用で呼び、`sensor.*` 一覧を返す。
+/// 管理ワーカーを塞がないよう別スレッド(同時に 1 本まで)で実行する。リダイレクトは追わない。
+fn spawn_ha_sensors(req: Request, ctx: &Ctx, who: &str) {
+    if !ctx.limiter.lock().unwrap().allow(Instant::now()) {
+        let _ = req.respond(json_response(
+            429,
+            &json!({"error": "操作が速すぎる", "retry_after_s": 1}),
+        ));
+        return;
+    }
+    if ctx
+        .ha_sensors_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        let _ = req.respond(json_response(
+            429,
+            &json!({"error": "HA センサー一覧を取得中", "retry_after_s": 1}),
+        ));
+        return;
+    }
+    let guard = BusyGuard(ctx.ha_sensors_busy.clone());
+    let url = ctx.loaded.effective.home_assistant.url.clone();
+    let token_file = ctx.loaded.effective.home_assistant.token_file.clone();
+    let who = who.to_string();
+    let slot = Arc::new(Mutex::new(Some(req)));
+    let s = slot.clone();
+    let spawned = std::thread::Builder::new()
+        .name("admin-ha-sensors".into())
+        .spawn(move || {
+            let guard = guard;
+            let Some(req) = s.lock().unwrap().take() else {
+                return;
+            };
+            let (code, body, count) = fetch_ha_sensors(&url, &token_file);
+            // 受信の遅いクライアントへの送信中に次の取得を 429 で塞がないよう、送信前に枠を返す
+            drop(guard);
+            eprintln!("admin: {who} ha/sensors -> {code} ({count} 件)");
+            let _ = req.respond(json_response(code, &body));
+        });
+    if spawned.is_err() {
+        let req = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("起動に失敗した HA センサー取得が要求を持っていない");
+        let _ = req.respond(error(503, "取得スレッドを起こせない"));
+    }
+}
+
+fn fetch_ha_sensors(base_url: &str, token_file: &str) -> (u16, Value, usize) {
+    if base_url.is_empty() {
+        return (200, json!({"configured": false, "sensors": []}), 0);
+    }
+    let token = match crate::screen_power::read_token(token_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("admin: Home Assistant のトークンを読めない: {e}");
+            return (
+                502,
+                json!({"error": "Home Assistant のトークンを読めない"}),
+                0,
+            );
+        }
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(HA_SENSORS_TIMEOUT))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let target = format!("{}/api/states", base_url.trim_end_matches('/'));
+    let mut resp = match agent
+        .get(&target)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                502,
+                json!({"error": clip(&format!("Home Assistant に接続できない: {e}"))}),
+                0,
+            );
+        }
+    };
+    let status = resp.status().as_u16();
+    if (300..400).contains(&status) {
+        return (
+            502,
+            json!({"error": "Home Assistant がリダイレクトを返した(追跡しない)"}),
+            0,
+        );
+    }
+    if status != 200 {
+        return (
+            502,
+            json!({"error": format!("Home Assistant が HTTP {status} を返した")}),
+            0,
+        );
+    }
+    let text = match resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_HA_STATES_BYTES)
+        .read_to_string()
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                502,
+                json!({"error": clip(&format!("Home Assistant の応答を読めない: {e}"))}),
+                0,
+            );
+        }
+    };
+    let doc: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                502,
+                json!({"error": "Home Assistant の応答が JSON ではない"}),
+                0,
+            );
+        }
+    };
+    let (sensors, total) = extract_ha_sensors(&doc);
+    let shown = sensors.len();
+    (
+        200,
+        json!({
+            "configured": true,
+            "sensors": sensors,
+            "total": total,
+            "truncated": total > MAX_HA_SENSORS,
+        }),
+        shown,
+    )
 }
 
 /// 今の上書きファイル。(存在するか、世代、読めた内容)。読めない・TOML として読めないときの内容は None。
@@ -525,31 +1352,74 @@ fn overview(ctx: &Ctx) -> Value {
         error = startup.error.clone();
         error_kind = startup.error_kind;
     }
-    let overlay_entries = overlay.as_ref().map(Overlay::entries).unwrap_or_default();
+    let file_cfg = reloaded
+        .as_ref()
+        .map(|l| &l.base)
+        .unwrap_or(&ctx.loaded.base);
+    let ctx_cfg = reloaded
+        .as_ref()
+        .map(|l| &l.effective)
+        .unwrap_or(&ctx.loaded.effective);
     let mut pending_restart = false;
     let items: Vec<Value> = ITEMS
         .iter()
-        .map(|&(key, kind)| {
-            let effective = ctx.loaded.effective.value(key).unwrap_or_default();
-            let next_value = next.and_then(|c| c.value(key));
-            if next_value.as_deref().is_some_and(|n| n != effective) {
-                pending_restart = true;
-            }
-            let ov = overlay_entries
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| typed(kind, v));
+        .map(|spec| {
+            let eff_val = config_item_value(&ctx.loaded.effective, spec.key);
+            let next_val = next.map(|c| {
+                if !config_item_eq(spec.key, &ctx.loaded.effective, c) {
+                    pending_restart = true;
+                }
+                config_item_value(c, spec.key)
+            });
+            let ov_val = overlay
+                .as_ref()
+                .map(|o| overlay_item_value(o, spec.key))
+                .unwrap_or(Value::Null);
+            let options = if spec.options.is_empty() {
+                Value::Null
+            } else {
+                json!(spec.options)
+            };
             json!({
-                "key": key,
-                "kind": kind,
-                "effective": typed(kind, &effective),
-                "file": typed(kind, &ctx.loaded.base.value(key).unwrap_or_default()),
-                "overlay": ov,
-                "next": next_value.map(|n| typed(kind, &n)),
-                "note": item_note(key),
+                "key": spec.key,
+                "section": spec.section,
+                "kind": spec.kind,
+                "label": spec.label,
+                "effective": eff_val,
+                "file": config_item_value(file_cfg, spec.key),
+                "overlay": ov_val,
+                "next": next_val,
+                "note": spec.note,
+                "unit": spec.unit,
+                "min": spec.min,
+                "max": spec.max,
+                "step": spec.step,
+                "options": options,
+                "advanced": spec.advanced,
             })
         })
         .collect();
+    let extra_agent_servers: Vec<Value> = ctx_cfg
+        .agents
+        .extra_servers
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "label": s.label.as_deref().unwrap_or(&s.id),
+                "url": s.url,
+            })
+        })
+        .collect();
+    let context = json!({
+        "home_assistant_configured": !ctx_cfg.home_assistant.url.is_empty(),
+        "screen_power_presence_configured": !ctx_cfg.screen_power.presence_entity.is_empty(),
+        "screen_power_mode_configured": !ctx_cfg.screen_power.mode_entity.is_empty(),
+        "printer_host_configured": !ctx_cfg.printer.host.is_empty(),
+        "printer_camera": if ctx_cfg.printer.camera == "auto" { "auto" } else { "off" },
+        "vrm_model_configured": !ctx_cfg.vrm.model.is_empty(),
+        "extra_agent_servers": extra_agent_servers,
+    });
     let screen = ctx
         .shared
         .state
@@ -590,6 +1460,7 @@ fn overview(ctx: &Ctx) -> Value {
             "pending_restart": pending_restart,
         },
         "allowed_hosts": allowed_hosts,
+        "context": context,
         "items": items,
         "feeds": ctx.sources.feeds(),
         "tokens": token_reports(&ctx.loaded.effective),
@@ -1133,7 +2004,23 @@ mod tests {
             item(&v, "agents.url")["note"],
             "ホストは allowed_hosts の範囲"
         );
-        assert_eq!(v["items"].as_array().unwrap().len(), 9);
+        assert_eq!(v["items"].as_array().unwrap().len(), ITEMS.len());
+        assert_eq!(v["context"]["home_assistant_configured"], true);
+        assert_eq!(v["context"]["printer_host_configured"], false);
+        assert_eq!(v["context"]["printer_camera"], "off");
+        assert_eq!(v["context"]["vrm_model_configured"], false);
+        assert_eq!(v["context"]["extra_agent_servers"], json!([]));
+        // 新しく増えた項目のメタデータ
+        let tiles_item = item(&v, "room.tiles");
+        assert_eq!(tiles_item["kind"], "room_tiles");
+        assert_eq!(tiles_item["section"], "room");
+        assert_eq!(tiles_item["effective"], json!([]));
+        assert_eq!(tiles_item["overlay"], Value::Null);
+        let price_item = item(&v, "power.price_per_kwh");
+        assert_eq!(price_item["kind"], "float");
+        assert_eq!(price_item["unit"], "円/kWh");
+        assert_eq!(item(&v, "room.poll_secs")["advanced"], true);
+        assert_eq!(item(&v, "rotation.steps")["kind"], "rotation_steps");
         // そのほかの項目
         assert_eq!(v["schema_version"], 1);
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
@@ -2573,14 +3460,79 @@ mod tests {
                 r#"{"panel":{"listen":"192.0.2.1:8790"}}"#.to_string(),
                 "unknown field",
             ),
-            // 内側の知らないキー
+            // 内側の知らないキー(セキュリティ上 TOML 専用の項目は引き続き拒否)
             (
                 r#"{"agents":{"token_file":"/tmp/x"}}"#.to_string(),
                 "unknown field",
             ),
             (
-                r#"{"geoframe":{"photo_interval_secs":1}}"#.to_string(),
+                r#"{"vrm":{"model":"/tmp/m.vrm"}}"#.to_string(),
                 "unknown field",
+            ),
+            (
+                r#"{"daidai":{"feed_path":"/tmp/f.json"}}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                r#"{"printer":{"host":"192.0.2.10"}}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                r#"{"printer":{"model_dir":"/tmp"}}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                r#"{"printer":{"camera":"auto"}}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                r#"{"screen_power":{"mode_entity":"input_select.mode"}}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                r#"{"screen_power":{"presence_entity":"person.home"}}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                r#"{"ui":{"font":"/tmp/font.ttc"}}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                r#"{"power":{"state_file":"/tmp/energy.json"}}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                r#"{"agents":{"extra_servers":[]}}"#.to_string(),
+                "unknown field",
+            ),
+            // 拡張項目の不正な値(無効画面を含む)
+            (
+                r#"{"daidai":{"enabled":false,"video_max_fps":99}}"#.to_string(),
+                "daidai.video_max_fps",
+            ),
+            (
+                r#"{"printer":{"enabled":false,"poll_secs":1}}"#.to_string(),
+                "printer.poll_secs",
+            ),
+            (
+                r#"{"agents":{"enabled":false,"timeout_secs":99}}"#.to_string(),
+                "agents.timeout_secs",
+            ),
+            (
+                r#"{"room":{"tiles":[{"label":"","entity":"sensor.temp"}]}}"#.to_string(),
+                "room.tiles[0].label",
+            ),
+            (
+                r#"{"room":{"tiles":[{"label":"温度","entity":"sensor.a/../b"}]}}"#.to_string(),
+                "room.tiles[0].entity",
+            ),
+            (
+                r#"{"rotation":{"steps":[{"screen":"photo","secs":2}]}}"#.to_string(),
+                "rotation.steps[0].secs",
+            ),
+            (
+                r#"{"power":{"price_per_kwh":-1}}"#.to_string(),
+                "power.price_per_kwh",
             ),
             // 表示だけの項目
             (
@@ -3036,5 +3988,380 @@ mod tests {
             assert_eq!(overlay_bytes(&fx).unwrap(), before.as_bytes());
             assert!(!fx.path("admin.toml.prev").exists() && no_tmp(&fx));
         }
+    }
+
+    #[test]
+    fn expanded_items_save_reload_and_cancel_cleanly() {
+        let fx = Fx::new("expanded-save");
+        let base_path = fx.base("", "");
+        let loaded = Config::load_with_overlay(&base_path, false).unwrap();
+        let (_p, base) = start(loaded, 200);
+        let g = generation(&base);
+        let body = r#"{
+            "room": {
+                "enabled": true,
+                "forecast_area": "130010",
+                "history_hours": 12,
+                "tiles": [
+                    {"label": "リビング温度", "entity": "sensor.living_temp", "second": "sensor.living_hum", "warn": 28, "alert": 32, "trend_hours": 3}
+                ]
+            },
+            "rotation": {
+                "enabled": true,
+                "pause_after_input_secs": 180,
+                "steps": [
+                    {"screen": "photo", "secs": 300, "skip_if_empty": false},
+                    {"screen": "room", "secs": 60, "skip_if_empty": true}
+                ]
+            },
+            "daidai": {"enabled": false, "video_max_fps": 15},
+            "printer": {"enabled": false, "poll_secs": 10, "stale_secs": 30},
+            "ui": {"start_screen": "room", "refresh_minutes": 10, "refresh_screens": ["status", "aircraft"]},
+            "alerts": {"quake": true, "disaster": false, "disaster_radius_km": 40, "show_minutes": 3},
+            "screen_power": {"idle_minutes": 15, "override_decay_minutes": 10},
+            "power": {"price_per_kwh": 31.5},
+            "cube": {"layout": "third", "fps": 20},
+            "vrm": {"screens": ["photo"], "region": "right", "fps": 24}
+        }"#;
+        let (code, v) = put_overlay(&base, &g, body);
+        assert_eq!(code, 204, "{v}");
+        let ov = overview(&base);
+        assert_eq!(ov["overlay"]["pending_restart"], true);
+        assert_eq!(
+            item(&ov, "room.tiles")["next"][0]["entity"],
+            "sensor.living_temp"
+        );
+        assert_eq!(item(&ov, "room.tiles")["overlay"][0]["warn"], 28.0);
+        assert_eq!(
+            item(&ov, "rotation.steps")["next"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(item(&ov, "power.price_per_kwh")["next"], 31.5);
+        assert_eq!(
+            item(&ov, "ui.refresh_screens")["next"],
+            json!(["status", "aircraft"])
+        );
+        // 取り消し(null)で一部だけ戻す
+        let g2 = ov["overlay"]["generation"].as_str().unwrap();
+        let (code, v) = put_overlay(
+            &base,
+            g2,
+            r#"{"room":{"tiles":null},"rotation":{"steps":null}}"#,
+        );
+        assert_eq!(code, 204, "{v}");
+        assert!(!fx.path("admin.toml").exists());
+        let ov2 = overview(&base);
+        assert_eq!(item(&ov2, "room.tiles")["overlay"], Value::Null);
+        assert_eq!(item(&ov2, "room.tiles")["next"], json!([]));
+    }
+
+    #[test]
+    fn ha_sensors_filters_isolates_and_does_not_block() {
+        let fx = Fx::new("ha-sensors");
+        fx.token("ha.token", "ha-secret-token-0123456789", 0o600);
+        let d = fx.dir.display();
+
+        // モック HA サーバー(1 回だけ返す)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ha_addr = listener.local_addr().unwrap();
+        let ha_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(req.starts_with("GET /api/states "), "{req}");
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer ha-secret-token-0123456789"),
+                "{req}"
+            );
+            let payload = json!([
+                {"entity_id": "person.alice", "state": "home", "attributes": {"latitude": 35.0, "longitude": 139.0}},
+                {"entity_id": "lock.front_door", "state": "locked", "attributes": {"friendly_name": "玄関鍵"}},
+                {"entity_id": "input_select.mode", "state": "auto", "attributes": {"options": ["auto"]}},
+                {"entity_id": "sensor.invalid/path", "state": "1", "attributes": {}},
+                {"entity_id": "sensor.status_text", "state": "MySecretWiFi", "attributes": {"friendly_name": "テキスト"}},
+                {"entity_id": "sensor.offline_temp", "state": "Unavailable", "attributes": {"friendly_name": "オフライン"}},
+                {"entity_id": "sensor.living_humidity", "state": "48", "attributes": {"friendly_name": "湿度", "unit_of_measurement": "%", "device_class": "humidity"}},
+                {"entity_id": "sensor.living_temp", "state": "22.5", "attributes": {"friendly_name": "温度\u{202E}", "unit_of_measurement": "°C", "device_class": "temperature", "extra_secret": "do-not-expose"}}
+            ])
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let text = format!(
+            "[panel]\nenabled = true\nlisten = \"127.0.0.1:8790\"\ntoken_file = \"{d}/panel.token\"\n\
+             [admin]\nenabled = true\ntoken_file = \"{d}/admin.token\"\noverlay_file = \"{d}/admin.toml\"\n\
+             [home_assistant]\nurl = \"http://{ha_addr}\"\ntoken_file = \"{d}/ha.token\"\n"
+        );
+        let base_path = fx.path("config.toml");
+        std::fs::write(&base_path, text).unwrap();
+        let loaded = Config::load_with_overlay(&base_path, false).unwrap();
+        let (_p, base) = start(loaded, 200);
+
+        // 認証分離
+        assert_eq!(get(&base, "/api/v1/admin/ha/sensors", None).0, 401);
+        assert_eq!(
+            get(&base, "/api/v1/admin/ha/sensors", Some(PANEL_TOKEN)).0,
+            401
+        );
+
+        let (code, v) = get(&base, "/api/v1/admin/ha/sensors", Some(ADMIN_TOKEN));
+        ha_handle.join().unwrap();
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["configured"], true);
+        assert_eq!(v["total"], 4);
+        assert_eq!(v["truncated"], false);
+        let sensors = v["sensors"].as_array().unwrap();
+        let ids: Vec<&str> = sensors
+            .iter()
+            .map(|s| s["entity_id"].as_str().unwrap())
+            .collect();
+        // numeric + device_class 優先順(temperature -> humidity -> 非数値は名前順)
+        assert_eq!(
+            ids,
+            [
+                "sensor.living_temp",
+                "sensor.living_humidity",
+                "sensor.offline_temp",
+                "sensor.status_text"
+            ]
+        );
+        // 余分な属性や制御文字が落ち、非数値の任意 state は伏せられる(unavailable のみ保持)
+        assert_eq!(sensors[0]["friendly_name"], "温度");
+        assert!(sensors[0].get("extra_secret").is_none());
+        assert_eq!(sensors[0]["numeric"], true);
+        assert_eq!(sensors[2]["numeric"], false);
+        assert_eq!(sensors[2]["state"], "unavailable");
+        assert_eq!(sensors[3]["numeric"], false);
+        assert_eq!(sensors[3]["state"], Value::Null);
+        let raw_json = v.to_string();
+        assert!(!raw_json.contains("ha-secret-token"));
+        assert!(!raw_json.contains("person.alice"));
+        assert!(!raw_json.contains("do-not-expose"));
+        assert!(!raw_json.contains("MySecretWiFi"));
+    }
+
+    #[test]
+    fn ha_sensors_unconfigured_redirect_busy_and_nonblocking() {
+        // 1. 未設定
+        let fx = Fx::new("ha-unconf");
+        let base_path = fx.path("config.toml");
+        std::fs::write(
+            &base_path,
+            format!(
+                "[panel]\nenabled = true\nlisten = \"127.0.0.1:8790\"\ntoken_file = \"{d}/panel.token\"\n\
+                 [admin]\nenabled = true\ntoken_file = \"{d}/admin.token\"\noverlay_file = \"{d}/admin.toml\"\n",
+                d = fx.dir.display()
+            ),
+        )
+        .unwrap();
+        let loaded = Config::load_with_overlay(&base_path, false).unwrap();
+        let (_p, base) = start(loaded, 200);
+        let (code, v) = get(&base, "/api/v1/admin/ha/sensors", Some(ADMIN_TOKEN));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v, json!({"configured": false, "sensors": []}));
+
+        // 2. 302 リダイレクトは追わない
+        let fx2 = Fx::new("ha-redir");
+        fx2.token("ha.token", "ha-secret-token-0123456789", 0o600);
+        let redir_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_thread = std::thread::spawn(move || {
+            let (mut s, _) = redir_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let base_path2 = fx2.path("config.toml");
+        std::fs::write(
+            &base_path2,
+            format!(
+                "[panel]\nenabled = true\nlisten = \"127.0.0.1:8790\"\ntoken_file = \"{d}/panel.token\"\n\
+                 [admin]\nenabled = true\ntoken_file = \"{d}/admin.token\"\noverlay_file = \"{d}/admin.toml\"\n\
+                 [home_assistant]\nurl = \"http://{redir_addr}\"\ntoken_file = \"{d}/ha.token\"\n",
+                d = fx2.dir.display()
+            ),
+        )
+        .unwrap();
+        let loaded2 = Config::load_with_overlay(&base_path2, false).unwrap();
+        let (_p2, base2) = start(loaded2, 200);
+        let (code, v) = get(&base2, "/api/v1/admin/ha/sensors", Some(ADMIN_TOKEN));
+        redir_thread.join().unwrap();
+        assert_eq!(code, 502, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("リダイレクト"));
+
+        // 3. 遅い HA でも panel の input と overview を塞がず、同時 2 本目は 429
+        let fx3 = Fx::new("ha-slow");
+        fx3.token("ha.token", "ha-secret-token-0123456789", 0o600);
+        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let (release_tx, release_rx) = channel();
+        let slow_thread = std::thread::spawn(move || {
+            let (mut s, _) = slow_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+            );
+        });
+        let base_path3 = fx3.path("config.toml");
+        std::fs::write(
+            &base_path3,
+            format!(
+                "[panel]\nenabled = true\nlisten = \"127.0.0.1:8790\"\ntoken_file = \"{d}/panel.token\"\n\
+                 [admin]\nenabled = true\ntoken_file = \"{d}/admin.token\"\noverlay_file = \"{d}/admin.toml\"\n\
+                 [home_assistant]\nurl = \"http://{slow_addr}\"\ntoken_file = \"{d}/ha.token\"\n",
+                d = fx3.dir.display()
+            ),
+        )
+        .unwrap();
+        let loaded3 = Config::load_with_overlay(&base_path3, false).unwrap();
+        let (p3, base3) = start(loaded3, 200);
+        let b1 = base3.clone();
+        let first =
+            std::thread::spawn(move || get(&b1, "/api/v1/admin/ha/sensors", Some(ADMIN_TOKEN)));
+        std::thread::sleep(Duration::from_millis(120));
+        // 2 本目はすぐ 429
+        let (code2, _) = get(&base3, "/api/v1/admin/ha/sensors", Some(ADMIN_TOKEN));
+        assert_eq!(code2, 429);
+        // overview と panel input は塞がれない
+        let t0 = Instant::now();
+        assert_eq!(
+            get(&base3, "/api/v1/admin/overview", Some(ADMIN_TOKEN)).0,
+            200
+        );
+        panel_input_is_not_blocked(&p3, &base3, t0);
+        let _ = release_tx.send(());
+        assert_eq!(first.join().unwrap().0, 200);
+        slow_thread.join().unwrap();
+    }
+
+    #[test]
+    fn overview_refreshes_file_values_and_context_after_base_edit() {
+        let fx = Fx::new("m2-base-edit");
+        let base_path = fx.base("", "[aircraft]\npoll_secs = 5\n");
+        let loaded = Config::load_with_overlay(&base_path, false).unwrap();
+        let (_p, base) = start(loaded, 200);
+        let v1 = overview(&base);
+        assert_eq!(item(&v1, "aircraft.poll_secs")["file"], 5);
+        assert_eq!(item(&v1, "aircraft.poll_secs")["effective"], 5);
+        assert_eq!(v1["context"]["printer_host_configured"], false);
+        assert_eq!(v1["context"]["vrm_model_configured"], false);
+
+        // 起動後に設定ファイルを SSH などで変更する
+        fx.base(
+            "",
+            "[aircraft]\npoll_secs = 10\n[printer]\nhost = \"192.0.2.40\"\n[vrm]\nmodel = \"/tmp/model.vrm\"\n",
+        );
+        let v2 = overview(&base);
+        assert_eq!(item(&v2, "aircraft.poll_secs")["file"], 10);
+        assert_eq!(item(&v2, "aircraft.poll_secs")["next"], 10);
+        assert_eq!(item(&v2, "aircraft.poll_secs")["effective"], 5);
+        assert_eq!(v2["overlay"]["pending_restart"], true);
+        assert_eq!(v2["context"]["printer_host_configured"], true);
+        assert_eq!(v2["context"]["vrm_model_configured"], true);
+    }
+
+    #[test]
+    fn put_rejects_u64_max_and_upper_bounds_with_400() {
+        let fx = Fx::new("s6-bounds");
+        let base_path = fx.base("", "");
+        let loaded = Config::load_with_overlay(&base_path, false).unwrap();
+        let (_p, base) = start(loaded, 200);
+        let g = generation(&base);
+        for overlay in [
+            r#"{"screen_power":{"idle_minutes":18446744073709551615}}"#,
+            r#"{"geoframe":{"photo_interval_secs":18446744073709551615}}"#,
+            r#"{"geoframe":{"photo_interval_secs":86401}}"#,
+            r#"{"room":{"poll_secs":3601}}"#,
+            r#"{"alerts":{"show_minutes":1441}}"#,
+            r#"{"rotation":{"pause_after_input_secs":86401}}"#,
+            r#"{"ui":{"refresh_minutes":1441}}"#,
+        ] {
+            let (code, v) = put_overlay(&base, &g, overlay);
+            assert_eq!(code, 400, "{overlay}: {v}");
+        }
+        assert!(overlay_bytes(&fx).is_none());
+    }
+
+    #[test]
+    fn ha_sensors_truncates_at_500_and_handles_bad_responses() {
+        fn serve_once(status_line: &str, body: String) -> SocketAddr {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let line = status_line.to_string();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let resp = format!(
+                        "{line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            addr
+        }
+
+        let fx = Fx::new("ha-trunc");
+        fx.token("ha.token", "ha-secret-token-0123456789", 0o600);
+        let d = fx.dir.display();
+
+        let many: Vec<Value> = (0..505)
+            .map(|i| {
+                json!({
+                    "entity_id": format!("sensor.s_{i:04}"),
+                    "state": format!("{i}"),
+                    "attributes": {"friendly_name": format!("S{i:04}")},
+                })
+            })
+            .collect();
+        let addr_many = serve_once("HTTP/1.1 200 OK", json!(many).to_string());
+        let base_path = fx.path("config.toml");
+        std::fs::write(
+            &base_path,
+            format!(
+                "[panel]\nenabled = true\nlisten = \"127.0.0.1:8790\"\ntoken_file = \"{d}/panel.token\"\n\
+                 [admin]\nenabled = true\ntoken_file = \"{d}/admin.token\"\noverlay_file = \"{d}/admin.toml\"\n\
+                 [home_assistant]\nurl = \"http://{addr_many}\"\ntoken_file = \"{d}/ha.token\"\n"
+            ),
+        )
+        .unwrap();
+        let loaded = Config::load_with_overlay(&base_path, false).unwrap();
+        let (_p, base) = start(loaded, 200);
+        let (code, v) = get(&base, "/api/v1/admin/ha/sensors", Some(ADMIN_TOKEN));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["total"], 505);
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["sensors"].as_array().unwrap().len(), 500);
+
+        let addr_bad_json = serve_once("HTTP/1.1 200 OK", "not-json".into());
+        let mut loaded_bad = Config::load_with_overlay(&base_path, false).unwrap();
+        loaded_bad.effective.home_assistant.url = format!("http://{addr_bad_json}");
+        let (_p2, base2) = start(loaded_bad, 200);
+        let (code, v) = get(&base2, "/api/v1/admin/ha/sensors", Some(ADMIN_TOKEN));
+        assert_eq!(code, 502, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("JSON"));
+
+        let addr_500 = serve_once("HTTP/1.1 500 Internal Server Error", "secret error".into());
+        let mut loaded_500 = Config::load_with_overlay(&base_path, false).unwrap();
+        loaded_500.effective.home_assistant.url = format!("http://{addr_500}");
+        let (_p3, base3) = start(loaded_500, 200);
+        let (code, v) = get(&base3, "/api/v1/admin/ha/sensors", Some(ADMIN_TOKEN));
+        assert_eq!(code, 502, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("HTTP 500"));
+        assert!(!v.to_string().contains("secret error"));
     }
 }

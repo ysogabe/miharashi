@@ -29,7 +29,7 @@ Miharashi の設定は `/etc/miharashi/config.toml` に書き、変えるには 
 
 やらないこと(今回の範囲外):
 
-- 設定ファイル全体の編集。巡回の手順、タイル、焼き付き対策、表示先 GPU などは TOML のまま。
+- 設定ファイル全体の編集。表示先 GPU、待ち受け、認証ファイル、ローカルパス、`printer.host` / `model_dir` / `camera`、`screen_power.presence_entity` / `mode_entity`、`agents.extra_servers` などは TOML のまま。
 - **Home Assistant の URL を管理ページから変えること**(表示だけ)。HA のトークンは家の機器を操作できるので、送り先は root 所有の設定ファイルでしか変えられないままにする(安全面のレビューの結論)。
 - T3 の URL を、設定ファイルで許した接続先(ホストとポート)以外へ向けること。https を http に落とすこと。新しい接続先は SSH で設定ファイルの `allowed_hosts` に足す。
 - トークンの値(HA・T3・GEOFRAME・パネル・管理ページ)をブラウザから入力・保存すること。トークンはこれまでどおり SSH でファイルに置く。
@@ -45,10 +45,25 @@ Miharashi の設定は `/etc/miharashi/config.toml` に書き、変えるには 
 
 - R1(必須): LAN のブラウザで管理ページを開ける。ページはパネルの HTTP サーバーが配信し、別のプロセスやポートは増やさない。
 - R2(必須): 管理ページ用のトークンで認証する。トークンはパネルのものと別のファイルに置き、値も別にする。パネルのトークンで管理 API は呼べず、管理ページのトークンで既存のパネル API は呼べない。
-- R3(必須): 次の項目の「今効いている値」「設定ファイルの値」「上書きの値(あれば)」「次回起動の値」を見られる。
+- R3(必須): 次の項目の「今効いている値」「設定ファイルの値」「上書きの値(あれば)」「次回起動の値」を見られる(値がすべて同じときは比較表示を畳み、差分がある項目に表示)。
   - 変えられる接続先: `geoframe.url`、`agents.url`、`aircraft.url`
   - 表示だけの接続先: `home_assistant.url`
-  - 変えられる画面の有効/無効: `aircraft.enabled`、`room.enabled`、`agents.enabled`、`cube.enabled`、`vrm.enabled`
+  - 変えられる画面設定:
+    - `geoframe`: `url`、`photo_interval_secs`、`card_secs`、`home_radius_km`、`reconnect_min_secs`、`reconnect_max_secs`
+    - `room`: `enabled`、`forecast_area`、`history_hours`、`tiles`(最大 6 枚。HA から `sensor.*` 一覧を取得して選択可)、`poll_secs`、`history_minutes`、`forecast_minutes`
+    - `aircraft`: `enabled`、`url`、`radius_km`、`poll_secs`
+    - `agents`: `enabled`、`url`、`recent_hours`、`stale_secs`、`poll_secs`、`timeout_secs`(追加サーバーは読み取り専用表示)
+    - `daidai`: `enabled`、`video_max_fps`、`poll_secs`
+    - `printer`: `enabled`、`poll_secs`、`stale_secs`(`host`・`model_dir`・`camera` は設定ファイル専用)
+    - `cube`: `enabled`、`layout`、`fps`
+    - `vrm`: `enabled`、`screens`、`region`、`fps`(`model` は設定ファイル専用)
+  - 変えられる共通設定:
+    - `rotation`: `enabled`、`pause_after_input_secs`、`steps`(最大 64 件。追加・削除・並替・1 周プレビュー)
+    - `ui`: `start_screen`、`refresh_minutes`、`refresh_screens`(`font` は設定ファイル専用)
+    - `alerts`: `quake`、`disaster`、`disaster_radius_km`、`show_minutes`、`quake_poll_secs`、`disaster_poll_secs`(`demo_after_secs` は設定ファイル専用)
+    - `screen_power`: `idle_minutes`、`override_decay_minutes`、`poll_secs`(`presence_entity`・`mode_entity` は設定ファイル専用)
+    - `power`: `price_per_kwh`(`state_file`・`rapl_helper_file` は設定ファイル専用)
+  - Home Assistant のセンサー一覧: 管理トークン認証の読み取り専用 API `GET /api/v1/admin/ha/sensors` で `sensor.*` だけを取得し、`room.tiles` 編集で検索・選択できる(トークンの値や `sensor.*` 以外のエンティティ、余分な属性は返さない)。
 - R4(必須): R3 の「変えられる」項目を保存できる。保存先は実行ユーザーが書ける「上書きファイル」で、`/etc/miharashi/config.toml` は変えない。保存前に、**その時点の**設定ファイルと上書きを合わせた全体を今と同じ規則で検証し、通らなければ保存せず理由を返す。設定ファイルがその時点で読めない・検証に通らないときも保存しない。
 - R5(必須): 上書きにある URL は、画面が無効でも必ず検査する。`agents.url` は、設定ファイルの `[admin] allowed_hosts`(`host` か `host:port`)にあるか、設定ファイルに**書かれた** `agents.url` と同じ接続先(scheme・ホスト・ポート)だけを認める(T3 の URL は今までどおり origin だけでパスは書けない。プログラムの既定値は相手にしない。https の設定を http に変えることはできない。ホストは小文字で完全一致、ワイルドカードは無い)。3 つの URL とも、ユーザー名・パスワード、制御文字、空白、引用符を含むものは拒否する。
 - R6(必須): 項目ごとに上書きを取り消して設定ファイルの値に戻せる。

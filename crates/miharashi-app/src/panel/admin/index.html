@@ -9,80 +9,164 @@
 </head>
 <body>
 <header class="top">
-  <h1>Miharashi 管理</h1>
-  <button type="button" id="logout" hidden>ログアウト</button>
+  <div class="top-left">
+    <h1>Miharashi 管理</h1>
+    <div id="header-meta" class="header-meta" hidden>
+      <span id="h-host" class="pill pill-muted"></span>
+      <span id="h-screen" class="pill pill-accent"></span>
+      <span id="h-uptime" class="pill pill-muted"></span>
+    </div>
+  </div>
+  <div class="top-right">
+    <span id="h-dirty" class="pill pill-warn" hidden></span>
+    <span id="h-pending" class="pill pill-info" hidden>再起動待ち</span>
+    <button type="button" id="header-reload" hidden>再読込</button>
+    <button type="button" id="logout" hidden>ログアウト</button>
+  </div>
 </header>
 
-<div id="status" class="band info" role="status" hidden></div>
+<div id="alert-strip" class="alert-strip">
+  <div id="status" class="band info" role="status" hidden></div>
+  <div id="overlay-error" class="band error" hidden></div>
+  <div id="stale" class="band warn stale-band" hidden>
+    <span>別の場所で上書きファイルが変わりました。最新の状態を読み直してください。</span>
+    <button type="button" id="reload">読み直す</button>
+  </div>
+</div>
 
-<!-- 1. ログイン -->
-<section id="login-section">
+<!-- ログイン -->
+<section id="login-section" class="card login-card">
   <h2>ログイン</h2>
-  <form id="login-form">
+  <form id="login-form" class="login-form">
     <label for="token">管理トークン</label>
-    <input type="password" id="token" autocomplete="off" spellcheck="false">
-    <button type="submit" id="login-button" class="primary">ログイン</button>
+    <input type="password" id="token" autocomplete="off" spellcheck="false" placeholder="admin.token の内容を貼り付け">
+    <div class="login-actions">
+      <button type="submit" id="login-button" class="primary">ログイン</button>
+    </div>
   </form>
   <p class="note">トークンはこのタブの中だけに置きます(タブを閉じると消えます)。</p>
 </section>
 
 <main id="main" hidden>
-  <!-- 2. 稼働 -->
-  <section id="running-section">
-    <h2>稼働</h2>
-    <div id="overlay-error" class="band error" hidden></div>
-    <dl class="kv">
-      <dt>ホスト</dt><dd id="v-host"></dd>
-      <dt>バージョン</dt><dd id="v-version"></dd>
-      <dt>起動からの時間</dt><dd id="v-uptime"></dd>
-      <dt>今の画面</dt><dd id="v-screen"></dd>
-      <dt>設定ファイルの更新</dt><dd id="v-config-modified"></dd>
-    </dl>
-  </section>
+  <div class="layout">
+    <nav id="nav" class="nav" aria-label="設定カテゴリ">
+      <button type="button" class="nav-btn active" data-tab="overview">
+        <span>概要・状態</span>
+        <span class="nav-badge" data-badge="overview" hidden></span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="screens">
+        <span>画面設定</span>
+        <span class="nav-badge" data-badge="screens" hidden></span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="rotation">
+        <span>自動巡回</span>
+        <span class="nav-badge" data-badge="rotation" hidden></span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="system">
+        <span>表示・アラート</span>
+        <span class="nav-badge" data-badge="system" hidden></span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="power">
+        <span>電源・電力</span>
+        <span class="nav-badge" data-badge="power" hidden></span>
+      </button>
+    </nav>
 
-  <!-- 3. 接続先と画面 -->
-  <section id="config-section">
-    <h2>接続先と画面</h2>
-    <div id="stale" class="band warn" hidden>
-      <span>別の場所で上書きが変わった。読み直す</span>
-      <button type="button" id="reload">読み直す</button>
-    </div>
-    <form id="config-form">
-      <div id="items"></div>
-      <div class="actions">
-        <button type="submit" id="save" class="primary">保存</button>
+    <div class="workspace">
+      <!-- タブ 1: 概要・状態 -->
+      <div class="tab-panel" data-panel="overview">
+        <div class="overview-grid">
+          <section class="card">
+            <h2>稼働情報</h2>
+            <dl class="kv">
+              <dt>ホスト</dt><dd id="v-host">—</dd>
+              <dt>バージョン</dt><dd id="v-version">—</dd>
+              <dt>起動からの時間</dt><dd id="v-uptime">—</dd>
+              <dt>今の画面</dt><dd id="v-screen">—</dd>
+              <dt>設定ファイルの更新</dt><dd id="v-config-modified">—</dd>
+              <dt>設定ファイル</dt><dd id="v-config-path" class="mono">—</dd>
+              <dt>上書きファイル</dt><dd id="v-overlay-path" class="mono">—</dd>
+              <dt>上書きの状態</dt><dd id="v-overlay-state">—</dd>
+            </dl>
+          </section>
+
+          <section class="card">
+            <h2>再起動して反映</h2>
+            <p id="pending-note" class="note"></p>
+            <div class="restart-actions">
+              <button type="button" id="restart">再起動して反映</button>
+            </div>
+            <p id="restart-reason" class="note"></p>
+            <div id="restart-result" class="band info" hidden></div>
+          </section>
+        </div>
+
+        <section class="card">
+          <h2>取得元</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>取得元</th><th>状態</th><th>最後に取得</th><th>エラー</th></tr></thead>
+              <tbody id="feeds"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>トークン</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>用途</th><th>パス</th><th>状態</th><th>ファイルの更新</th><th>更新の結果</th></tr></thead>
+              <tbody id="tokens"></tbody>
+            </table>
+          </div>
+          <p class="note">値は表示しません。ファイルの有無・権限・形式と更新時刻だけを見ています。「更新の結果」は追加先の T3 の token を更新する配送役(設定の rotation_state_dir)が残した結果で、token が正常でも更新に失敗していれば出ます(「—」は未設定)。T3 は接続ごとに 1 行です。取得元の「失敗中・認証が必要」とは別の確認です(token が正常でも、T3 が拒否すれば取得元は「認証が必要」になります)。</p>
+        </section>
       </div>
-    </form>
+
+      <!-- タブ 2: 画面設定 -->
+      <div class="tab-panel" data-panel="screens" hidden>
+        <div id="tab-screens-body" class="cards-stack"></div>
+      </div>
+
+      <!-- タブ 3: 自動巡回 -->
+      <div class="tab-panel" data-panel="rotation" hidden>
+        <div id="tab-rotation-body" class="cards-stack"></div>
+      </div>
+
+      <!-- タブ 4: 表示・アラート -->
+      <div class="tab-panel" data-panel="system" hidden>
+        <div id="tab-system-body" class="cards-stack"></div>
+      </div>
+
+      <!-- タブ 5: 電源・電力 -->
+      <div class="tab-panel" data-panel="power" hidden>
+        <div id="tab-power-body" class="cards-stack"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="action-bar" class="action-bar">
+    <div id="diff-drawer" class="diff-drawer" hidden>
+      <div class="diff-head">
+        <strong>未保存の変更</strong>
+        <button type="button" id="diff-close" class="btn-sm">閉じる</button>
+      </div>
+      <div id="diff-list" class="diff-list"></div>
+    </div>
     <div id="save-result" class="band info" hidden></div>
-  </section>
-
-  <!-- 4. 再起動 -->
-  <section id="restart-section">
-    <h2>再起動</h2>
-    <p id="pending-note" class="note"></p>
-    <button type="button" id="restart">再起動して反映</button>
-    <p id="restart-reason" class="note"></p>
-    <div id="restart-result" class="band info" hidden></div>
-  </section>
-
-  <!-- 5. 取得元 -->
-  <section id="feeds-section">
-    <h2>取得元</h2>
-    <table>
-      <thead><tr><th>取得元</th><th>状態</th><th>最後に取得</th><th>エラー</th></tr></thead>
-      <tbody id="feeds"></tbody>
-    </table>
-  </section>
-
-  <!-- 6. トークン -->
-  <section id="tokens-section">
-    <h2>トークン</h2>
-    <table>
-      <thead><tr><th>用途</th><th>パス</th><th>状態</th><th>ファイルの更新</th><th>更新の結果</th></tr></thead>
-      <tbody id="tokens"></tbody>
-    </table>
-    <p class="note">値は表示しません。ファイルの有無・権限・形式と更新時刻だけを見ています。「更新の結果」は追加先の T3 の token を更新する配送役(設定の rotation_state_dir)が残した結果で、token が正常でも更新に失敗していれば出ます(「—」は未設定)。T3 は接続ごとに 1 行です。取得元の「失敗中・認証が必要」とは別の確認です(token が正常でも、T3 が拒否すれば取得元は「認証が必要」になります)。</p>
-  </section>
+    <div class="action-row">
+      <div class="action-status">
+        <span id="bar-dirty" class="bar-dirty">未保存の変更なし</span>
+        <button type="button" id="toggle-diff" class="btn-sm" hidden>差分を見る</button>
+        <span id="bar-errors" class="bar-errors" hidden></span>
+      </div>
+      <div class="action-buttons">
+        <button type="button" id="discard" disabled>変更を破棄</button>
+        <button type="button" id="save" class="primary">保存</button>
+        <button type="button" id="bar-restart">再起動して反映</button>
+      </div>
+    </div>
+  </div>
 </main>
 </body>
 </html>
