@@ -281,7 +281,7 @@ camera = "off"           # off = 映像を出さない(既定)/ auto = プリン
 
 - `deny_unknown_fields`。検証は `enabled` のときだけ(daidai と同じ)。`host` は `[A-Za-z0-9.-]` のホスト名か IPv4 だけ(1〜253 文字)。検証のエラー文に `host` と `model_dir` の値を入れない(`check-config` の出力も公開の Issue に貼られる前提)
 - 画面 id `printer` を `START_SCREENS`(巡回の検証も)に足し、`ui.start_screen = "printer"` は `enabled` のときだけ受ける(`config.rs:1818` の daidai と同じ)。`REFRESH_SCREENS` には足さない
-- 管理ページの上書き(`admin.toml`)で変えられるキーには足さない(つなぐ先と読む場所を変えられないように)
+- 管理ページの上書き(`admin.toml`)で変えられるのは `enabled`・`poll_secs`・`stale_secs` だけ。`host`・`model_dir`・`camera` は設定ファイル専用(つなぐ先と読む場所・カメラ制御を変えられないように)
 - 巡回の例: `{ screen = "printer", secs = 20, skip_if_empty = true }`
 
 ### サブコマンド `printer-check`

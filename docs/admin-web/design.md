@@ -137,64 +137,99 @@ flowchart LR
 
 ### 上書きファイル(`admin.toml`)
 
-変えられる項目だけ。全部 `Option`。無いキーは「上書きしない」。`home_assistant` のテーブルは無い。知らないキー(外側・内側とも)があるときの扱いは、**読み込みでは上書きファイル全体を無視**(`report.error`)、**PUT では 400** で、部分的に受け入れることはしない。
+変えられる項目だけ。全部 `Option`。無いキーは「上書きしない」。`home_assistant`・`panel`・`admin`・`display`・`runtime`・`input`・`metrics`・`gl_check` のテーブルや、セキュリティ上 TOML 専用のキー(`printer.host` / `model_dir` / `camera`、`screen_power.presence_entity` / `mode_entity`、`agents.token_file` / `extra_servers` / `rotation_state_dir`、`daidai.source` / `feed_path` / `avatar_dir` / `notice_state_path`、`vrm.model`、`ui.font`、`power.state_file` / `rapl_helper_file`、`alerts.demo_after_secs`)は無い。知らないキー(外側・内側とも)があるときの扱いは、**読み込みでは上書きファイル全体を無視**(`report.error`)、**PUT では 400** で、部分的に受け入れることはしない。
 
 ```toml
 # miharashi の管理ページが書くファイル。手で直してもよいが、ここに無い項目は書けない(起動時に無視される)。
 [geoframe]
 url = "http://192.0.2.20:8080"
+photo_interval_secs = 30
+card_secs = 10
+home_radius_km = 50.0
+reconnect_min_secs = 1
+reconnect_max_secs = 60
 [agents]
 enabled = true
 url = "http://192.0.2.30:3773"
+poll_secs = 5
+timeout_secs = 3
+stale_secs = 30
+recent_hours = 24
 [aircraft]
 enabled = false
 url = "https://adsb.example.test/tar1090/data/aircraft.json"
+radius_km = 50.0
+poll_secs = 5
 [room]
 enabled = true
+forecast_area = "130010"
+history_hours = 24
+poll_secs = 60
+history_minutes = 10
+forecast_minutes = 30
+[[room.tiles]]
+label = "リビング温度"
+entity = "sensor.living_temperature"
+second = "sensor.living_humidity"
+warn = 28.0
+alert = 32.0
+trend_hours = 3
+[daidai]
+enabled = false
+poll_secs = 10
+video_max_fps = 12
+[printer]
+enabled = false
+poll_secs = 5
+stale_secs = 60
 [cube]
 enabled = false
+layout = "both"
+fps = 30
 [vrm]
 enabled = false
+screens = ["photo", "agents"]
+region = "left"
+fps = 30
+[rotation]
+enabled = true
+pause_after_input_secs = 300
+[[rotation.steps]]
+screen = "photo"
+secs = 600
+skip_if_empty = false
+[ui]
+start_screen = "photo"
+refresh_minutes = 5
+refresh_screens = ["aircraft"]
+[alerts]
+quake = true
+disaster = true
+disaster_radius_km = 50.0
+show_minutes = 5
+quake_poll_secs = 30
+disaster_poll_secs = 60
+[screen_power]
+idle_minutes = 10
+override_decay_minutes = 5
+poll_secs = 10
+[power]
+price_per_kwh = 31.0
 ```
 
-```rust
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Overlay {
-    pub geoframe: OverlayUrl,
-    pub agents: OverlayScreenUrl,
-    pub aircraft: OverlayScreenUrl,
-    pub room: OverlayScreen,
-    pub cube: OverlayScreen,
-    pub vrm: OverlayScreen,
-}
-// 内側の構造体にも必ず #[serde(default, deny_unknown_fields)] を付ける(外側だけでは内側の知らないキーが黙って捨てられる)
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OverlayUrl { pub url: Option<String> }
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OverlayScreenUrl { pub enabled: Option<bool>, pub url: Option<String> }
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OverlayScreen { pub enabled: Option<bool> }
+`Overlay` とすべての内側構造体(`OverlayGeoframe`・`OverlayAgents`・`OverlayAircraft`・`OverlayRoom`・`OverlayDaidai`・`OverlayPrinter`・`OverlayCube`・`OverlayVrm`・`OverlayRotation`・`OverlayUi`・`OverlayAlerts`・`OverlayScreenPower`・`OverlayPower`)に `#[serde(default, deny_unknown_fields)]` を付ける。
 
-impl Overlay {
-    /// 上書きに固有の規則。読み込みと保存の両方から呼ぶ(1 か所に書く)。
-    /// - 3 つの url: 共通の文字の検査(制御文字・空白・'"'・'\\'・'@' を拒否、authority は ASCII だけで '%' も不可、
-    ///   http(s) で始まり、ureq::http::Uri で読めて host が空でなく、port があれば数字)
-    /// - agents.url: 画面が無効でも agents::check_url を通す。さらに origin(scheme・host・port)が次のどれかと一致すること:
-    ///   (a) 設定ファイルの文面に書かれた agents.url の origin(base_agents_url: Option<&str>。プログラムの既定値は使わない。
-    ///       空文字や未記載なら候補に入れない)
-    ///   (b) base.admin.allowed_hosts の各要素(host か host:port。port が無ければ scheme の既定ポート(80 / 443)だけ)
-    ///   scheme は、設定ファイルの agents.url が https なら、(b) に書かれていても https だけ(http への格下げは不可。格下げの検査を (b) の照合より前に置く)。
-    ///   (a) が http か未記載なら、(b) は http でも https でもよい(http は check_url の規則で IP か localhost に限られる)
-    /// - aircraft.url / geoframe.url: 共通の文字の検査だけ(トークンを送らない)
-    pub fn check(&self, base: &Config, base_agents_url: Option<&str>) -> Result<(), String>;
-    pub fn apply(&self, cfg: &mut Config);          // Some の項目だけ代入
-    pub fn entries(&self) -> Vec<(&'static str, String)>; // ("aircraft.enabled", "false") の一覧(ログ・check-config 用)
-    pub fn is_empty(&self) -> bool;
-}
+`Overlay::check(&base, base_agents_url)` は、従来の URL 検査(`geoframe.url`・`aircraft.url`・`agents.url` の厳格検査・格下げ禁止・`allowed_hosts`)に加え、以下も読み込み・保存の両方で検査する。
+
+- 全文字列フィールドは 2048 バイト以下。
+- 浮動小数点は有限かつ範囲内(`geoframe.home_radius_km`: 1〜1000、`aircraft.radius_km`: 1〜400、`alerts.disaster_radius_km`: 1〜300、`power.price_per_kwh`: 0〜10000)。
+- 整数の各項目(`geoframe`・`room`・`aircraft`・`agents`・`daidai`・`printer`・`cube`・`vrm`・`rotation`・`ui`・`alerts`・`screen_power`)にも `config.rs` の定数で上下限を設け、`Overlay::check` と管理 API の `ITEMS` で共有する(`u64::MAX` なども 400 で拒否)。
+- `agents`・`daidai`・`printer` の間隔・範囲は、`enabled = false` のままでも検査する(`Config::validate` は無効時に飛ばすため)。
+- `room.tiles`: 最大 6 枚。`label`(trim 後 1〜32 文字、制御文字・双方向制御文字不可)、`entity`・`second`(空可)は厳格な `entity_id` 形式(`is_valid_ha_entity_id`: 英小文字始まり、`[a-z0-9_]{1,32}\.[a-z0-9_]{1,95}`、全体 128 バイト以下)、`warn` / `alert` は有限、`trend_hours` は 1〜168。
+- `rotation.steps`: 最大 64 件、`secs` は 5〜86400。
+- `vrm.screens`・`ui.refresh_screens`: 最大 8 件、重複不可。
+
+```rust
 pub struct OverlayReport {
     pub path: PathBuf,
     pub exists: bool,
@@ -256,6 +291,7 @@ OK
 | GET | `/api/v1/admin/overview` | 管理 | 下の JSON。ページはタブが見えている間、5 秒ごとに読む |
 | PUT | `/api/v1/admin/config` | 管理 | 本文 `{"generation": "<overview で受け取った値>", "overlay": {...}}`。`overlay` は上書き全体(`Overlay` と同じ形の JSON。無いキーと `null` は上書きしない)。手順: 今の上書きファイルの世代と `generation` を比べ、違えば `409 {"error":"上書きファイルが変わっている。読み直してから保存する"}` → 今の設定ファイルを読み直して `parse`(失敗は `409 {"error":"設定ファイルが読めない: …"}`)→ `Overlay::check(&base)`(失敗は `400`)→ 重ねて `validate`(失敗は `400 {"error":"<validate の文>"}`)→ 書く(失敗は `500`)→ `204`。知らないキー(内側も)・読めない JSON は `400`。本文の上限は 16 KiB(`413`) |
 | POST | `/api/v1/admin/restart` | 管理 | 本文なし。起動から 120 秒未満、または既に受け付けて終了待ちなら `429 {"error": "...", "retry_after_s": n}`。`boot_failed` で今の上書きの世代が印のものと同じなら `409`。起動中(`Shared.state` がまだ無い)は `503`。受け付けたら `restart_requested` を立て、印のファイルを消し、`202 {"restart_in_s": 1}` を返してから実行ループに `PanelInput::Restart` を送る |
+| GET | `/api/v1/admin/ha/sensors` | 管理 | Home Assistant の `GET /api/states` を読み取り専用で呼び、`sensor.*` かつ `is_valid_ha_entity_id` を満たすエンティティだけを安全な要約(`entity_id` / `friendly_name` / `state` / `unit` / `device_class` / `numeric`、最大 500 件)で返す。非数値の `state` は `unavailable` / `unknown` 以外 `null` に伏せる。リダイレクトは追わない(`max_redirects(0)`)。タイムアウト 5 秒。管理ワーカーを塞がないよう別スレッド(`admin-ha-sensors`)で実行し、同時に 1 本まで(`429`。応答送信前に枠を解放)。HA 未設定なら `200 {"configured": false, "sensors": []}` |
 | POST | `/api/v1/admin/probe` | 管理 | (R18、あると良い)`{"target": "geoframe" \| "agents" \| "aircraft", "url": "..."}`。URL は保存と同じ規則(`Overlay::check` の該当する URL の規則。許可ホストを含む)を通してから GET を試す。規則: `Authorization` を付けない、`max_redirects(0)`、`timeout_global(3s)`、応答は状態コードと所要時間と短い理由だけ(本文・ヘッダーは返さない)、対象と送り元の IP を journal に 1 行出す。`200 {"ok": bool, "status": 200 \| null, "elapsed_ms": n, "error": "..." \| null}`。管理ワーカーとは別の probe スレッドで行い、同時に 1 本まで(`429`)。`home_assistant` は対象外 |
 | OPTIONS | すべて | — | `405`(CORS の事前確認に応えない。`Access-Control-Allow-*` はどの応答にも付けない) |
 
@@ -338,18 +374,20 @@ JSON の応答(既存のパネル API を含む)にも `X-Content-Type-Options: 
   - 管理トークン自体が不正なときは管理ページが無効なので、この表には出ない(journal で確かめる)。
 - `restart.retry_after_s` は起動から 120 秒に足りない秒数。`requested` は受け付けて終了待ちなら `true`。
 
+- `GET /api/v1/admin/overview` には `schema_version: 1` と既存のキーを保ったまま、秘密・パスを含まない `context`(`home_assistant_configured`、`screen_power_presence_configured`、`screen_power_mode_configured`、`printer_host_configured`、`printer_camera`、`vrm_model_configured`、`extra_agent_servers`)と、項目ごとのメタデータ(`section` / `label` / `unit` / `min` / `max` / `step` / `options` / `advanced`)を返す。設定ファイルを読み直せたときは `items[].file` に読み直した `base`、`context` に読み直した `effective` を使う(読めないときだけ起動時の値)。`pending_restart` は型ごとの比較(`config_item_eq`)で判定する。
+- `items[].kind` は `url` / `readonly` / `bool` / `int` / `float` / `string` / `select` / `multi_select` / `rotation_steps` / `room_tiles`。
+
 ### ページ(`/admin`)
 
-1 画面。上から順に:
+5 タブ構成(PC 幅 840px 以上は左サイドナビ、スマートフォン幅は上部横スクロールタブ)と、常時表示の下部スティッキー保存バー。
 
 1. **ログイン**: トークンを貼る欄(`type="password" autocomplete="off"`)。`sessionStorage` に置く(タブを閉じると消える)。401 が返ったらここに戻る。ログアウトボタンで消す。
-2. **稼働**: ホスト・バージョン・起動からの時間・今の画面・設定ファイルの更新時刻。上書きが無視されていれば赤い帯で理由。
-3. **接続先と画面**: 項目ごとに 1 行。入力欄(URL)かスイッチ(有効/無効)、「上書き」のチェック(外すと「ファイルの値に戻す」= `null`)、その右に「ファイルの値」「次回起動の値」。`readonly` の項目(HA の URL)は値だけ出し、入力欄は無い。T3 の URL の下に「使えるホスト: …」。下に「保存」。
-   - フォームはログイン直後と保存成功後に `overview` から作る。5 秒ごとの更新は、稼働・取得元・トークンの表だけを描き直し、**フォームには触らない**。フォームに手が入っている(dirty)間に `overlay.generation` が変わったら、「別の場所で上書きが変わった。読み直すか」の帯を出す。
-   - 保存は、フォーム全体から `Overlay` の JSON を組み立て(未変更の項目もそのまま含める)、読み込んだときの `generation` を付けて `PUT`。`409` なら読み直しを促す。`400` ならエラー文をそのまま出す。
-4. **再起動**: 「再起動して反映」ボタン。`pending_restart` が `true` のときだけ強調。押すと確認を 1 回出し、`202` のあと「再起動中…」と出して 5 秒後から `overview` を取り直す(`uptime_s` が小さくなったら「再起動しました」)。`429` なら残り秒数。
-5. **取得元**: `feeds` の表(状態・最後に取得・エラー)。
-6. **トークン**: `tokens` の表(用途・パス・状態・ファイルの更新)。T3 は接続ごとに 1 行。値は出さない。
+2. **概要・状態**: 稼働情報(ホスト・バージョン・起動からの時間・今の画面・設定ファイルの更新時刻・上書きの状態)、再起動カード(1 秒ごとに残り秒数を更新)、取得元テーブル(`feeds`)、トークンテーブル(`tokens`)。
+3. **画面設定**: 8 画面(`geoframe`・`room`・`aircraft`・`agents`・`daidai`・`printer`・`cube`・`vrm`)のカード。各カードのヘッダーに ON/OFF トグル、詳細な間隔設定は `<details>` で折りたたみ。`room` カードには `room.tiles` のタイル編集 UI(最大 6 枚・並替・閾値・トレンド時間)と、HA センサーピッカー(`GET /api/v1/admin/ha/sensors` で検索・数値フィルタ・1 クリック追加/セット)を備える。
+4. **自動巡回**: `rotation.enabled` トグル、操作後停止秒数プリセット、ステップエディタ(追加・削除・並替・秒数プリセット・`skip_if_empty`・次回無効画面の警告)、1 周プレビューの比率バー。
+5. **表示・アラート**: 起動時の画面、焼き付き対策(`ui`)、地震・災害アラート(`alerts`)。
+6. **電源・電力**: モニター電源制御のタイマー(`screen_power`。HA URL とエンティティ設定有無は読み取り専用表示)と電気代単価(`power.price_per_kwh`)。
+7. **下部保存バー**: 「上書き」チェックボックスなしで直接編集でき、ファイル値と違う項目を自動で上書き扱い(戻すボタン付き)。未保存件数・開閉式の差分プレビュー・変更破棄・保存・再起動ボタンを常時表示する。保存前にクライアント側でも範囲・整合性チェックを行う。5 秒ごとの定期更新は稼働・取得元・トークン・再起動・`stale` のみを更新し、フォームの入力は消さない。
 
 JavaScript はフレームワークを使わず、`fetch` と DOM 操作だけ。応答の文字列は必ず `textContent` で出し、`innerHTML`・`insertAdjacentHTML`・`document.write` は使わない(無いことをテストで文字列検査する)。URL をリンク(`<a href>`)にしない。エラー文は 300 文字で切る。定期更新は Page Visibility API でタブが見えているときだけ(平文でトークンが流れる回数を減らす)。文字は日本語。幅 400px 以上のスマートフォンでも読める簡単な CSS。
 
