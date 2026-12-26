@@ -31,6 +31,17 @@ pub struct Drive {
     pub controller: Option<String>,
     /// SATA のポート名(`ata3`)
     pub ata_port: Option<String>,
+    /// SATA の `device/power/runtime_status` の場所。smartctl を起動する直前に読む
+    pub power_status: Option<PathBuf>,
+}
+
+/// `/sys/block` の列挙の結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discovery {
+    /// 監視対象(名前の順)
+    pub drives: Vec<Drive>,
+    /// 今あるが監視対象でない名前(USB など)。保存した対応表から、この名前の対応を捨てる
+    pub others: Vec<String>,
 }
 
 /// 列挙に失敗した(「ドライブが 0 台」とは違う)。
@@ -98,19 +109,21 @@ fn ata_port(real: &Path) -> Option<String> {
     })
 }
 
-/// `sys_block` の下の内蔵ドライブを、名前の順に返す。
-pub fn discover(sys_block: &Path) -> Result<Vec<Drive>, DiscoverError> {
+/// `sys_block` の下を、内蔵ドライブとそれ以外に分ける。
+pub fn discover(sys_block: &Path) -> Result<Discovery, DiscoverError> {
     let fail = |path: &Path, e: io::Error| DiscoverError {
         path: path.to_path_buf(),
         kind: e.kind(),
     };
     let mut drives = Vec::new();
+    let mut others = Vec::new();
     for entry in fs::read_dir(sys_block).map_err(|e| fail(sys_block, e))? {
         let entry = entry.map_err(|e| fail(sys_block, e))?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         let Some(kind) = kind_of_name(&name) else {
+            others.push(name);
             continue;
         };
         let dir = entry.path();
@@ -122,6 +135,14 @@ pub fn discover(sys_block: &Path) -> Result<Vec<Drive>, DiscoverError> {
         };
         let (serial, controller, port) = match kind {
             Kind::Nvme => {
+                // ネットワーク越しの NVMe(`tcp` など)は対象外。ファイルが無ければ対象
+                if !matches!(
+                    read_clean(&dir.join("device/transport"), 0).as_str(),
+                    "" | "pcie"
+                ) {
+                    others.push(name);
+                    continue;
+                }
                 let controller = fs::canonicalize(dir.join("device"))
                     .ok()
                     .and_then(|p| p.file_name()?.to_str().map(String::from))
@@ -130,6 +151,7 @@ pub fn discover(sys_block: &Path) -> Result<Vec<Drive>, DiscoverError> {
             }
             Kind::Sata => {
                 let Some(port) = ata_port(&real) else {
+                    others.push(name);
                     continue;
                 };
                 (
@@ -150,12 +172,14 @@ pub fn discover(sys_block: &Path) -> Result<Vec<Drive>, DiscoverError> {
             rotational: read_clean(&dir.join("queue/rotational"), 0) == "1",
             controller,
             ata_port: port,
+            power_status: (kind == Kind::Sata).then(|| dir.join("device/power/runtime_status")),
             kind,
             name,
         });
     }
     drives.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(drives)
+    others.sort();
+    Ok(Discovery { drives, others })
 }
 
 #[cfg(test)]
@@ -221,9 +245,13 @@ mod tests {
             "devices/pci0000:00/virtio2/host7/target7:0:0/7:0:0:0/block/sdc",
         );
 
-        let drives = discover(&root.join("block")).unwrap();
+        let found = discover(&root.join("block")).unwrap();
         assert_eq!(
-            drives,
+            found.others,
+            ["dm-0", "loop0", "md0", "sdb", "sdc", "sr0", "vda", "zram0"]
+        );
+        assert_eq!(
+            found.drives,
             vec![
                 Drive {
                     name: "nvme0n1".into(),
@@ -233,6 +261,7 @@ mod tests {
                     rotational: false,
                     controller: Some("nvme0".into()),
                     ata_port: None,
+                    power_status: None,
                 },
                 Drive {
                     name: "nvme1n1".into(),
@@ -242,6 +271,7 @@ mod tests {
                     rotational: false,
                     controller: Some("nvme1".into()),
                     ata_port: None,
+                    power_status: None,
                 },
                 Drive {
                     name: "sda".into(),
@@ -251,6 +281,7 @@ mod tests {
                     rotational: true,
                     controller: None,
                     ata_port: Some("ata3".into()),
+                    power_status: Some(root.join("block/sda/device/power/runtime_status")),
                 },
             ]
         );
@@ -267,7 +298,7 @@ mod tests {
             &format!("A\u{1}B{}", "x".repeat(100)),
         );
         add(&root, "nvme2n1", "devices/pci0000:00/nvme/nvme2/nvme2n1");
-        let drives = discover(&root.join("block")).unwrap();
+        let drives = discover(&root.join("block")).unwrap().drives;
         assert_eq!(drives[0].serial, format!("AB{}", "x".repeat(62)));
         assert_eq!(drives[1].serial, "noserial:nvme2n1");
         assert_eq!(drives[1].controller, None);
@@ -280,7 +311,21 @@ mod tests {
         let root = testutil::dir("nosys");
         let err = discover(&root.join("missing")).unwrap_err();
         assert_eq!(err.kind, io::ErrorKind::NotFound);
-        assert_eq!(discover(&root).unwrap(), vec![]);
+        assert_eq!(discover(&root).unwrap(), Discovery::default());
+    }
+
+    #[test]
+    fn nvme_over_the_network_is_not_a_target() {
+        let root = testutil::dir("transport");
+        for (name, ctrl, transport) in [("nvme0n1", "nvme0", "pcie"), ("nvme1n1", "nvme1", "tcp")] {
+            add_nvme(&root, name, ctrl, "FAKENVME0001");
+            let file = root.join("block").join(name).join("device/transport");
+            fs::write(file, format!("{transport}\n")).unwrap();
+        }
+        let found = discover(&root.join("block")).unwrap();
+        assert_eq!(found.drives.len(), 1);
+        assert_eq!(found.drives[0].name, "nvme0n1");
+        assert_eq!(found.others, ["nvme1n1"]);
     }
 
     #[test]

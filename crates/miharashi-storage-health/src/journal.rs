@@ -4,7 +4,7 @@
 //! カーネルの行にはプロセス名やパスが混じりうるので、照合は行の先頭から固定部分の終わりまで行う。
 
 use crate::child::{self, LinesEnd};
-use crate::discover::{Drive, Kind, kind_of_name};
+use crate::discover::{Discovery, Drive, Kind, kind_of_name};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -59,20 +59,23 @@ pub fn device_map(drives: &[Drive]) -> DeviceMap {
     map
 }
 
-/// 今の表に、state に残した表(boot id と表)を、同じ起動のものなら合わせる(外れたドライブの行も拾う)。
-/// 同じ鍵は今の表を使う。結果は、今の boot id と一緒に state に保存する。
-pub fn merge_device_map(
-    saved: Option<(&str, &DeviceMap)>,
-    current_boot_id: &str,
-    drives: &[Drive],
-) -> DeviceMap {
-    let mut map = match saved {
-        Some((boot, map)) if normalize_boot_id(boot) == normalize_boot_id(current_boot_id) => {
-            map.clone()
-        }
-        _ => DeviceMap::new(),
-    };
-    map.extend(device_map(drives));
+/// 1 回の起動の対応表。state に保存する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootMap {
+    /// ハイフン無し
+    pub boot_id: String,
+    pub devices: DeviceMap,
+}
+
+/// 今の起動の表を作る。`saved` は state に残した**同じ起動の**表で、今の sysfs を重ねる
+/// (外れたドライブの行も拾う)。同じ鍵は今の表を使う。ただし、その名前を今は対象外の機器
+/// (USB など)が使っていれば、残した対応を捨てる。
+pub fn merge_device_map(saved: Option<&DeviceMap>, found: &Discovery) -> DeviceMap {
+    let mut map = saved.cloned().unwrap_or_default();
+    for name in &found.others {
+        map.remove(name);
+    }
+    map.extend(device_map(&found.drives));
     map
 }
 
@@ -129,9 +132,8 @@ pub struct KernelEvent {
 /// 行を解釈するのに要る、収集側の情報。
 #[derive(Debug, Clone, Copy)]
 pub struct Context<'a> {
-    pub current_boot_id: &'a str,
-    /// 今の起動の行に使う表(`merge_device_map` の結果)
-    pub devices: &'a DeviceMap,
+    /// 起動ごとの対応表。今の起動の分は `merge_device_map` の結果。表の無い起動の行は対応させない
+    pub boots: &'a [BootMap],
     /// 最初に収集した時刻。これより前の行は backfill
     pub backfill_before_us: u64,
 }
@@ -220,7 +222,10 @@ fn match_line(message: &str) -> Option<(KernelEventKind, &str)> {
         return before_number(rest, ", logical block ").map(|d| (IoError, d));
     }
     if let Some(rest) = line.strip_prefix("EXT4-fs error (device ") {
-        let (dev, _) = rest.split_once("): ")?;
+        let (dev, after) = rest.split_once(')')?;
+        if !after.starts_with(": ") && !after.starts_with(" in ") {
+            return None;
+        }
         return device_token(dev).map(|d| (FsError, d));
     }
     if let Some(rest) = line.strip_prefix("EXT4-fs (") {
@@ -251,19 +256,17 @@ fn match_line(message: &str) -> Option<(KernelEventKind, &str)> {
         }
         let port = &line[.."ata".len() + n];
         let mut after = &rest[n..];
-        let mut link = false;
         if let Some(sub) = after.strip_prefix('.') {
             let m = leading_digits(sub);
             if m == 0 {
                 return None;
             }
             after = &sub[m..];
-            link = true;
         }
         let after = after.strip_prefix(": ")?;
         let hit = after.starts_with("exception Emask 0x")
             || after.starts_with("failed command: ")
-            || (!link && after.starts_with("hard resetting link"));
+            || after.starts_with("hard resetting link");
         return hit.then_some((LinkReset, port));
     }
     None
@@ -354,11 +357,13 @@ impl<'a> Collector<'a> {
     }
 
     fn add(&mut self, kind: KernelEventKind, key: &str, boot_id: String, ts: u64, message: &str) {
-        // 前の起動では名前の割り当てが違いうるので、名前と boot id だけを残す
-        let current = !boot_id.is_empty() && boot_id == normalize_boot_id(self.ctx.current_boot_id);
-        let drive = current
-            .then(|| self.ctx.devices.get(key).cloned())
-            .flatten();
+        // 起動ごとに名前の割り当てが違いうるので、その起動の表で対応させる
+        let drive = self
+            .ctx
+            .boots
+            .iter()
+            .find(|b| !boot_id.is_empty() && b.boot_id == boot_id)
+            .and_then(|b| b.devices.get(key).cloned());
         let device = drive.as_ref().map_or(key, |d| &d.name).to_string();
         let backfill = ts < self.ctx.backfill_before_us;
         let group = (
@@ -475,6 +480,7 @@ mod tests {
             rotational: false,
             controller: controller.map(String::from),
             ata_port: port.map(String::from),
+            power_status: None,
         }
     }
 
@@ -541,10 +547,12 @@ mod tests {
         backfill_before_us: u64,
         limits: Limits,
     ) -> Journal {
-        let devices = device_map(&drives());
+        let boots = [BootMap {
+            boot_id: BOOT.into(),
+            devices: device_map(&drives()),
+        }];
         let ctx = Context {
-            current_boot_id: BOOT_HYPHEN,
-            devices: &devices,
+            boots: &boots,
             backfill_before_us,
         };
         read(program, previous, ctx, limits)
@@ -629,6 +637,13 @@ mod tests {
                 "nvme1n1p2",
             ),
             (
+                "EXT4-fs error (device sda1) in ext4_reserve_inode_write:5792: IO failure",
+                FsError,
+                "sda1",
+            ),
+            ("EXT4-fs error (device sda1) x", FsError, ""),
+            ("ata3.00: hard resetting link", LinkReset, "ata3"),
+            (
                 "EXT4-fs (sda1): Remounting filesystem read-only",
                 FsError,
                 "sda1",
@@ -683,7 +698,6 @@ mod tests {
             "x: I/O error, dev sda, sector 1",
             "usb 1-1: reset controller",
             "ata3: EH complete",
-            "ata3.00: hard resetting link",
             "EXT4-fs (sda1): mounted filesystem",
             "harmless\nI/O error, dev sda, sector 1",
         ] {
@@ -744,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_boot_keeps_only_name_and_boot() {
+    fn boot_without_a_map_keeps_only_name_and_boot() {
         let lines = [
             entry(1, T0, OLD_BOOT, "ata3: hard resetting link"),
             entry(2, T0 + SEC, BOOT, "ata3: hard resetting link"),
@@ -759,15 +773,78 @@ mod tests {
     }
 
     #[test]
-    fn saved_map_is_merged_only_for_the_same_boot() {
+    fn previous_boot_uses_its_own_map() {
+        // 前の起動では ata3 に別のドライブがいた
+        let boots = [
+            BootMap {
+                boot_id: OLD_BOOT.into(),
+                devices: device_map(&[drive("sdb", "FAKESATA0009", None, Some("ata3"))]),
+            },
+            BootMap {
+                boot_id: BOOT.into(),
+                devices: device_map(&drives()),
+            },
+        ];
+        let ctx = Context {
+            boots: &boots,
+            backfill_before_us: 0,
+        };
+        let lines = [
+            entry(1, T0, OLD_BOOT, "ata3: hard resetting link"),
+            entry(2, T0 + SEC, BOOT, "ata3: hard resetting link"),
+        ];
+        let got = read(&fake(&lines).program, None, ctx, Limits::default());
+        let serials: Vec<_> = got
+            .events
+            .iter()
+            .map(|e| e.drive.as_ref().unwrap().serial.as_str())
+            .collect();
+        assert_eq!(serials, ["FAKESATA0009", "FAKESATA0001"]);
+    }
+
+    fn found(drives: Vec<Drive>, others: &[&str]) -> Discovery {
+        Discovery {
+            drives,
+            others: others.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn saved_map_is_overlaid_with_sysfs() {
         let saved = device_map(&[drive("sdc", "FAKESATA0009", None, Some("ata5"))]);
-        let same = merge_device_map(Some((BOOT_HYPHEN, &saved)), BOOT, &drives());
-        assert_eq!(same["ata5"].serial, "FAKESATA0009");
-        assert_eq!(same["sdc"].name, "sdc");
-        assert_eq!(same["ata3"].serial, "FAKESATA0001");
-        let other = merge_device_map(Some((OLD_BOOT, &saved)), BOOT, &drives());
-        assert_eq!(other, device_map(&drives()));
-        assert_eq!(other["nvme1"].name, "nvme1n1");
+        let merged = merge_device_map(Some(&saved), &found(drives(), &[]));
+        // 外れたドライブの対応は残る
+        assert_eq!(merged["ata5"].serial, "FAKESATA0009");
+        assert_eq!(merged["sdc"].name, "sdc");
+        assert_eq!(merged["ata3"].serial, "FAKESATA0001");
+        assert_eq!(merged["nvme1"].name, "nvme1n1");
+        assert_eq!(
+            merge_device_map(None, &found(drives(), &[])),
+            device_map(&drives())
+        );
+    }
+
+    #[test]
+    fn name_reused_by_usb_drops_the_saved_mapping() {
+        let saved = device_map(&drives());
+        // 内蔵の sda が外れ、USB メモリが sda になった
+        let nvme = drives().into_iter().filter(|d| d.kind == Kind::Nvme);
+        let merged = merge_device_map(Some(&saved), &found(nvme.collect(), &["loop0", "sda"]));
+        assert_eq!(merged.get("sda"), None);
+        // ポートの行は、外れたドライブのもののまま
+        assert_eq!(merged["ata3"].serial, "FAKESATA0001");
+
+        let boots = [BootMap {
+            boot_id: BOOT.into(),
+            devices: merged,
+        }];
+        let ctx = Context {
+            boots: &boots,
+            backfill_before_us: 0,
+        };
+        let lines = entries(&[(0, "I/O error, dev sda1, sector 1")]);
+        let got = read(&fake(&lines).program, None, ctx, Limits::default());
+        assert_eq!(got.events[0].drive, None);
     }
 
     #[test]

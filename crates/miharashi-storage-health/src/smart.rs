@@ -171,9 +171,17 @@ fn values(kind: Kind, json: &Value) -> Result<SmartValues, &'static str> {
     })
 }
 
+fn suspended(runtime_status: &Path) -> bool {
+    std::fs::read_to_string(runtime_status).is_ok_and(|s| s.trim() == "suspended")
+}
+
 /// 1 台を読む。
 pub fn read(smartctl: &Path, drive: &Drive, timeout: Duration) -> SmartResult {
     use SmartResult::ReadFailed;
+    // 電源の確認だけでも、カーネルの省電力で止まった HDD が回り始めるので、smartctl を起動しない
+    if drive.power_status.as_deref().is_some_and(suspended) {
+        return SmartResult::Standby;
+    }
     let Some(args) = args(drive.kind, &drive.name) else {
         return ReadFailed(ReadFailure::BadName);
     };
@@ -385,6 +393,7 @@ mod tests {
             rotational: kind == Kind::Sata,
             controller: None,
             ata_port: None,
+            power_status: None,
         }
     }
 
@@ -406,6 +415,30 @@ mod tests {
             DRIVE_TIMEOUT,
         );
         assert_eq!(got, failed(ReadFailure::BadName));
+    }
+
+    #[test]
+    fn suspended_sata_does_not_run_smartctl() {
+        let dir = testutil::dir("suspended");
+        let ran = dir.join("ran");
+        let fake = testutil::script(
+            &dir,
+            "smartctl",
+            &format!("echo x >> {}; echo '{}'", ran.display(), sata_json()),
+        );
+        let status = dir.join("runtime_status");
+        let mut d = drive(Kind::Sata, "sda");
+        d.power_status = Some(status.clone());
+        std::fs::write(&status, "suspended\n").unwrap();
+        assert_eq!(read(&fake, &d, DRIVE_TIMEOUT), SmartResult::Standby);
+        assert!(!ran.exists());
+        // 動いていれば読む
+        std::fs::write(&status, "active\n").unwrap();
+        assert!(matches!(
+            read(&fake, &d, DRIVE_TIMEOUT),
+            SmartResult::Values(_)
+        ));
+        assert!(ran.exists());
     }
 
     #[test]
