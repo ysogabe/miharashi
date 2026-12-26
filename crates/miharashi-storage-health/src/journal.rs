@@ -848,6 +848,15 @@ mod tests {
     }
 
     #[test]
+    fn excluded_nvme_controller_drops_the_saved_mapping() {
+        let saved = device_map(&drives());
+        let sata = drives().into_iter().filter(|d| d.kind == Kind::Sata);
+        let merged = merge_device_map(Some(&saved), &found(sata.collect(), &["nvme1", "nvme1n1"]));
+        assert!(!merged.contains_key("nvme1") && !merged.contains_key("nvme1n1"));
+        assert!(merged.contains_key("ata3"));
+    }
+
+    #[test]
     fn groups_split_after_ten_minutes() {
         let reset = "ata3: hard resetting link";
         let got = read_fake(&entries(&[(0, reset), (599, reset), (1199, reset)]), None);

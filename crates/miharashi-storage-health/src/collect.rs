@@ -240,7 +240,7 @@ pub fn collect(config: &Config, now: DateTime<FixedOffset>) -> Outcome {
     };
     let judged = judge::judge(&previous, observation, now);
     let mut state = judged.state;
-    state.seq = previous.seq + 1;
+    state.seq = previous.seq.saturating_add(1);
     if let Some(position) = journal.and_then(|j| j.position) {
         state.journal = Some(position);
     }
@@ -258,13 +258,16 @@ pub fn collect(config: &Config, now: DateTime<FixedOffset>) -> Outcome {
 
     // 4. /run(/var/lib より先。OS の SSD が固まると fsync が返らないため)
     let mut code = 0;
-    if !write_state(&config.run_dir, &state) {
+    let run_saved = write_state(&config.run_dir, &state);
+    if !run_saved {
         code = 1;
         errors.push("state_write_failed");
     }
     if config.crashes(Step::RunState) {
         return done(code, None);
     }
+    // /run に書けないときは、公開した id を落ちても引き継げるように、/var/lib を先に書く
+    let early = (!run_saved).then(|| write_state(&config.state_dir, &state));
     // 固定の文だけを出す(journald に残る)
     for alert in &judged.new_alerts {
         let device = &alert.device;
@@ -283,9 +286,10 @@ pub fn collect(config: &Config, now: DateTime<FixedOffset>) -> Outcome {
         return done(code, Some(health));
     }
 
-    // 5. /var/lib(pending 入り)
+    // 5. /var/lib(pending 入り。手順 4 で先に書いていれば、その結果)
     let mut failed = Vec::new();
-    if !write_state(&config.state_dir, &state) {
+    let var_saved = early.unwrap_or_else(|| write_state(&config.state_dir, &state));
+    if !var_saved {
         failed.push("state_write_failed");
     }
     if config.crashes(Step::VarState) {
@@ -293,7 +297,8 @@ pub fn collect(config: &Config, now: DateTime<FixedOffset>) -> Outcome {
     }
 
     // 6. 履歴。7. 書けたら pending を空にする(書けなければ、次の周期に同じ id で再送する)
-    if !state.pending.is_empty() {
+    // どちらの state も書けないときは追記しない(次の周期に、別の id で同じ異常が入る)
+    if !state.pending.is_empty() && (run_saved || var_saved) {
         let path = config.state_dir.join(store::EVENTS_FILE);
         match store::append_lines(&path, &state.pending) {
             Ok(()) => {
@@ -301,7 +306,7 @@ pub fn collect(config: &Config, now: DateTime<FixedOffset>) -> Outcome {
                     return done(code, Some(health));
                 }
                 state.pending.clear();
-                state.seq += 1;
+                state.seq = state.seq.saturating_add(1);
                 if !write_state(&config.run_dir, &state) {
                     failed.push("state_write_failed");
                 }
@@ -353,18 +358,28 @@ pub fn forget(config: &Config, serial: &str) -> i32 {
         eprintln!("storage-health: 前回値を読めない");
         return 1;
     }
-    if !state.forget(serial) {
+    // 前回、片方にしか書けていなければ、古いほうにだけ残っている
+    let known = dirs
+        .iter()
+        .any(|dir| store::state_in(dir).is_some_and(|mut s| s.forget(serial)));
+    if !known {
         eprintln!("storage-health: そのシリアルのドライブは知らない");
         return 1;
     }
-    state.seq += 1;
+    state.forget(serial);
+    state.seq = state.seq.saturating_add(1);
     let run = write_state(&config.run_dir, &state);
     let var = write_state(&config.state_dir, &state);
-    if run && var {
-        eprintln!("storage-health: 忘れた。storage-health.json には次の収集で反映される");
-        0
-    } else {
-        1
+    match (run, var) {
+        (true, true) => {
+            eprintln!("storage-health: 忘れた。storage-health.json には次の収集で反映される");
+            0
+        }
+        (false, false) => 1,
+        _ => {
+            eprintln!("storage-health: 片方の state にしか書けなかった。もう一度実行する");
+            1
+        }
     }
 }
 

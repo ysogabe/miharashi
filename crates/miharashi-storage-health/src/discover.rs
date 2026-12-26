@@ -40,7 +40,8 @@ pub struct Drive {
 pub struct Discovery {
     /// 監視対象(名前の順)
     pub drives: Vec<Drive>,
-    /// 今あるが監視対象でない名前(USB など)。保存した対応表から、この名前の対応を捨てる
+    /// 今あるが監視対象でない名前(USB など。NVMe はコントローラー名も)。保存した対応表から、
+    /// この名前の対応を捨てる
     pub others: Vec<String>,
 }
 
@@ -135,18 +136,19 @@ pub fn discover(sys_block: &Path) -> Result<Discovery, DiscoverError> {
         };
         let (serial, controller, port) = match kind {
             Kind::Nvme => {
+                let controller = fs::canonicalize(dir.join("device"))
+                    .ok()
+                    .and_then(|p| p.file_name()?.to_str().map(String::from))
+                    .filter(|c| numbered(c, "nvme"));
                 // ネットワーク越しの NVMe(`tcp` など)は対象外。ファイルが無ければ対象
                 if !matches!(
                     read_clean(&dir.join("device/transport"), 0).as_str(),
                     "" | "pcie"
                 ) {
                     others.push(name);
+                    others.extend(controller);
                     continue;
                 }
-                let controller = fs::canonicalize(dir.join("device"))
-                    .ok()
-                    .and_then(|p| p.file_name()?.to_str().map(String::from))
-                    .filter(|c| numbered(c, "nvme"));
                 (read_clean(&dir.join("device/serial"), 0), controller, None)
             }
             Kind::Sata => {
@@ -179,6 +181,7 @@ pub fn discover(sys_block: &Path) -> Result<Discovery, DiscoverError> {
     }
     drives.sort_by(|a, b| a.name.cmp(&b.name));
     others.sort();
+    others.dedup();
     Ok(Discovery { drives, others })
 }
 
@@ -295,7 +298,8 @@ mod tests {
         let found = discover(&root.join("block")).unwrap();
         assert_eq!(found.drives.len(), 1);
         assert_eq!(found.drives[0].name, "nvme0n1");
-        assert_eq!(found.others, ["nvme1n1"]);
+        // コントローラー名も対象外(保存した対応表の nvme1 を捨てる)
+        assert_eq!(found.others, ["nvme1", "nvme1n1"]);
     }
 
     #[test]

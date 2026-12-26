@@ -136,6 +136,11 @@ fn read_state(path: &Path) -> Result<Option<State>, ()> {
     State::from_json(&json).map(Some).ok_or(())
 }
 
+/// `dir` の state。無いか読めなければ `None`。
+pub fn state_in(dir: &Path) -> Option<State> {
+    read_state(&dir.join(STATE_FILE)).ok().flatten()
+}
+
 /// `dirs` の state のうち、読めて通し番号が大きいほうを返す。在るのにどれも読めなければ、
 /// 2 つ目が true(`rename_broken` なら名前を変えて残す)。
 pub fn load_state(dirs: [&Path; 2], rename_broken: bool) -> (State, bool) {

@@ -116,6 +116,15 @@ impl Machine {
         fs::write(self.root.join("journal"), text).unwrap();
     }
 
+    /// `<dir>` の state だけを書けなくする(一時ファイルの場所にディレクトリを置く)。
+    fn block_state(&self, dir: &str) {
+        fs::create_dir(self.root.join(dir).join("state.json.tmp")).unwrap();
+    }
+
+    fn unblock_state(&self, dir: &str) {
+        fs::remove_dir(self.root.join(dir).join("state.json.tmp")).unwrap();
+    }
+
     fn run(&mut self) -> Outcome {
         let outcome = collect(&self.config, at(self.secs));
         self.secs += 300;
@@ -267,6 +276,63 @@ fn crash_at_each_step_resends_with_the_same_id() {
         let alert = &m.health()["alerts"][0];
         assert_eq!((&alert["from"], &alert["to"]), (&json!(3), &json!(6)));
     }
+}
+
+#[test]
+fn published_id_survives_a_crash_when_run_state_is_unwritable() {
+    let mut m = Machine::new("e2e-norunstate");
+    m.run();
+    m.smart("nvme0n1", 0, &nvme_json(4));
+    m.block_state("run");
+    m.config.crash_after = Some(Step::Health);
+    m.run();
+    let id = m.health()["alerts"][0]["id"].clone();
+
+    m.unblock_state("run");
+    m.config.crash_after = None;
+    m.smart("nvme0n1", 0, &nvme_json(6));
+    assert_eq!(m.run().code, 0);
+    let lines = m.event("media_errors_increased");
+    let first = lines.iter().find(|l| l["id"] == id).unwrap();
+    assert_eq!((&first["from"], &first["to"]), (&json!(3), &json!(4)));
+}
+
+#[test]
+fn no_history_when_neither_state_is_writable() {
+    let mut m = Machine::new("e2e-nostate");
+    m.run();
+    let lines = m.events().len();
+    m.smart("nvme0n1", 0, &nvme_json(4));
+    m.block_state("run");
+    m.block_state("state");
+    assert_eq!(m.run().code, 1);
+    let health = m.health();
+    assert_eq!(health["alerts"][0]["event"], "media_errors_increased");
+    assert_eq!(health["collector"]["errors"], json!(["state_write_failed"]));
+    assert_eq!(m.events().len(), lines);
+
+    // 書けるようになった周期に、1 件だけ入る
+    m.unblock_state("run");
+    m.unblock_state("state");
+    assert_eq!(m.run().code, 0);
+    assert_eq!(m.event("media_errors_increased").len(), 1);
+}
+
+#[test]
+fn counters_at_the_limit_do_not_overflow() {
+    let mut m = Machine::new("e2e-limit");
+    m.run();
+    let mut state = m.state("run");
+    (state.seq, state.last_id) = (u64::MAX, u64::MAX);
+    for dir in ["run", "state"] {
+        let file = m.root.join(dir).join("state.json");
+        fs::write(file, state.to_json().to_string()).unwrap();
+    }
+    m.smart("nvme0n1", 0, &nvme_json(4));
+    assert_eq!(m.run().code, 0);
+    let saved = m.state("run");
+    assert_eq!((saved.seq, saved.last_id), (u64::MAX, u64::MAX));
+    assert_eq!(forget(&m.config, SATA), 0);
 }
 
 #[test]
@@ -563,6 +629,26 @@ fn forget_removes_values_and_alerts_but_not_history() {
     let health = m.health();
     assert_eq!(health["status"], "ok");
     assert_eq!(health["devices"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn forget_can_be_rerun_after_writing_only_one_state() {
+    for (blocked, written) in [("state", "run"), ("run", "state")] {
+        let mut m = Machine::new("e2e-forget-half");
+        m.run();
+        m.block_state(blocked);
+        assert_eq!(forget(&m.config, SATA), 1);
+        assert!(!m.state(written).drives.contains_key(SATA), "{blocked}");
+        assert!(m.state(blocked).drives.contains_key(SATA), "{blocked}");
+
+        m.unblock_state(blocked);
+        assert_eq!(forget(&m.config, SATA), 0, "{blocked}");
+        for dir in ["run", "state"] {
+            assert!(!m.state(dir).drives.contains_key(SATA), "{blocked} {dir}");
+        }
+        // どちらにも無くなれば、知らないシリアル
+        assert_eq!(forget(&m.config, SATA), 1);
+    }
 }
 
 #[test]

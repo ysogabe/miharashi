@@ -10,6 +10,17 @@ use serde_json::{Value, json};
 const SCHEMA_VERSION: u64 = 1;
 /// 出すシリアルは末尾の何文字か。
 const SERIAL_TAIL: usize = 4;
+/// これより短いシリアルは、末尾も出さない(全体が分かってしまうため)。
+const SERIAL_MIN: usize = 8;
+
+/// `noserial:<名前>` と短いシリアルは空。
+fn serial_tail(serial: &str) -> String {
+    let len = serial.chars().count();
+    if serial.starts_with("noserial:") || len < SERIAL_MIN {
+        return String::new();
+    }
+    serial.chars().skip(len - SERIAL_TAIL).collect()
+}
 
 /// event・デバイス名・数値から作る固定の文。
 pub fn title_detail(alert: &Alert, device: &str) -> (String, String) {
@@ -91,12 +102,6 @@ fn alert_json(state: &State, a: &Alert, offset: FixedOffset) -> Value {
 }
 
 fn device_json(serial: &str, d: &DriveRecord, offset: FixedOffset) -> Value {
-    let tail = if serial.starts_with("noserial:") {
-        String::new()
-    } else {
-        let skip = serial.chars().count().saturating_sub(SERIAL_TAIL);
-        serial.chars().skip(skip).collect()
-    };
     let kind = match d.kind {
         Kind::Nvme => "nvme",
         Kind::Sata => "sata",
@@ -105,7 +110,7 @@ fn device_json(serial: &str, d: &DriveRecord, offset: FixedOffset) -> Value {
         "name": d.name,
         "kind": kind,
         "model": d.model,
-        "serial_tail": tail,
+        "serial_tail": serial_tail(serial),
         "state": d.state.name(),
         "read_at": d.read_at.map(|t| rfc3339(t, offset)),
         "smart_passed": d.smart_passed,
@@ -155,4 +160,18 @@ pub fn health(
         "devices": devices,
         "alerts": alerts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_tail_is_empty_for_short_serials() {
+        assert_eq!(serial_tail("FAKE0001"), "0001");
+        assert_eq!(serial_tail("FAKENVME0042"), "0042");
+        assert_eq!(serial_tail("FAKE001"), "");
+        assert_eq!(serial_tail(""), "");
+        assert_eq!(serial_tail("noserial:nvme0n1"), "");
+    }
 }

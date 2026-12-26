@@ -154,7 +154,7 @@ struct Judge {
 
 impl Judge {
     fn next_id(&mut self) -> String {
-        self.state.last_id += 1;
+        self.state.last_id = self.state.last_id.saturating_add(1);
         format!("sh-{}-{}", self.now, self.state.last_id)
     }
 
@@ -284,7 +284,7 @@ impl Judge {
             let Some(current) = value else {
                 continue;
             };
-            rec.metrics.insert(metric.into(), current);
+            let measured = rec.metrics.insert(metric.into(), current);
             let Some(rule) = COUNTERS.iter().find(|c| c.metric == metric) else {
                 continue;
             };
@@ -293,10 +293,12 @@ impl Judge {
                 rec.baseline.insert(metric.into(), current);
                 continue;
             };
+            // 良くなったかは直近の実測値と比べる(知らせるのを抑えている間は、前回値が古い)
+            let last = measured.unwrap_or(previous);
             let (worse, better) = if rule.falling {
-                (current < previous, current > previous)
+                (current < previous, current > last)
             } else {
-                (current > previous, current < previous)
+                (current > previous, current < last)
             };
             if better {
                 rec.baseline.insert(metric.into(), current);
@@ -307,11 +309,12 @@ impl Judge {
                     let id = self.next_id();
                     let mut line =
                         self.line(&id, Severity::Info, "counter_decreased", &rec.name, serial);
-                    line.insert("from".into(), previous.into());
+                    line.insert("from".into(), last.into());
                     line.insert("to".into(), current.into());
                     line.insert("detail".into(), metric.into());
                     self.push(line);
                 }
+                continue;
             }
             if !worse {
                 continue;
@@ -384,7 +387,17 @@ impl Judge {
                 } else {
                     "device_added"
                 };
-                self.info(event, &drive.name, serial);
+                let id = self.next_id();
+                let mut line = self.line(&id, Severity::Info, event, &drive.name, serial);
+                // 覚えただけの値も、履歴からたどれるようにする
+                if let SmartResult::Values(values) = result {
+                    let metrics: Map<String, Value> = metrics_of(values)
+                        .into_iter()
+                        .filter_map(|(key, value)| Some((key.to_string(), value?.into())))
+                        .collect();
+                    line.insert("metrics".into(), metrics.into());
+                }
+                self.push(line);
             }
             let mut rec = known.unwrap_or_else(|| DriveRecord::new(&drive.name, drive.kind));
             rec.name = drive.name.clone();
@@ -705,6 +718,58 @@ mod tests {
         assert_eq!(
             history(&run.state, "media_errors_increased")[2]["from"],
             json!(4)
+        );
+    }
+
+    #[test]
+    fn decrease_while_throttled_compares_with_the_last_measured_value() {
+        let mut run = Run::new(ssd());
+        let warn = |n| nvme(|m| m.warning_temp_time = Some(n));
+        run.step(warn(1));
+        let sent = run.secs;
+        run.step(warn(2));
+        assert_eq!(run.step(warn(5)).new_alerts, []);
+        // 前回値(2)より大きくても、直近(5)より小さければ減った
+        assert_eq!(run.step(warn(3)).new_alerts, []);
+        let lines = history(&run.state, "counter_decreased");
+        assert_eq!(lines.len(), 1);
+        assert_eq!((&lines[0]["from"], &lines[0]["to"]), (&json!(5), &json!(3)));
+        assert_eq!(
+            run.state.drives["FAKENVME0001"].baseline["warning_temp_time"],
+            3
+        );
+        run.secs = sent + 6 * 3600;
+        let got = run.step(warn(4));
+        assert_eq!(got.new_alerts.len(), 1);
+        assert_eq!(
+            (got.new_alerts[0].from, got.new_alerts[0].to),
+            (Some(3), Some(4))
+        );
+    }
+
+    #[test]
+    fn first_sight_lines_carry_the_metrics_only_when_read() {
+        let first = observe(&State::default(), T0, &[(ssd(), media(3))]);
+        let line = history(&first.state, "baseline_created")[0];
+        assert_eq!(line["metrics"]["media_errors"], json!(3));
+        assert_eq!(line["metrics"]["percentage_used"], json!(3));
+        let got = observe(
+            &first.state,
+            T0 + 300,
+            &[
+                (ssd(), media(3)),
+                (hdd(), SmartResult::Standby),
+                (
+                    drive("sdb", "FAKESATA0002", true),
+                    sata(|m| m.pending = None),
+                ),
+            ],
+        );
+        let lines = history(&got.state, "device_added");
+        assert_eq!(lines[0].get("metrics"), None);
+        assert_eq!(
+            lines[1]["metrics"],
+            json!({"reallocated": 1, "uncorrectable": 1, "crc_errors": 1})
         );
     }
 
