@@ -185,37 +185,7 @@ pub fn discover(sys_block: &Path) -> Result<Discovery, DiscoverError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil;
-    use std::os::unix::fs::symlink;
-
-    /// 見本の `/sys`。`real`(実体)を作り、`block/<名前>` からリンクする。
-    fn add(root: &Path, name: &str, real: &str) -> PathBuf {
-        let real = root.join(real);
-        fs::create_dir_all(real.join("queue")).unwrap();
-        fs::create_dir_all(root.join("block")).unwrap();
-        symlink(&real, root.join("block").join(name)).unwrap();
-        real
-    }
-
-    fn add_sata(root: &Path, name: &str, ata: u32, serial: &[u8], rotational: &str) {
-        let target = format!("devices/pci0000:00/0000:00:17.0/ata{ata}/host2/target2:0:0/2:0:0:0");
-        let real = add(root, name, &format!("{target}/block/{name}"));
-        symlink("../../../2:0:0:0", real.join("device")).unwrap();
-        let mut page = vec![0x00, 0x80, 0x00, serial.len() as u8];
-        page.extend_from_slice(serial);
-        fs::write(real.join("device/vpd_pg80"), page).unwrap();
-        fs::write(real.join("device/model"), "EXAMPLE HDD     \n").unwrap();
-        fs::write(real.join("queue/rotational"), format!("{rotational}\n")).unwrap();
-    }
-
-    fn add_nvme(root: &Path, name: &str, ctrl: &str, serial: &str) {
-        let parent = format!("devices/pci0000:00/0000:00:1d.0/0000:03:00.0/nvme/{ctrl}");
-        let real = add(root, name, &format!("{parent}/{name}"));
-        symlink(format!("../../{ctrl}"), real.join("device")).unwrap();
-        fs::write(real.join("device/serial"), serial).unwrap();
-        fs::write(real.join("device/model"), "EXAMPLE SSD\n").unwrap();
-        fs::write(real.join("queue/rotational"), "0\n").unwrap();
-    }
+    use crate::testutil::{self, add, add_nvme, add_sata};
 
     #[test]
     fn picks_only_internal_nvme_and_sata() {

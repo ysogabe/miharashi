@@ -1,6 +1,6 @@
-//! ストレージの健全性を集める常駐しないヘルパー。判定・書き込み・コマンドの引数はこれから作る(Issue #112)。
+//! ストレージの健全性を集める常駐しないヘルパー(systemd の timer から root で動かす)。
 
 fn main() {
-    eprintln!("miharashi-storage-health: 収集コマンドはまだありません");
-    std::process::exit(2);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    std::process::exit(miharashi_storage_health::cli::run(&args));
 }
