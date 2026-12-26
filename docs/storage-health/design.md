@@ -10,8 +10,7 @@ smartctl / journald / sysfs
       ▼
 miharashi-storage-health
       ├─ /run/miharashi-storage/storage-health.json   最新の状態とアラート(0644)
-      ├─ /var/lib/miharashi-storage/storage-events.jsonl  異常と変化(追記)
-      ├─ /var/lib/miharashi-storage/storage-daily.jsonl   1 日 1 回の値(追記)
+      ├─ /var/lib/miharashi-storage/storage-events.jsonl  異常と変化(追記、0600)
       └─ state.json(前回値。/var/lib と /run の両方、0600)
       ▼
 miharashi(一般ユーザー)は storage-health.json を読むだけ
@@ -43,24 +42,31 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 
 ## 収集(Phase 1)
 
-### 対象の発見
+### 対象の発見と識別
 
-`/sys/block` の `nvme<数字>n<数字>` と `sd<英字>`。実体のパスに `/usb` を含むものは除く。
+`/sys/block` の次のもの。ほかは見ない。
 
-- NVMe のコントローラー名(`nvme1`)は `/sys/block/<名前>/device` の実体の末尾から取る(`nvme1n1` から推測しない)。
-- SATA のポート(`ata3`)は `/sys/block/<名前>` の実体のパスの `ata<数字>` から取る。
+| 種類 | 選び方 | 識別子(シリアル) |
+|---|---|---|
+| NVMe | `nvme<数字>n<数字>` | `device/serial` |
+| SATA | `sd<英字>` で、実体のパスに `/ata<数字>/` があり `/usb` が無い | `device/vpd_pg80`(先頭 4 バイトを除く) |
+
+- 識別子は sysfs から取る。smartctl が失敗しても、HDD が停止中でも、どのドライブか分かる(どちらも実機で確認)。空なら `noserial:<名前>`。前後の空白は除き、印字できる ASCII 64 文字まで。
+- 「在るか」は sysfs だけで決め、SMART の可否とは別に扱う。`/sys/block` 自体を読めない周期は、欠落の回数に数えない。
+- NVMe のコントローラー名(`nvme1`)は `device` の実体の末尾、SATA のポート(`ata3`)は実体のパスから取る。`queue/rotational` で HDD と SSD を分ける。
 
 ### SMART
 
-`smartctl -j -i -H -A -n standby,3 /dev/<名前>` を `LC_ALL=C` で実行する。1 台 20 秒で打ち切り(kill し、終了を待ち続けない。D 状態で固まることがある)、出力は 1 MiB まで。
+- NVMe: `smartctl -j -i -H -A /dev/<名前>`
+- SATA: `smartctl -d ata -j -i -H -A -n standby,3,5 /dev/<名前>`(`-d ata` は、種別の自動判定で HDD を起こさないため。5 は電源の状態を確かめられないとき)
 
 | 結果 | 扱い |
 |---|---|
-| 終了コード 3 かつ JSON に SMART の値が無い | `standby`。前回の値を残し、何も判定しない |
-| 終了コードの bit 0〜2 が立つ、JSON が読めない、`smart_status.passed` か必須の値が無い | `read_failed`。3 周期続いたら警告 |
+| SATA で終了コードがちょうど 3、かつ `smart_status` が無い | `standby`。前回の値を残し、何も判定しない |
+| 終了コードの bit 0〜2 が立つ、時間切れ、JSON が読めない、`smart_status.passed` か必須の値が無い | `read_failed`。3 周期続いたら警告 |
 | それ以外(bit 3〜7 は判定の結果なので失敗にしない) | 値を判定に使う |
 
-終了コード 3 は bit 0・1 が立った失敗とも読めるので、`-n` による終了だと分かる文言(`messages` か `power_mode`)も確かめる。必須の値は、NVMe が `media_errors` と `critical_warning`、SATA が属性表。ドライブの鍵はシリアル。空なら `noserial:<名前>`。読めなかったドライブは、同じ起動(boot id)の中で前回同じ名前だったドライブとみなす。
+必須の値は、NVMe が `media_errors` と `critical_warning`、SATA が属性表。温度やほかの値は欠けてもよい(欠けた項目は判定せず、前の状態を保つ)。
 
 ### 判定
 
@@ -74,51 +80,71 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 | `critical_warning` | critical_warning ≠ 0 | 状態 | 重大 |
 | `smart_failed` | `passed` が false | 状態 | 重大 |
 | `wear_high` | percentage_used ≥ 80 / ≥ 100 | 状態 | 警告 / 重大 |
-| `overheat_time_increased` | warning_temp_time / critical_comp_time(分)が増えた。6 時間に 1 回まで。抑えている間は前回値を進めず、次の 1 件にまとめる | 増加 | 警告 |
+| `warning_temp_time_increased` / `critical_temp_time_increased` | 高温だった累計(分)が増えた。それぞれ 6 時間に 1 回まで。抑えている間は前回値を進めず、次の 1 件にまとめる | 増加 | 警告 |
 | `reallocated_increased` / `pending_increased` / `uncorrectable_increased` | SATA の属性 5 / 197 / 198 の生の値が増えた | 増加 | 重大 |
 | `crc_errors_increased` | 属性 199 が増えた(配線の疑い) | 増加 | 警告 |
-| `temperature_high` | NVMe 70 / 80℃、HDD 45 / 55℃ 以上。下がるのは境目より 5℃ 低くなってから | 状態 | 警告 / 重大 |
-| `kernel_io_error` | `I/O error, dev X`、`critical medium error, dev X`、`Buffer I/O error on dev X` | 増加 | 重大 |
-| `kernel_fs_error` | `EXT4-fs error (device X)`、`EXT4-fs (X): Remounting filesystem read-only` | 増加 | 重大 |
-| `kernel_link_reset` | `ataN` の exception / failed command / hard resetting link、`nvme nvmeN` の timeout / reset / controller is down | 増加 | 警告 |
-| `device_missing` | 知っているドライブが 2 周期続けて無い | 状態 | 重大 |
+| `temperature_high` | NVMe 70 / 80℃、HDD 45 / 55℃、SATA SSD 60 / 70℃ 以上 | 状態 | 警告 / 重大 |
+| `kernel_io_error` / `kernel_fs_error` | 「カーネルログ」の表 | 増加 | 重大 |
+| `kernel_link_reset` | 同上 | 増加 | 警告 |
+| `device_missing` | 知っているドライブが 2 周期続けて sysfs に無い | 状態 | 重大 |
 | `smart_read_failed` | 3 周期続けて読めない | 状態 | 警告 |
-| `history_write_failed` / `state_lost` | 履歴を書けない / 前回値が壊れていた | 状態 / 増加 | 警告 |
+| `state_lost` | 前回値が壊れていて初回からやり直した | 増加 | 警告 |
 
-履歴だけに残すもの(info): `baseline_created`、`device_added`、`counter_decreased`、状態の終わり(`*_recovered`)。`num_err_log_entries` は値だけ残し、判定に使わない(未対応コマンドでも増える)。
+履歴だけに残すもの(info): `baseline_created`、`device_added`、`counter_decreased`、状態の終わり(`<event>_recovered`)、`journal_gap`、対応するドライブが分からないカーネルの行。`num_err_log_entries` は判定に使わない(未対応コマンドでも増える)。
 
-- **初回と新しいドライブ**: カウンタは前回値として覚えるだけ。`critical_warning` などの「状態」は初回でも知らせる。
-- **カウンタが減った**: 前回値を下げ、info を残す。
-- **外したドライブ**: `miharashi-storage-health forget <シリアル>` で忘れさせる。
+- **初回と新しいドライブ**: カウンタは覚えるだけで知らせない。「状態」は初回でも知らせる。
+- **カウンタが減った**: 前回値を下げ、info を残す。次に増えたときは、新しい発生として知らせる。
+- **温度**: 上がるときはしきい値で、下がるときは「しきい値 − 5℃」以下で段を変える。重くなったときだけ新しい id で知らせ、軽くなったときは同じ id のまま重さを下げる。測れなかった周期は変えない。例: 70(警告、id1)→ 80(重大、id2)→ 欠測(重大のまま)→ 79(重大)→ 75(警告、id2 のまま)→ 65(終わり)。
+- **外したドライブ**: `forget` で前回値と有効なアラートを消す。履歴は残す。
 
 ### カーネルログ
 
-`journalctl _TRANSPORT=kernel -o json --output-fields=MESSAGE,_BOOT_ID --after-cursor=<前回>`。最後の行の cursor を state に持つ。
+`journalctl _TRANSPORT=kernel -o json --output-fields=MESSAGE,_BOOT_ID --cursor=<前回の最後の行>`。
 
-- 行の**先頭から**照合する(`traps: <プロセス名>…` のような、一般ユーザーが中身を選べる行に反応しないため)。
-- 1 回の実行の中で(ドライブ、event)ごとに 1 件にまとめ、`count`・`first_at`・`last_at`・最初の行(制御文字を除いて 160 文字まで)を持つ。1 回の障害で数百行出ることがある。
-- 初回は残っているログを全部読み、`backfill: true` で履歴に入れる(アラートにしない)。初回だけは 1 回にまとめず、10 分以上空いたら別の件にする。
-- 名前からドライブへの対応は、今回の起動の行だけで行う。前の起動の行は名前だけを残す(`serial` は null)。loop や USB の行は無視する。
-- cursor が使えないとき(ログの作り直しなど)は、前回の時刻からの `--since` で読み直す。どちらも失敗したら `collector.errors` に出し、SMART の判定は続ける。
-- 1 回に読むのは 20 万行まで、30 秒まで。
+- **続きから読めたかの確認**: `--cursor` は指定した行から始まるので、最初の行が前回の cursor と同じなら続き。違えばその行は消えている(journalctl は**エラーにせず、残っている一番古い行から**返す。実機で確認)。その場合は、state に持つ前回の最後の時刻以前の行を捨て、`journal_gap` を残す。cursor の形が壊れていて失敗したら、cursor なしで読み直して同じように捨てる。
+- **打ち切り**: 1 回に 20 万行・30 秒まで。超えたら、読み終えた最後の行までを処理済みにし、`collector.errors` に出して、残りは次の周期に読む。
+- **初回**: 残っているログを全部読む。どの周期でも、最初に収集した時刻より前の行は `backfill: true` として履歴だけに入れる(読み切るのに何周期かかっても、アラートにならない)。
+- MESSAGE が文字列でない行(長すぎると null、印字できない文字があるとバイトの配列)は飛ばし、cursor は進める。
+
+照合は行の先頭から、下の形の固定部分の終わりまで行う。`<プロセス名>[pid]: segfault at …` のように、一般ユーザーが決めた名前(15 文字まで)で始まる行があるため。2 行目以降は見ない。
+
+| event | 形(`X` はデバイスかパーティション) |
+|---|---|
+| `kernel_io_error` | `I/O error, dev X, sector <数字>`、`critical medium error, dev X, sector <数字>`、`Buffer I/O error on dev X, logical block <数字>` |
+| `kernel_fs_error` | `EXT4-fs error (device X): `、`EXT4-fs (X): Remounting filesystem read-only` |
+| `kernel_link_reset` | `ataN[.NN]: exception Emask 0x`、`ataN[.NN]: failed command: `、`ataN: hard resetting link`、`nvme nvmeN: ` に続く `I/O … timeout` / `… resetting controller` / `… reset controller` / `controller is down` / `Device not ready` |
+
+- **ドライブへの対応**: パーティション → 親、`ata3.00` → `ata3`、`nvme1` → そのコントローラーのドライブ。対応表は、今の sysfs と、state に残した同じ起動(boot id)の表を合わせたもの(外れたドライブの行も拾える)。前の起動の行は、名前と boot id だけを残す。
+- **アラートにするのは、内蔵ドライブに対応できた行だけ**。USB メモリを抜いたときの I/O エラーなどは info の履歴に留める。`loop`・`dm-`・`sr` の行は捨てる。
+- **まとめ方**: 1 回の収集の中で、同じ起動・ドライブ・event の行を 1 件にし、件数と最初・最後の時刻を持つ。10 分以上空いたら別の件にする。収集の境目をまたいだ障害は 2 件になる。
 
 ### アラートの寿命と id
 
-- `storage-health.json` の `alerts` は、「状態」は続いている間、「増加」は 7 日間残る。毎周期上書きしても消えない。本体が止まっている間に起きたことも、後から読める。
-- id は `<event>-<ドライブの鍵>-<区別>`。鍵はシリアルのハッシュ(FNV-1a、16 進 12 桁)で、シリアルそのものは入れない。区別は、カウンタなら新しい値、状態なら始まりの UNIX 秒と重さ、カーネルなら最初の行の時刻(マイクロ秒)。文字は `NoticeBoard` の id の決まり(`[A-Za-z0-9_.:-]`、64 文字まで)に合わせる。
-- 同じ(ドライブ、event)の「増加」がまた起きたら、古いアラートを新しい id で置き換える。`from` は最初の値のまま。
+- 「状態」は続いている間、「増加」は `last_at` ではなく検知(`detected_at`)から 7 日間、`alerts` に残る。毎周期の上書きや、同じ状態の読み直しでは延びない。
+- id は発生ごとに付ける `sh-<検知の UNIX 秒>-<state の通し番号>`。シリアルは含まない。`[A-Za-z0-9_.:-]` で 64 文字までという `NoticeBoard` の決まりに合う。
+- 同じドライブ・event の「増加」がまた起きたら、新しい id で置き換える。`from` は前のアラートの最初の値を引き継ぐ(間に `counter_decreased` があれば引き継がない)。
 - 既読は読み手が持つ。root のファイルを一般ユーザーに書かせない。
 
 ### 書き込みの順番
 
 1. `flock`(`/run/miharashi-storage/lock`)。取れなければ終わる。
-2. state を読む。`/var/lib` と `/run` のうち `seq` の大きいほう。どちらも壊れていれば名前を変えて残し、`state_lost` を知らせて初回から。片方だけ無い・壊れているなら、もう片方で続ける。
-3. 判定し、新しい event を state の `pending` に足す。
-4. `pending` を `storage-events.jsonl` に追記して `fsync`。最後の文字が改行でなければ、先に改行を入れる。できたら `pending` を空にする。
-5. state を `/run`、`/var/lib` の順に書く(一時ファイル → `fsync` → `rename`)。
-6. `storage-health.json` を書く。
+2. state を読む。`/var/lib` と `/run` のうち、読めて `seq` の大きいほう。ファイルが在るのにどちらも読めなければ、名前を変えて残し、`state_lost` を知らせて初回から。
+3. 判定する。前回値・cursor・アラート・id 済みの新しい event(`pending`)を、1 つの state にまとめる。
+4. `/run` に state と `storage-health.json` を書く。**`/var/lib` より先に出す**(OS の SSD が固まると `fsync` が返らず、いちばん大事なアラートが出なくなるため)。
+5. `/var/lib` に state(`pending` 入り)を書く。
+6. `pending` を `storage-events.jsonl` に追記して `fsync`。最後の文字が改行でなければ、先に改行を入れる。
+7. `pending` を空にした state を `/run` と `/var/lib` に書く。
+8. 5〜7 に失敗したら、理由を `collector.errors` に入れて `storage-health.json` を書き直す。
 
-4 と 5 の間で落ちると同じ event が 2 行になるが、id が同じなので見分けられる(失うよりよい)。`/var/lib` に書けなくても 5 の `/run` と 6 は続け、`history_write_failed` を出す。`pending` は 1,000 件まで。
+どこで落ちても、次回は保存した `pending` を同じ id で再送する。同じ id の行が 2 つになることはある(失うよりよい)。`/var/lib` に書けない間は `/run` の state で続け、再起動すると失われうる。`pending` は 1,000 件までで、超えた分は古いものから捨てて件数を出す。
+
+一時ファイルは固定の名前で、作る前に `unlink` し、`O_CREAT|O_EXCL|O_NOFOLLOW` で作って `fsync`・`rename`・親ディレクトリの `fsync`。途中で落ちた残骸があっても、次に書ける。state の読み取りの上限は 8 MiB(`pending` が満杯でも収まる)。
+
+### 子プロセス
+
+- 既定は `/usr/sbin/smartctl` と `/usr/bin/journalctl`。シェルを通さず、環境変数は消して `LC_ALL=C` だけ、標準入力は `/dev/null`。
+- 出力は読みながら、大きさ(smartctl は 1 MiB)と期限(1 台 20 秒)を見る。超えたら kill し、**終了もパイプの終わりも待たない**(D 状態の子は kill しても残る)。
+- 全体で 120 秒を超えたら、残りのドライブを `read_failed` として書き込みに進む。
 
 ## インターフェース
 
@@ -130,29 +156,35 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
   "generated_at": "2026-01-02T03:04:05+09:00",
   "interval_secs": 300,
   "status": "critical",
-  "collector": { "version": "0.1.0", "errors": [] },
+  "collector": { "version": "0.1.0", "ok": true, "errors": [] },
   "devices": [
-    { "name": "nvme1n1", "kind": "nvme", "model": "EXAMPLE SSD", "serial": "TESTSERIAL01",
+    { "name": "nvme1n1", "kind": "nvme", "model": "EXAMPLE SSD", "serial_tail": "AL01",
       "state": "ok", "read_at": "2026-01-02T03:04:05+09:00", "smart_passed": true, "temperature_c": 41,
       "metrics": { "media_errors": 4, "available_spare": 99, "percentage_used": 3 } }
   ],
   "alerts": [
-    { "id": "media_errors_increased-0123456789ab-4", "event": "media_errors_increased", "severity": "critical",
-      "device": "nvme1n1", "from": 3, "to": 4, "count": 1,
+    { "id": "sh-1767290645-12", "event": "media_errors_increased", "severity": "critical",
+      "device": "nvme1n1", "from": 3, "to": 4, "count": 1, "ongoing": false,
       "detected_at": "2026-01-02T03:04:05+09:00", "first_at": "2026-01-02T03:04:05+09:00",
-      "last_at": "2026-01-02T03:04:05+09:00", "active": false,
+      "last_at": "2026-01-02T03:04:05+09:00",
       "title": "nvme1n1 のメディアエラーが増えました", "detail": "3 → 4" }
   ]
 }
 ```
 
-- `status`: 有効なアラートの一番重いもの(`critical` / `warning` / `ok`)。1 台も読めなければ `unknown`。
+- `status`: アラートがあれば一番重いもの(`critical` / `warning`)。無ければ、`collector.ok` が false か `read_failed` のドライブがあるとき `degraded`、それ以外は `ok`(全台 `standby` も `ok`)。
+- `collector.ok`: 今回の収集に失敗が無かったか。`errors` は決まった符号(`journal_failed`、`journal_truncated`、`history_write_failed`、`smart_read_failed`、`no_devices` など)。アラートがあっても必ず出す。
 - `state`: `ok` / `standby` / `read_failed` / `missing`。
-- 読み手は `generated_at` が `interval_secs` の 3 倍より古ければ「監視が止まっている」とみなす。
+- `title` と `detail` は、event・デバイス名・数値から作る固定の文。**カーネルの行の原文は入れない**(プロセス名やパスを含みうる)。
+- 読み手は、ファイルが無い・読めない・`schema_version` が違う・`generated_at` が `interval_secs` の 3 倍より古い(または大きく未来)とき、「監視が止まっている」とみなす。
 
 ### storage-events.jsonl
 
-1 行 1 件。`{"id","ts","detected_at","severity","event","dev","serial","from","to","count","detail","backfill"}`。`ts` は起きた時刻(カーネルの行の時刻、SMART なら検知の時刻)。使わない項目は省く。
+1 行 1 件。`{"id","ts","detected_at","severity","event","device","serial","boot_id","from","to","count","last_ts","detail","backfill"}`。`ts` は起きた時刻(カーネルの行の時刻、SMART なら検知の時刻)。使わない項目は省く。カーネルの行の原文は、ここの `detail` にだけ残す(制御文字を除いて 160 文字まで)。
+
+### 権限
+
+`storage-health.json` だけ 0644。`lock`・state・`storage-events.jsonl` は 0600(ロックは読めれば取れてしまうので、一般ユーザーに開かせない)。umask に頼らず、コードで明示する。履歴は `sudo` で見る。
 
 ### コマンド
 
@@ -161,42 +193,48 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 ## systemd
 
 - `miharashi-storage-health.timer`: `OnBootSec=1min`、`OnUnitActiveSec=5min`、`AccuracySec=30s`。
-- `miharashi-storage-health.service`: `Type=oneshot`、`TimeoutStartSec=180`、`StateDirectory=miharashi-storage`、`RuntimeDirectory=miharashi-storage`、**`RuntimeDirectoryPreserve=yes`**(oneshot は終わると `/run` のディレクトリごと消えるため)。
-- 制限(実機の一時 unit で 3 台とカーネルログを読めた組み合わせ): `CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO`、`DevicePolicy=closed` + `DeviceAllow=block-blkext r` / `block-sd r` / `char-nvme r`、`PrivateNetwork`、`ProtectSystem=strict`、`ProtectHome`、`PrivateTmp`、`NoNewPrivileges`、`ProtectKernel*`、`ProtectClock`、`RestrictAddressFamilies=AF_UNIX`、`SystemCallFilter=@system-service`、`MemoryDenyWriteExecute`。
+- `miharashi-storage-health.service`: `Type=oneshot`、`TimeoutStartSec=180`、`TimeoutStopSec=15`、`StateDirectory=miharashi-storage`、`RuntimeDirectory=miharashi-storage`(どちらも 0755)、**`RuntimeDirectoryPreserve=yes`**(oneshot は終わると `/run` のディレクトリごと消えるため)。
+- 制限: `CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO`、`DevicePolicy=closed` + `DeviceAllow=block-blkext r` / `block-sd r` / `char-nvme r`、`RestrictAddressFamilies=AF_UNIX`、`SystemCallFilter=@system-service`、`UMask=0077`、`MemoryMax=128M`、`TasksMax=32`。ほかは `miharashi-rapl.service` と `miharashi-daidai-inbox.service` の項目にそろえる(`PrivateDevices` と `ProtectKernelLogs` など、SMART とログの読み取りに響くものは実機で確かめて決める)。
 - `systemd/install-storage-health.sh`: バイナリと unit を置いて `daemon-reload` するだけ。有効化はしない。
 
 ## 安全面
 
-- root で動く入力は、smartctl の JSON・カーネルのログ・sysfs・自分の state。大きさ・件数・時間の上限を付け、読めなければ失敗として扱う。シェルを通さず、引数は配列で渡し、デバイス名は上の形だけを通す。
-- 出力先は root 所有のディレクトリだけ。一時ファイルは `O_CREAT|O_EXCL|O_NOFOLLOW`。
-- `CAP_SYS_ADMIN` は強い権限だが、NVMe の管理コマンドに要る。上の制限でデバイスは読み取りだけ、ネットワークは無しにする。
-- シリアルは手元のファイルにだけ出し、操作パネルや外部には送らない。
+- root で動く入力は、smartctl の JSON・カーネルのログ・sysfs・自分の state。大きさ・件数・時間に上限を付け、読めなければ失敗として扱う。
+- 出力先は root 所有のディレクトリだけ。
+- `DeviceAllow` の `r` は普通の書き込みを防ぐだけで、`CAP_SYS_ADMIN` と `CAP_SYS_RAWIO` があれば、読み取りで開いたデバイスにも破壊的なコマンドを送れる。そのため smartctl の引数はコードで固定し、設定や外部の入力からは変えられないようにする。デバイス名は上の形だけを通す。
+- シリアルの全体は 0600 のファイルにだけ残す。操作パネルに送るのは id・題・本文(固定の文)・時刻だけ。
 
 ## 画面と操作パネル(Phase 2 の方式)
 
-- **取得**: `crates/miharashi-app/src/storage.rs` が 10 秒ごとにファイルを読む(`safe_file`、上限 256 KiB)。`[storage] enabled`(既定 false)と `path`。
-- **全画面**: `AlertView::Storage` を足し、重大だけを出す。枠はプリンタと同じく地震・災害とは別に持ち、優先は 地震・災害 > プリンタ > ストレージ。出した id を `$STATE_DIRECTORY/storage-alerts.json` に覚え、再起動で出し直さない。
+- **取得**: `crates/miharashi-app/src/storage.rs` が 10 秒ごとにファイルを読む(`safe_file`、上限 256 KiB)。`[storage] enabled`(既定 false)と `path`。一時的に読めない間は、鮮度の期限まで前の値を使う。
+- **全画面**: `AlertView::Storage` を足し、重大だけを出す。枠はプリンタと同じく地震・災害とは別に持ち、`pick_visible` で 地震・災害 > プリンタ > ストレージ の順に選ぶ。**キーで閉じた** id を `$STATE_DIRECTORY/storage-alerts.json` に覚え、再起動しても出し直さない(閉じる前に落ちたものは出し直す)。
 - **消灯中**: 画面は点けず、点いたときに出す(案。プリンタと同じ)。消灯中は操作パネルと、Phase 3 のスマホ通知が受け持つ。
 - **警告と監視の停止**: 状況画面に 1 行。正常なら何も出さない。
 - **操作パネル**(案): 既存の通知(`NoticeBoard`)に載せる。
 
 | 案 | 長所 | 短所 |
 |---|---|---|
-| **A. `NoticeBoard` に載せる(推奨)** | パネルのアプリを変えずに、未読・既読・自動切替・画面の明るさの扱いが使える | 「重大」の区別が題の文字(`【重大】`)だけ。だいだいの通知と同じ 5 件の枠を分け合う |
+| **A. `NoticeBoard` に載せる(推奨)** | パネルのアプリを変えずに、未読・既読・自動切替が使える | 「重大」の区別が題の文字(`【重大】`)だけ。だいだいの通知と 5 件の枠を分け合う |
 | B. `/api/v1/status` に `storage` を足す | 重さや状態を正しく出せる | パネルのアプリの変更と配布が要る |
 
-A では、本体のメモリの中で 2 つの出どころ(だいだい・ストレージ)を合わせる。`NoticeBoard` は、だいだいかストレージのどちらかが有効なら作る。フィードのファイルや登録口(`miharashi-daidai-inbox`)には書かない(root のヘルパーにトークンとネットワークが要り、16 枚の上限にも当たる)。パネルに出す時刻は `detected_at`(自動切替は 30 秒以内の通知だけが対象のため)。足りなければ、あとから B を足せる。
+A で直すこと:
+
+- `NoticeBoard` は、だいだいかストレージのどちらかが有効なら作る。`observe` は全部を置き換えるので、出どころごとに最新の値を持ち、合わせてから 1 回だけ反映する。
+- 重大なストレージの通知は、既読になるまで必ず 5 件の枠に入れる(だいだいの通知が続いても押し出されない)。
+- 今の `ack` は、指定した通知とそれより古いものを全部既読にする。重大なストレージの通知は、その id を直接指定したときだけ既読にする。パネルがこの既読の仕方で使えるかは、着手時に確かめる。使えなければ B にする。
+- 時刻は `detected_at`(パネルの自動切替は、30 秒以内の通知だけが対象のため)。
+- フィードのファイルや登録口(`miharashi-daidai-inbox`)には書かない(root のヘルパーにトークンとネットワークが要り、16 枚の上限にも当たる)。
 
 ## テスト計画
 
 | 受け入れ条件 | 確かめ方 |
 |---|---|
-| AC1 | 一時ディレクトリに `/sys/block` の見本(リンク)を作る |
-| AC2・3・8・10 | 判定は、前の state・今の観測・時刻を受ける純粋な関数にし、単体テスト。時刻を進めて寿命を確かめる |
-| AC4 | 追記だけ成功して state が古いままの状態から再実行。最終行が途中で切れたファイルへの追記 |
-| AC5・7 | 見本を返す偽の smartctl / journalctl(スクリプト)で通しのテスト。書けない state-dir でも health が出る |
+| AC1・10 | 一時ディレクトリに `/sys/block` の見本(リンク)を作る。再起動後に `standby` が 2 周期続いても欠落にならず、実際に無い状態が 2 周期続くと欠落になる |
+| AC2・3・8 | 判定は、前の state・今の観測・時刻を受ける純粋な関数にし、単体テスト。3 → 4 → 0 → 4、温度の例の並び、7 日の寿命 |
+| AC4 | 手順 4〜7 の各段階で止め、次回は観測値が変わっている状態で再実行。途中で切れた最終行、一時ファイルの残骸、満杯の `pending` |
+| AC5・7 | 見本を返す偽の smartctl / journalctl で通しのテスト。一部だけ失敗、全台停止、書けない state-dir、大量の出力、返ってこない子(次のドライブの結果は出る) |
 | AC6 | 実機で、制限をかけた一時 unit から、書き込み先を一時ディレクトリにして実行 |
-| AC9 | 実際のカーネルの行の形(ata の 1 回の障害で 12 行など)と、起動をまたぐ行 |
+| AC9 | 実際の ata の障害の行の形、パーティション名、起動をまたぐ行、消えた cursor、打ち切り、偽の segfault の行、USB を抜いた行 |
 
 見本の JSON は実機の形に合わせ、シリアル・WWN・EUI は架空の値にする。
 
@@ -204,13 +242,13 @@ A では、本体のメモリの中で 2 つの出どころ(だいだい・ス�
 
 | リスク | 対策 |
 |---|---|
-| 5 分ごとの読み取りで HDD が停止しない | `-n standby` で停止中は起こさない。停止前のタイマーを延ばすかはドライブ次第なので、導入後に確かめる |
-| ドライブが固まり smartctl が返らない | 1 台ごとの時間の上限、unit 全体の上限。ほかのドライブの結果は出す |
+| 5 分ごとの読み取りで HDD が停止しない | 停止中は起こさない。停止までのタイマーを延ばすかはドライブ次第なので、導入後に確かめる |
 | OS の SSD の全損で履歴も失う | Phase 3 の退避まで残る制約 |
+| ルートが読み取り専用のとき、systemd の準備の段階で unit が起動できないかもしれない | 本番では試せない。起動できなければ `storage-health.json` が古くなり、画面には「監視が止まっている」と出る |
 
 ## 実装の順番
 
-1. T1: クレートの骨組み、対象の発見、smartctl の実行と読み取り。
+1. T1: クレートの骨組み、対象の発見、子プロセス、smartctl の読み取り。
 2. T2: 判定・state・アラートの寿命(純粋な関数)。
 3. T3: カーネルログの読み取りと集約。
 4. T4: 書き込み、コマンド、通しのテスト。
