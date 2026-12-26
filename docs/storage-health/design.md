@@ -111,10 +111,10 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 | event | 形(`X` はデバイスかパーティション) |
 |---|---|
 | `kernel_io_error` | `I/O error, dev X, sector <数字>`、`critical medium error, dev X, sector <数字>`、`Buffer I/O error on dev X, logical block <数字>` |
-| `kernel_fs_error` | `EXT4-fs error (device X): `、`EXT4-fs (X): Remounting filesystem read-only` |
+| `kernel_fs_error` | `EXT4-fs error (device X): `、`EXT4-fs error (device X) in `、`EXT4-fs (X): Remounting filesystem read-only` |
 | `kernel_link_reset` | `ataN[.NN]: exception Emask 0x`、`ataN[.NN]: failed command: `、`ataN: hard resetting link`、`nvme nvmeN: ` に続く `I/O … timeout` / `… resetting controller` / `… reset controller` / `controller is down` / `Device not ready` |
 
-- **ドライブへの対応**: パーティション → 親、`ata3.00` → `ata3`、`nvme1` → そのコントローラーのドライブ。対応表は、今の sysfs と、state に残した同じ起動(boot id)の表を合わせたもの(外れたドライブの行も拾える)。前の起動の行は、名前と boot id だけを残す。
+- **ドライブへの対応**: パーティション → 親、`ata3.00` → `ata3`、`nvme1` → そのコントローラーのドライブ。対応表は、今の sysfs と、state に残した同じ起動(boot id)の表を合わせたもの(外れたドライブの行も拾える)。前の起動の行は、state に残した表がその起動のものなら、それで対応させる(再起動の直前の障害もアラートにする)。それより前の起動の行は、名前と boot id だけを残す。
 - **アラートにするのは、内蔵ドライブに対応できた行だけ**。USB メモリを抜いたときの I/O エラーなどは info の履歴に留める。`loop`・`dm-`・`sr` の行は捨てる。
 - **まとめ方**: 1 回の収集の中で、同じ起動・ドライブ・event の行を 1 件にし、件数と最初・最後の時刻を持つ。10 分以上空いたら別の件にする。収集の境目をまたいだ障害は 2 件になる。
 
