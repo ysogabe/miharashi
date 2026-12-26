@@ -48,7 +48,7 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 
 | 種類 | 選び方 | 識別子(シリアル) |
 |---|---|---|
-| NVMe | `nvme<数字>n<数字>` | `device/serial` |
+| NVMe | `nvme<数字>n<数字>` で、`device/transport` が `pcie`(無ければ可) | `device/serial` |
 | SATA | `sd<英字>` で、実体のパスに `/ata<数字>/` があり `/usb` が無い | `device/vpd_pg80`(先頭 4 バイトを除く) |
 
 - 識別子は sysfs から取る。smartctl が失敗しても、HDD が停止中でも、どのドライブか分かる(どちらも実機で確認)。空なら `noserial:<名前>`。前後の空白は除き、印字できる ASCII 64 文字まで。
@@ -58,6 +58,7 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 ### SMART
 
 - NVMe: `smartctl -j -i -H -A /dev/<名前>`
+- SATA は先に `device/power/runtime_status` を読み、`suspended` なら smartctl を起動せず `standby` とする(電源の確認だけでも、カーネルの省電力で止まった HDD が回り始めるため)。
 - SATA: `smartctl -d ata -j -i -H -A -n standby,3,5 /dev/<名前>`(`-d ata` は、種別の自動判定で HDD を起こさないため。5 は電源の状態を確かめられないとき)
 
 | 結果 | 扱い |
@@ -112,9 +113,9 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 |---|---|
 | `kernel_io_error` | `I/O error, dev X, sector <数字>`、`critical medium error, dev X, sector <数字>`、`Buffer I/O error on dev X, logical block <数字>` |
 | `kernel_fs_error` | `EXT4-fs error (device X): `、`EXT4-fs error (device X) in `、`EXT4-fs (X): Remounting filesystem read-only` |
-| `kernel_link_reset` | `ataN[.NN]: exception Emask 0x`、`ataN[.NN]: failed command: `、`ataN: hard resetting link`、`nvme nvmeN: ` に続く `I/O … timeout` / `… resetting controller` / `… reset controller` / `controller is down` / `Device not ready` |
+| `kernel_link_reset` | `ataN[.NN]: exception Emask 0x`、`ataN[.NN]: failed command: `、`ataN[.NN]: hard resetting link`、`nvme nvmeN: ` に続く `I/O … timeout` / `… resetting controller` / `… reset controller` / `controller is down` / `Device not ready` |
 
-- **ドライブへの対応**: パーティション → 親、`ata3.00` → `ata3`、`nvme1` → そのコントローラーのドライブ。対応表は、今の sysfs と、state に残した同じ起動(boot id)の表を合わせたもの(外れたドライブの行も拾える)。前の起動の行は、state に残した表がその起動のものなら、それで対応させる(再起動の直前の障害もアラートにする)。それより前の起動の行は、名前と boot id だけを残す。
+- **ドライブへの対応**: パーティション → 親、`ata3.00` → `ata3`、`nvme1` → そのコントローラーのドライブ。対応表は起動(boot id)ごとに持ち、直近の 2 回の起動の分を state に残す。今の起動の表は、残した表に今の sysfs を重ねる(外れたドライブの行も拾える)。ただし、その名前を今は対象外の機器(USB など)が使っていれば、残した対応を捨てる。前の起動の行は、その起動の表で対応させる(再起動の直前の障害もアラートにする)。表の無い起動の行は、名前と boot id だけを残す。
 - **アラートにするのは、内蔵ドライブに対応できた行だけ**。USB メモリを抜いたときの I/O エラーなどは info の履歴に留める。`loop`・`dm-`・`sr` の行は捨てる。
 - **まとめ方**: 1 回の収集の中で、同じ起動・ドライブ・event の行を 1 件にし、件数と最初・最後の時刻を持つ。10 分以上空いたら別の件にする。収集の境目をまたいだ障害は 2 件になる。
 
@@ -143,7 +144,7 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 ### 子プロセス
 
 - 既定は `/usr/sbin/smartctl` と `/usr/bin/journalctl`。シェルを通さず、環境変数は消して `LC_ALL=C` だけ、標準入力は `/dev/null`。
-- 出力は読みながら、大きさ(smartctl は 1 MiB)と期限(1 台 20 秒)を見る。超えたら kill し、**終了もパイプの終わりも待たない**(D 状態の子は kill しても残る)。
+- 出力は読みながら、大きさ(smartctl は 1 MiB)と期限(1 台 20 秒)を見る。超えたら kill し、**終了もパイプの終わりも待たない**(D 状態の子は kill しても残る)。期限が効くのは子が起動したあと。OS の SSD が固まって smartctl の起動自体が止まると、この周期は出力できず、画面には「監視が止まっている」と出る。
 - 全体で 120 秒を超えたら、残りのドライブを `read_failed` として書き込みに進む。
 
 ## インターフェース
