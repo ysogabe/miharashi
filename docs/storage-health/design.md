@@ -93,10 +93,10 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 
 履歴だけに残すもの(info): `baseline_created`、`device_added`、`counter_decreased`、状態の終わり(`<event>_recovered`)、`journal_gap`、対応するドライブが分からないカーネルの行。`num_err_log_entries` は判定に使わない(未対応コマンドでも増える)。
 
-- **初回と新しいドライブ**: カウンタは覚えるだけで知らせない。「状態」は初回でも知らせる。
-- **カウンタが減った**: 前回値を下げ、info を残す。次に増えたときは、新しい発生として知らせる。
+- **初回と新しいドライブ**: カウンタは覚えるだけで知らせない。`baseline_created` / `device_added` の行に、そのときの値(`metrics`)を残す。「状態」は初回でも知らせる。
+- **カウンタが減った**: 直近の実測値と比べる(知らせるのを抑えている間も)。前回値を下げ、info を残す。次に増えたときは、新しい発生として知らせる。
 - **温度**: 上がるときはしきい値で、下がるときは「しきい値 − 5℃」以下で段を変える。重くなったときだけ新しい id で知らせ、軽くなったときは同じ id のまま重さを下げる。測れなかった周期は変えない。例: 70(警告、id1)→ 80(重大、id2)→ 欠測(重大のまま)→ 79(重大)→ 75(警告、id2 のまま)→ 65(終わり)。
-- **外したドライブ**: `forget` で前回値と有効なアラートを消す。履歴は残す。
+- **外したドライブ**: 見えなくなる前の「状態」のアラートは、戻るか `forget` するまで残る。`forget` は前回値と有効なアラートを両方の state から消す(何度実行してもよい。ロックを取れなければ終了コード 1)。履歴は残す。`storage-health.json` には次の収集で反映される。
 
 ### カーネルログ
 
@@ -115,7 +115,7 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 | `kernel_fs_error` | `EXT4-fs error (device X): `、`EXT4-fs error (device X) in `、`EXT4-fs (X): Remounting filesystem read-only` |
 | `kernel_link_reset` | `ataN[.NN]: exception Emask 0x`、`ataN[.NN]: failed command: `、`ataN[.NN]: hard resetting link`、`nvme nvmeN: ` に続く `I/O … timeout` / `… resetting controller` / `… reset controller` / `controller is down` / `Device not ready` |
 
-- **ドライブへの対応**: パーティション → 親、`ata3.00` → `ata3`、`nvme1` → そのコントローラーのドライブ。対応表は起動(boot id)ごとに持ち、直近の 2 回の起動の分を state に残す。今の起動の表は、残した表に今の sysfs を重ねる(外れたドライブの行も拾える)。ただし、その名前を今は対象外の機器(USB など)が使っていれば、残した対応を捨てる。前の起動の行は、その起動の表で対応させる(再起動の直前の障害もアラートにする)。表の無い起動の行は、名前と boot id だけを残す。
+- **ドライブへの対応**: パーティション → 親、`ata3.00` → `ata3`、`nvme1` → そのコントローラーのドライブ。対応表は起動(boot id)ごとに持ち、直近の 2 回の起動の分を state に残す。今の起動の表は、残した表に今の sysfs を重ねる(外れたドライブの行も拾える)。ただし、その名前(NVMe はコントローラー名も)を今は対象外の機器(USB など)が使っていれば、残した対応を捨てる。前の起動の行は、その起動の表で対応させる(再起動の直前の障害もアラートにする)。表の無い起動の行は、名前と boot id だけを残す。
 - **アラートにするのは、内蔵ドライブに対応できた行だけ**。USB メモリを抜いたときの I/O エラーなどは info の履歴に留める。`loop`・`dm-`・`sr` の行は捨てる。
 - **まとめ方**: 1 回の収集の中で、同じ起動・ドライブ・event の行を 1 件にし、件数と最初・最後の時刻を持つ。10 分以上空いたら別の件にする。収集の境目をまたいだ障害は 2 件になる。
 
@@ -135,7 +135,9 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 5. `/var/lib` に state(`pending` 入り)を書く。
 6. `pending` を `storage-events.jsonl` に追記して `fsync`。最後の文字が改行でなければ、先に改行を入れる。
 7. `pending` を空にした state を `/run` と `/var/lib` に書く。
-8. 5〜7 に失敗したら、理由を `collector.errors` に入れて `storage-health.json` を書き直す。
+8. 4〜7 に失敗したら、理由を `collector.errors` に入れて `storage-health.json` を書き直す。
+
+`/run` の state だけ書けないときは、`/var/lib` の state を先に書いてから `storage-health.json` を出す(公開した id を、落ちても引き継げるように)。どちらの state も書けないときは、アラートは出すが履歴には追記しない(次の周期に別の id で同じ異常が入るため)。
 
 どこで落ちても、次回は保存した `pending` を同じ id で再送する。同じ id の行が 2 つになることはある(失うよりよい)。`/var/lib` に書けない間は `/run` の state で続け、再起動すると失われうる。`pending` は 1,000 件までで、超えた分は古いものから捨てて件数を出す。
 
@@ -174,14 +176,14 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 ```
 
 - `status`: アラートがあれば一番重いもの(`critical` / `warning`)。無ければ、`collector.ok` が false か `read_failed` のドライブがあるとき `degraded`、それ以外は `ok`(全台 `standby` も `ok`)。
-- `collector.ok`: 今回の収集に失敗が無かったか。`errors` は決まった符号(`journal_failed`、`journal_truncated`、`history_write_failed`、`smart_read_failed`、`no_devices` など)。アラートがあっても必ず出す。
+- `collector.ok`: 今回の収集に失敗が無かったか。`errors` は決まった符号(`journal_failed`、`journal_truncated`、`history_write_failed`、`smart_read_failed`、`no_devices`、`discover_failed`、`state_write_failed`、`pending_dropped`)。アラートがあっても必ず出す。
 - `state`: `ok` / `standby` / `read_failed` / `missing`。
 - `title` と `detail` は、event・デバイス名・数値から作る固定の文。**カーネルの行の原文は入れない**(プロセス名やパスを含みうる)。
 - 読み手は、ファイルが無い・読めない・`schema_version` が違う・`generated_at` が `interval_secs` の 3 倍より古い(または大きく未来)とき、「監視が止まっている」とみなす。
 
 ### storage-events.jsonl
 
-1 行 1 件。`{"id","ts","detected_at","severity","event","device","serial","boot_id","from","to","count","last_ts","detail","backfill"}`。`ts` は起きた時刻(カーネルの行の時刻、SMART なら検知の時刻)。使わない項目は省く。カーネルの行の原文は、ここの `detail` にだけ残す(制御文字を除いて 160 文字まで)。
+1 行 1 件。`{"id","ts","detected_at","severity","event","device","serial","boot_id","from","to","count","last_ts","detail","backfill"}`。`metrics` は初回の値。`ts` は起きた時刻(カーネルの行の時刻、SMART なら検知の時刻)。使わない項目は省く。カーネルの行の原文は、ここの `detail` にだけ残す(制御文字を除いて 160 文字まで)。
 
 ### 権限
 
@@ -203,7 +205,7 @@ miharashi(一般ユーザー)は storage-health.json を読むだけ
 - root で動く入力は、smartctl の JSON・カーネルのログ・sysfs・自分の state。大きさ・件数・時間に上限を付け、読めなければ失敗として扱う。
 - 出力先は root 所有のディレクトリだけ。
 - `DeviceAllow` の `r` は普通の書き込みを防ぐだけで、`CAP_SYS_ADMIN` と `CAP_SYS_RAWIO` があれば、読み取りで開いたデバイスにも破壊的なコマンドを送れる。そのため smartctl の引数はコードで固定し、設定や外部の入力からは変えられないようにする。デバイス名は上の形だけを通す。
-- シリアルの全体は 0600 のファイルにだけ残す。操作パネルに送るのは id・題・本文(固定の文)・時刻だけ。
+- シリアルの全体は 0600 のファイルにだけ残す。`serial_tail` は末尾 4 文字で、8 文字未満のシリアルなら空にする。操作パネルに送るのは id・題・本文(固定の文)・時刻だけ。
 
 ## 画面と操作パネル(Phase 2 の方式)
 
