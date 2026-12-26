@@ -129,6 +129,7 @@ journalctl -t miharashi -f                  # ログ。PAM セッションに入
 cargo build --release -p miharashi-storage-health
 sudo systemd/install-storage-health.sh                          # smartmontools が必要。有効化はしない
 sudo systemctl enable --now miharashi-storage-health.timer
+sudo systemctl start miharashi-storage-health.service          # 1 回収集して、終わるまで待つ
 cat /run/miharashi-storage/storage-health.json
 ```
 

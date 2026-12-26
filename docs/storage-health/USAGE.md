@@ -182,7 +182,8 @@ sudo systemctl start miharashi-storage-health.service          # storage-health.
 
 - 前回値と有効なアラートを消します。履歴は残ります。
 - 収集が動いている間は終了コード 1 で何もしません。少し待って、もう一度実行します。
-- 「片方の state にしか書けなかった」と出たら、空き容量などを直して、もう一度実行します。
+- 「片方の state にしか書けなかった」と出たら、空き容量などを直して、もう一度実行します。「知らない」と出たら、間に動いた収集が両方をそろえたあとなので、済んでいます。
+- 外したドライブが上の一覧に無いときは、`/var/lib` に書けていないことがあります。`/run/miharashi-storage/state.json` でも同じように調べます。
 - 付いたままのドライブを指定すると、次の収集で新しいドライブとして値を覚え直します。
 
 ## 一般ユーザーの `--dry-run`
@@ -207,7 +208,7 @@ sudo systemctl start miharashi-storage-health.service          # storage-health.
    jq -c '.devices[] | {name, state, read_at}' /run/miharashi-storage/storage-health.json
    ```
 4. timer を戻し(`sudo systemctl start miharashi-storage-health.timer`)、HDD を使っていた状態から、同じ時間より長く放置する。
-5. `state` が `standby` になれば影響はありません。`ok` のままなら、収集が停止を妨げていると考えられます。
+5. そのあと 5 分以上待ち、`generated_at` が停止するはずの時刻より後の結果になってから見る。`state` が `standby` になれば影響はありません。`ok` のままなら、収集が停止を妨げていると考えられます。
 
 手順 2 のあとで `standby` にならない場合は、もともと停止していないので、ドライブの設定を確かめます。`/sys/block/<名前>/device/power/runtime_status` の `suspended` はカーネルの省電力で止まっている状態です。ドライブ自身のタイマーで止まったときは `active` のままなので、`storage-health.json` の `state` で判断します。`hdparm -C` などの電源の確認は、ドライブを回すことがあるので使いません。
 
