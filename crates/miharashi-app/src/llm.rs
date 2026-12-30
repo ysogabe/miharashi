@@ -7,6 +7,9 @@
 //! 読み取りは `serde_json::Value` から項目ごとに拾う。知らない項目・知らない状態が増えても全体は読める
 //! (`llm-manager` の型は `deny_unknown_fields` だが、こちらは表示するだけなので寛容にする)。
 //! `probe`(実際の推論を試した結果)は任意で、無い・形が違うときは無いものとして扱う。
+//!
+//! 「いま応答しているか」と直近 60 秒の動きは、別の口 `GET /activity` を 1 秒ごとに読む(`start_activity`)。
+//! 無い(古い `llm-manager`)・取れないときは、これまでどおり起動しているかだけを出す。
 use crate::config::ConfigLlm;
 use crate::screen::{Provider, World};
 use chrono::{DateTime, FixedOffset, Utc};
@@ -108,6 +111,141 @@ pub struct LlmData {
     pub probe: Option<Probe>,
     /// 受け取った時点ですでに経っていた時間(`generated_at` が古い = `llm-manager` の収集が止まっている)
     pub initial_age: Duration,
+}
+
+/// いましていること(`/activity` の `state`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doing {
+    /// 入力を読んでいる(モデルのサーバー自身がそう言っている)
+    Reading,
+    /// 応答を作っている(同上)
+    Generating,
+    /// GPU・CPU を使っている(使用率からの推定。応答とは言い切れない)
+    Processing,
+    Idle,
+    Unloaded,
+    /// 測れていない・こちらが知らない値
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metric {
+    TokensPerSec,
+    GpuPct,
+    CpuPct,
+}
+
+/// 直近の動きの長さ(1 秒ごと)。
+pub const ACTIVITY_SECS: usize = 60;
+/// 測ってからこれを過ぎた活動は使わない(「応答中」のまま固まらせない)。
+const ACTIVITY_MAX_AGE: Duration = Duration::from_secs(4);
+const ACTIVITY_POLL: Duration = Duration::from_secs(1);
+/// `/activity` が無い `llm-manager` に聞き直す間隔。
+const ACTIVITY_RETRY: Duration = Duration::from_secs(60);
+
+/// サービス 1 つの活動。時間は受け取った時点のもの(受け取るたびにだけ表示が変わる)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Activity {
+    pub id: String,
+    pub doing: Doing,
+    /// `Some(true)` は考え中、`Some(false)` は答えを書いている
+    pub thinking: Option<bool>,
+    pub tok_s: Option<f32>,
+    pub queued: u64,
+    /// 受け取った時点で、測ってから経っていた時間
+    pub sample_age: Duration,
+    pub last_active: Option<Duration>,
+    pub metric: Option<Metric>,
+    /// 秒ごとの最大(古い順、`ACTIVITY_SECS` 個)。None は測れなかった秒
+    pub history: Vec<Option<f32>>,
+    /// その秒に動いていたか
+    pub active: Vec<bool>,
+}
+
+impl Activity {
+    /// モデルのサーバー自身が、要求に応えている最中だと言っている。
+    pub fn is_responding(&self) -> bool {
+        matches!(self.doing, Doing::Reading | Doing::Generating)
+    }
+
+    /// モデルのサーバー自身の申告か(違えば、使用率からの推定)。
+    pub fn is_reported(&self) -> bool {
+        self.metric == Some(Metric::TokensPerSec)
+    }
+}
+
+/// `/activity` の応答を読む。形が違う項目は捨て、知らない値は「分からない」にする。
+pub fn parse_activity(body: &str) -> Result<Vec<Activity>, String> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("JSON として読めない: {e}"))?;
+    if !root.get("services").is_some_and(Value::is_array) {
+        return Err("services が無い".into());
+    }
+    let num = |v: &Value| {
+        v.as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n as f32)
+    };
+    // 新しい側(最後 = 今)をそろえて、足りない古い側を埋める
+    fn tail<T: Clone>(mut v: Vec<T>, empty: T) -> Vec<T> {
+        let over = v.len().saturating_sub(ACTIVITY_SECS);
+        v.drain(..over);
+        let mut out = vec![empty; ACTIVITY_SECS - v.len()];
+        out.append(&mut v);
+        out
+    }
+    let array = |s: &Value, key: &str| s.get(key).and_then(Value::as_array).cloned();
+    Ok(list(&root, "services")
+        .filter_map(|s| {
+            Some(Activity {
+                id: text(s, "id")?,
+                doing: match s.get("state").and_then(Value::as_str) {
+                    Some("reading") => Doing::Reading,
+                    Some("generating") => Doing::Generating,
+                    Some("processing") => Doing::Processing,
+                    Some("idle") => Doing::Idle,
+                    Some("unloaded") => Doing::Unloaded,
+                    _ => Doing::Unknown,
+                },
+                thinking: match s.get("phase").and_then(Value::as_str) {
+                    Some("thinking") => Some(true),
+                    Some("answering") => Some(false),
+                    _ => None,
+                },
+                tok_s: s.get("tok_s").and_then(num),
+                queued: s.get("queued").and_then(Value::as_u64).unwrap_or(0),
+                sample_age: Duration::from_millis(
+                    s.get("sample_age_ms").and_then(Value::as_u64).unwrap_or(0),
+                ),
+                last_active: s
+                    .get("last_active_age_ms")
+                    .and_then(Value::as_u64)
+                    .map(Duration::from_millis),
+                metric: match s.get("metric").and_then(Value::as_str) {
+                    Some("tok_s") => Some(Metric::TokensPerSec),
+                    Some("gpu_sm_pct") => Some(Metric::GpuPct),
+                    Some("cpu_pct") => Some(Metric::CpuPct),
+                    _ => None,
+                },
+                history: tail(
+                    array(s, "history")
+                        .unwrap_or_default()
+                        .iter()
+                        .map(num)
+                        .collect(),
+                    None,
+                ),
+                active: tail(
+                    array(s, "activity")
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|v| v == &Value::Bool(true))
+                        .collect(),
+                    false,
+                ),
+            })
+        })
+        .collect())
 }
 
 /// 常駐 1 つの見え方。
@@ -341,6 +479,8 @@ pub struct LlmSnapshot {
     pub data: Option<Arc<LlmData>>,
     pub received: Option<Instant>,
     pub poll: Duration,
+    pub activity: Option<Arc<Vec<Activity>>>,
+    pub activity_at: Option<Instant>,
 }
 
 impl LlmSnapshot {
@@ -366,6 +506,25 @@ impl LlmSnapshot {
         }
     }
 
+    /// 今の活動。取れていない・測れていない・古いときは None。
+    pub fn activity_of(&self, id: &str, now: Instant) -> Option<&Activity> {
+        let held = now.saturating_duration_since(self.activity_at?);
+        self.activity.as_deref()?.iter().find(|a| {
+            a.id == id && a.doing != Doing::Unknown && held + a.sample_age <= ACTIVITY_MAX_AGE
+        })
+    }
+
+    /// 使用中のモデルが応答しているか。サーバー自身の申告が無い・状態が古い・起動中なら None(分からない)。
+    fn active_responding(&self, data: &LlmData, now: Instant) -> Option<bool> {
+        let id = data.active_on_demand()?;
+        let service = data.on_demand.iter().find(|s| s.id == id)?;
+        if self.freshness(now) != Freshness::Fresh || service.state != SvcState::Running {
+            return None;
+        }
+        let a = self.activity_of(id, now).filter(|a| a.is_reported())?;
+        Some(a.is_responding())
+    }
+
     /// 操作パネルの `llm` ブロック(docs/panel/DESIGN.md)。経過秒のように毎回変わる値は入れない。
     pub fn panel_block(&self, now: Instant) -> Value {
         let freshness = self.freshness(now);
@@ -381,12 +540,21 @@ impl LlmSnapshot {
             .iter()
             .any(|s| data.resident_status(s) == ResidentStatus::Unknown);
         let ok = freshness == Freshness::Fresh && faults.is_empty() && !unknown;
-        json!({
+        let mut block = json!({
             "state": if ok { "ok" } else { "warn" },
             "active": data.active_on_demand(),
             "paused": data.any_paused(),
             "faults": faults,
-        })
+        });
+        // 応答の始まりと終わりでだけ変わる。速度や履歴を入れると SSE が毎秒飛ぶ
+        if let Some(yes) = self.active_responding(data, now) {
+            block["responding"] = data
+                .active_on_demand()
+                .filter(|_| yes)
+                .into_iter()
+                .collect();
+        }
+        block
     }
 }
 
@@ -396,6 +564,8 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 pub struct LlmBoard {
     snap: Mutex<LlmSnapshot>,
     waker: Mutex<Option<Waker>>,
+    /// 最後に知らせたブロック(取得のスレッド 2 本で共有する)
+    sent: Mutex<Option<Value>>,
 }
 
 impl LlmBoard {
@@ -406,6 +576,7 @@ impl LlmBoard {
                 ..LlmSnapshot::default()
             }),
             waker: Mutex::new(None),
+            sent: Mutex::new(None),
         }
     }
 
@@ -419,8 +590,30 @@ impl LlmBoard {
         g.received = Some(now);
     }
 
+    /// None は取れなかったとき(古い活動を残さない)。
+    pub fn put_activity(&self, activity: Option<Vec<Activity>>, now: Instant) {
+        let mut g = self.snap.lock().unwrap_or_else(|e| e.into_inner());
+        g.activity_at = activity.is_some().then_some(now);
+        g.activity = activity.map(Arc::new);
+    }
+
     pub fn panel_block(&self, now: Instant) -> Value {
         self.snapshot().panel_block(now)
+    }
+
+    /// ブロックが前に知らせたものから変わっていれば知らせる。
+    fn notify(&self, now: Instant) {
+        let changed = {
+            // 先にロックを取ってから今の値を読む(2 本のスレッドが古い値で上書きし合わないように)
+            let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let block = self.panel_block(now);
+            let changed = sent.as_ref() != Some(&block);
+            *sent = Some(block);
+            changed
+        };
+        if changed {
+            self.wake();
+        }
     }
 
     /// パネルのブロックが変わったときに呼ぶもの(SSE へ送らせる)。
@@ -448,18 +641,59 @@ fn http_agent() -> ureq::Agent {
 }
 
 fn fetch(agent: &ureq::Agent, url: &str) -> Result<LlmData, String> {
+    parse_status(&get(agent, url)?, Utc::now())
+}
+
+fn get(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     let mut res = agent.get(url).call().map_err(|e| e.to_string())?;
     let status = res.status().as_u16();
     if status != 200 {
         return Err(format!("HTTP {status}"));
     }
-    let body = res
-        .body_mut()
+    res.body_mut()
         .with_config()
         .limit(MAX_BODY_BYTES)
         .read_to_string()
-        .map_err(|e| e.to_string())?;
-    parse_status(&body, Utc::now())
+        .map_err(|e| e.to_string())
+}
+
+/// `/status` と同じ所の `/activity`。設定の URL の最後が `/status` でなければ None(活動は出さない)。
+fn activity_url(status_url: &str) -> Option<String> {
+    Some(format!("{}/activity", status_url.strip_suffix("/status")?))
+}
+
+/// 活動の取得を始める。描画と `/status` の取得は待たせない。失敗しても、出るものが減るだけ。
+fn start_activity(board: Arc<LlmBoard>, url: String) {
+    let spawned = std::thread::Builder::new()
+        .name("llm-activity".into())
+        .spawn(move || {
+            let agent = http_agent();
+            let mut last_error: Option<String> = None;
+            loop {
+                let begun = Instant::now();
+                let result = get(&agent, &url).and_then(|b| parse_activity(&b));
+                let error = result.as_ref().err().cloned();
+                // 届くまでに待った時間も古さに数える
+                board.put_activity(result.ok(), begun);
+                board.notify(Instant::now());
+                if error != last_error {
+                    match &error {
+                        Some(why) => eprintln!("llm: 活動を取得できない(再試行を続ける): {why}"),
+                        None => eprintln!("llm: 活動を取得できた"),
+                    }
+                }
+                let wait = if error.as_deref() == Some("HTTP 404") {
+                    ACTIVITY_RETRY
+                } else {
+                    ACTIVITY_POLL.saturating_sub(begun.elapsed())
+                };
+                last_error = error;
+                std::thread::sleep(wait);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("llm: 活動のスレッドを起動できない: {e}");
+    }
 }
 
 /// 取得を始める。無効なら None。
@@ -476,7 +710,6 @@ pub fn start(cfg: &ConfigLlm) -> Option<Arc<LlmBoard>> {
         .spawn(move || {
             let agent = http_agent();
             let mut last_error: Option<String> = None;
-            let mut last_block: Option<Value> = None;
             loop {
                 let error = match fetch(&agent, &url) {
                     Ok(data) => {
@@ -494,17 +727,16 @@ pub fn start(cfg: &ConfigLlm) -> Option<Arc<LlmBoard>> {
                     last_error = error;
                 }
                 // 取得できない間も、「古い」「取れない」への移り変わりはここで知らせる
-                let block = out.panel_block(Instant::now());
-                if last_block.as_ref() != Some(&block) {
-                    last_block = Some(block);
-                    out.wake();
-                }
+                out.notify(Instant::now());
                 std::thread::sleep(poll);
             }
         });
     if let Err(e) = spawned {
         eprintln!("llm: スレッドを起動できない: {e}");
         return None;
+    }
+    if let Some(url) = activity_url(&cfg.url) {
+        start_activity(board.clone(), url);
     }
     Some(board)
 }
@@ -588,6 +820,56 @@ pub mod sample {
         v
     }
 
+    /// `/activity` の 1 件。`busy` は動いていた秒(新しい方から数えて何秒前か)と、そのときの値。
+    fn activity(
+        id: &str,
+        metric: &str,
+        state: &str,
+        busy: &[(std::ops::Range<usize>, f64)],
+    ) -> Value {
+        let mut history = vec![0.0; 60];
+        let mut active = vec![false; 60];
+        for (range, value) in busy {
+            for s in range.clone() {
+                // 見本なので、決まった形で少し揺らす
+                history[59 - s] = value * (0.86 + 0.14 * ((s * 7 % 11) as f64 / 10.0));
+                active[59 - s] = true;
+            }
+        }
+        let last = busy.iter().map(|(r, _)| r.start as u64 * 1000).min();
+        json!({"id": id, "source": metric, "state": state, "phase": null, "tok_s": null, "queued": 0,
+               "sample_age_ms": 100, "last_active_age_ms": last, "metric": metric,
+               "history": history, "activity": active})
+    }
+
+    /// 常駐だけ。画像の読み取りが動いていて、音声は少し前に使われた。
+    pub fn normal_activity() -> Value {
+        json!({"schema_version": 1, "services": [
+            activity("vl", "gpu_sm_pct", "processing", &[(0..3, 88.0), (21..23, 70.0)]),
+            activity("decision", "cpu_pct", "idle", &[(23..24, 600.0)]),
+            activity("speech", "gpu_sm_pct", "idle", &[(12..15, 55.0), (40..42, 60.0)]),
+            activity("embed", "gpu_sm_pct", "idle", &[]),
+        ]})
+    }
+
+    /// オンデマンドのモデルが応答している(`responding`)か、待っている。
+    pub fn on_demand_activity(responding: bool) -> Value {
+        let shift = if responding { 0 } else { 18 };
+        let mut strata = activity(
+            "strata-swift-iq2_xs",
+            "tok_s",
+            if responding { "generating" } else { "idle" },
+            &[(shift..shift + 9, 56.0), (shift + 27..shift + 37, 52.0)],
+        );
+        if responding {
+            strata["phase"] = json!("answering");
+            strata["tok_s"] = json!(53.5);
+        }
+        json!({"schema_version": 1, "services": [
+            activity("decision", "cpu_pct", "idle", &[]), strata,
+        ]})
+    }
+
     /// 常駐の 1 つが落ち、1 つは推論が遅く、1 つは推論に失敗した。
     pub fn fault() -> Value {
         let mut v = normal();
@@ -618,6 +900,7 @@ mod tests {
             data: Some(Arc::new(parse(v))),
             received: at.checked_sub(Duration::from_secs(age)),
             poll: Duration::from_secs(5),
+            ..LlmSnapshot::default()
         }
     }
 
@@ -768,6 +1051,149 @@ mod tests {
         let b = snap(&sample::fault(), 0, at).panel_block(at);
         assert_eq!(b["state"], "warn");
         assert_eq!(b["faults"], json!(["vl", "speech", "embed"]));
+    }
+
+    #[test]
+    fn activity_is_read_leniently() {
+        let v = json!({"services": [
+            {"id": "a", "state": "generating", "phase": "thinking", "tok_s": 53.5, "queued": 1,
+             "last_active_age_ms": 1500, "metric": "tok_s", "history": [1, null, -3, "x", 53.5], "activity": [true, 1, false, null, true]},
+            {"id": "b", "state": "dancing", "phase": "singing", "history": vec![7; 100]},
+            {"state": "idle"},
+            5,
+        ]});
+        let a = parse_activity(&v.to_string()).unwrap();
+        assert_eq!(a.len(), 2);
+        assert!(a[0].is_responding());
+        assert_eq!(
+            (a[0].thinking, a[0].tok_s, a[0].queued),
+            (Some(true), Some(53.5), 1)
+        );
+        assert_eq!(a[0].last_active, Some(Duration::from_millis(1500)));
+        assert_eq!(a[0].history.len(), ACTIVITY_SECS);
+        assert_eq!(
+            a[0].history[54..],
+            [None, Some(1.0), None, None, None, Some(53.5)]
+        );
+        assert_eq!(a[0].active[55..], [true, false, false, false, true]);
+        assert_eq!(
+            (a[1].doing, a[1].thinking, a[1].metric),
+            (Doing::Unknown, None, None)
+        );
+        assert_eq!(a[1].history, vec![Some(7.0); ACTIVITY_SECS]);
+        assert!(
+            parse_activity("{}").is_err()
+                && parse_activity("[]").is_err()
+                && parse_activity("x").is_err()
+        );
+        assert_eq!(
+            activity_url("http://127.0.0.1:1/status").as_deref(),
+            Some("http://127.0.0.1:1/activity")
+        );
+        assert_eq!(activity_url("http://127.0.0.1:1/other"), None);
+    }
+
+    /// 応答の始まり・終わり・途切れでだけ知らせる。速度が変わり続けても知らせない。
+    #[test]
+    fn panel_hears_about_responses_only_when_they_start_and_end() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let at = Instant::now() + Duration::from_secs(100_000);
+        let board = LlmBoard::new(Duration::from_secs(5));
+        let count = Arc::new(AtomicU32::new(0));
+        let c = count.clone();
+        board.set_waker(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+        let step = |activity: Option<Value>, secs: u64| {
+            let now = at + Duration::from_secs(secs);
+            board.put(parse(&sample::on_demand()), now);
+            board.put_activity(
+                activity.map(|v| parse_activity(&v.to_string()).unwrap()),
+                now,
+            );
+            board.notify(now);
+            (board.panel_block(now), count.swap(0, Ordering::Relaxed))
+        };
+        let (block, woke) = step(None, 0);
+        assert!(block.get("responding").is_none() && woke == 1);
+        assert_eq!(
+            step(Some(sample::on_demand_activity(false)), 1).0["responding"],
+            json!([])
+        );
+        let (block, woke) = step(Some(sample::on_demand_activity(true)), 2);
+        assert_eq!(
+            (&block["responding"], woke),
+            (&json!(["strata-swift-iq2_xs"]), 1)
+        );
+        for s in 3..63 {
+            let mut v = sample::on_demand_activity(true);
+            v["services"][1]["tok_s"] = json!(s);
+            assert_eq!(step(Some(v), s).1, 0);
+        }
+        assert_eq!(step(Some(sample::on_demand_activity(false)), 63).1, 1);
+        // 届かなくなった活動は、残っていても使わない
+        board.put_activity(
+            Some(parse_activity(&sample::on_demand_activity(true).to_string()).unwrap()),
+            at,
+        );
+        assert!(
+            board
+                .panel_block(at + Duration::from_secs(3))
+                .get("responding")
+                .is_some()
+        );
+        assert!(
+            board
+                .panel_block(at + Duration::from_secs(5))
+                .get("responding")
+                .is_none()
+        );
+    }
+
+    /// 応答しているかを言い切れないときは `responding` を付けない(パネルが「待機中」と出さないように)。
+    #[test]
+    fn panel_is_not_told_when_it_is_unknown() {
+        let at = Instant::now() + Duration::from_secs(100_000);
+        let told = |status: Value, age: u64, activity: Value| {
+            let mut s = snap(&status, age, at);
+            s.activity = Some(Arc::new(parse_activity(&activity.to_string()).unwrap()));
+            s.activity_at = Some(at);
+            s.panel_block(at).get("responding").cloned()
+        };
+        let with = |key: &str, value: Value| {
+            let mut v = sample::on_demand_activity(false);
+            v["services"][1][key] = value;
+            v
+        };
+        let od = sample::on_demand;
+        let idle = || sample::on_demand_activity(false);
+        assert_eq!(told(od(), 0, idle()), Some(json!([])));
+        assert_eq!(told(od(), 0, with("state", json!("unknown"))), None);
+        assert_eq!(told(od(), 0, with("id", json!("other"))), None);
+        assert_eq!(told(od(), 0, with("sample_age_ms", json!(4500))), None);
+        assert_eq!(told(od(), 60, idle()), None, "本体の状態が古い");
+        for state in ["processing", "idle"] {
+            let mut v = with("state", json!(state));
+            v["services"][1]["metric"] = json!("gpu_sm_pct");
+            assert_eq!(told(od(), 0, v), None, "使用率からの推定: {state}");
+        }
+        let mut starting = od();
+        starting["services"][4]["state"] = json!("starting");
+        assert_eq!(told(starting, 0, idle()), None);
+        assert_eq!(told(sample::normal(), 0, sample::normal_activity()), None);
+    }
+
+    /// 古さは、測ってから受け取るまでと、受け取ってからの合計で決まる。
+    #[test]
+    fn activity_age_includes_the_time_before_it_arrived() {
+        let at = Instant::now() + Duration::from_secs(100_000);
+        let mut v = sample::on_demand_activity(true);
+        v["services"][1]["sample_age_ms"] = json!(2500);
+        let mut s = snap(&sample::on_demand(), 0, at);
+        s.activity = Some(Arc::new(parse_activity(&v.to_string()).unwrap()));
+        s.activity_at = Some(at);
+        let known = |secs| s.activity_of("strata-swift-iq2_xs", at + Duration::from_secs(secs));
+        assert!(known(1).is_some() && known(2).is_none());
     }
 
     #[test]

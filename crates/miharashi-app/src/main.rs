@@ -286,6 +286,7 @@ fn png(cli: Cli) -> Result<(), String> {
 /// `png` の `llm` の見本 1 枚分。`age` 秒前に受け取ったことにする。
 fn llm_fixture_view(
     body: Option<serde_json::Value>,
+    activity: Option<serde_json::Value>,
     age: u64,
 ) -> Result<miharashi_render::llm::LlmView, String> {
     use std::time::{Duration, Instant};
@@ -296,7 +297,14 @@ fn llm_fixture_view(
         data: None,
         received: None,
         poll: Duration::from_secs(5),
+        ..llm::LlmSnapshot::default()
     };
+    if let Some(activity) = activity {
+        snap.activity = Some(std::sync::Arc::new(llm::parse_activity(
+            &activity.to_string(),
+        )?));
+        snap.activity_at = Some(received);
+    }
     if let Some(body) = body {
         let data = llm::parse_status(&body.to_string(), wall.with_timezone(&chrono::Utc))?;
         snap.data = Some(std::sync::Arc::new(data));
@@ -516,14 +524,34 @@ fn png_with(cli: Cli, open: &OpenGles) -> Result<(), String> {
     }
     // ローカル LLM の画面。通常・オンデマンド実行中・異常・古い値・取得できない。時刻は固定
     {
-        for (name, body, age) in [
-            ("llm", Some(llm::sample::normal()), 0),
-            ("llm-ondemand", Some(llm::sample::on_demand()), 0),
-            ("llm-fault", Some(llm::sample::fault()), 0),
-            ("llm-stale", Some(llm::sample::normal()), 90),
-            ("llm-unavailable", None, 0),
+        use llm::sample;
+        let waiting = || Some(sample::on_demand_activity(false));
+        for (name, body, activity, age) in [
+            (
+                "llm",
+                Some(sample::normal()),
+                Some(sample::normal_activity()),
+                0,
+            ),
+            (
+                "llm-ondemand",
+                Some(sample::on_demand()),
+                Some(sample::on_demand_activity(true)),
+                0,
+            ),
+            ("llm-ondemand-idle", Some(sample::on_demand()), waiting(), 0),
+            // 活動を返さない(古い)llm-manager
+            ("llm-no-activity", Some(sample::on_demand()), None, 0),
+            (
+                "llm-fault",
+                Some(sample::fault()),
+                Some(sample::normal_activity()),
+                0,
+            ),
+            ("llm-stale", Some(sample::normal()), None, 90),
+            ("llm-unavailable", None, None, 0),
         ] {
-            let view = llm_fixture_view(body, age)?;
+            let view = llm_fixture_view(body, activity, age)?;
             miharashi_render::llm::llm_screen(&mut c, &mut text, &view);
             save(&c, Layers::Image, name)?;
         }
@@ -543,7 +571,7 @@ fn png_with(cli: Cli, open: &OpenGles) -> Result<(), String> {
         vrm_gles_fixtures(check, &cfg, &cli, size, &out, fixture_wall())?;
     }
     println!(
-        "wrote {}/{{status,status-details,menu,photo,alert-quake,alert-disaster,trip-card,everyday-card,aircraft,aircraft-trail-short,aircraft-trail-long,aircraft-focus,aircraft-empty,room,room-offline,room-empty,refresh-glitch,refresh-return,scene-notice,agents-overview,agents-busy,agents-new-*,agents-changed-*,agents-stale,agents-empty,agents-multi-two,agents-multi-stale,agents-multi-four,daidai,daidai-working,daidai-milestone,daidai-making,daidai-empty,llm,llm-ondemand,llm-fault,llm-stale,llm-unavailable,printer*,alert-printer*}}.png ({}x{})",
+        "wrote {}/{{status,status-details,menu,photo,alert-quake,alert-disaster,trip-card,everyday-card,aircraft,aircraft-trail-short,aircraft-trail-long,aircraft-focus,aircraft-empty,room,room-offline,room-empty,refresh-glitch,refresh-return,scene-notice,agents-overview,agents-busy,agents-new-*,agents-changed-*,agents-stale,agents-empty,agents-multi-two,agents-multi-stale,agents-multi-four,daidai,daidai-working,daidai-milestone,daidai-making,daidai-empty,llm,llm-ondemand,llm-ondemand-idle,llm-no-activity,llm-fault,llm-stale,llm-unavailable,printer*,alert-printer*}}.png ({}x{})",
         out.display(),
         size.0,
         size.1
