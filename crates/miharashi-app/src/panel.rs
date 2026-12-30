@@ -16,6 +16,7 @@
 //! モニターの消灯・点灯(`POST /api/v1/display`)は、HA の手動オーバーライド(input_select)を書き換える。
 //! キオスクの中だけで切り替えると HA の画面と食い違うので、実際の切り替えは `DisplayControl` に任せる。
 use crate::config;
+use crate::llm::LlmBoard;
 use crate::notices::NoticeBoard;
 use crate::screen::{KeyPress, PanelRotation, PanelView};
 pub use admin::AdminContext;
@@ -25,7 +26,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryIter, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -335,6 +336,8 @@ struct Shared {
     display_control: bool,
     /// だいだいの通知の帳簿(`[daidai]` が無効なら None。`daidai` ブロックも ack も無い)
     notices: Option<Arc<NoticeBoard>>,
+    /// ローカル LLM の置き場(`[llm]` が無効なら入らず、`llm` ブロックも無い)
+    llm: OnceLock<Arc<LlmBoard>>,
     /// `POST /api/v1/daidai/ack` のレート制限。input / screen / display / rotation とは別の枠
     ack_rate: Mutex<RateLimit>,
 }
@@ -389,6 +392,9 @@ impl Shared {
             .and_then(|b| b.block(chrono::Utc::now().timestamp()))
         {
             status["daidai"] = block;
+        }
+        if let Some(board) = self.llm.get() {
+            status["llm"] = board.panel_block(Instant::now());
         }
         status
     }
@@ -476,6 +482,7 @@ impl Panel {
             last_request: Mutex::new(None),
             display_control: display.is_some(),
             notices: notices.clone(),
+            llm: OnceLock::new(),
             ack_rate: Mutex::new(RateLimit::new(max_rate_per_sec)),
         });
         if let Some(n) = &notices {
@@ -508,6 +515,17 @@ impl Panel {
             #[cfg(test)]
             reaper: test_reaper,
         }
+    }
+
+    /// `llm` ブロックを足す。ブロックが変わったら(取得のスレッドが知らせる)SSE へ送る。
+    pub fn attach_llm(&self, board: Arc<LlmBoard>) {
+        let weak = Arc::downgrade(&self.shared);
+        board.set_waker(Arc::new(move || {
+            if let Some(s) = weak.upgrade() {
+                s.wake();
+            }
+        }));
+        let _ = self.shared.llm.set(board);
     }
 
     #[cfg(test)]
@@ -1659,6 +1677,26 @@ mod tests {
                 Value::Object(o.iter().map(|(k, v)| (k.clone(), shape(v))).collect())
             }
         }
+    }
+
+    /// `llm` ブロックは置き場をつないだとき(`[llm]` が有効)だけ出て、変化は SSE へ知らせる。
+    #[test]
+    fn status_has_an_llm_block_only_when_attached() {
+        let (p, base) = start(20);
+        p.publish(Some(view(0)), DisplayStatus::default());
+        assert!(status(&base).get("llm").is_none());
+        let board = Arc::new(LlmBoard::new(Duration::from_secs(5)));
+        p.attach_llm(board.clone());
+        assert_eq!(status(&base)["llm"]["state"], "unavailable");
+        let body = crate::llm::sample::normal().to_string();
+        let data = crate::llm::parse_status(&body, chrono::DateTime::UNIX_EPOCH).unwrap();
+        board.put(data, Instant::now());
+        let v = status(&base);
+        assert_eq!(
+            v["llm"],
+            json!({"state": "ok", "active": null, "paused": false, "faults": []})
+        );
+        assert_eq!(v["schema_version"], 1);
     }
 
     #[test]

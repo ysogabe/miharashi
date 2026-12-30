@@ -35,6 +35,7 @@ Echo Show の「操作パネル」([panel/DESIGN.md](panel/DESIGN.md))とは区�
 | 5 | `agents` | T3 AGENTS | T3 のプロジェクト・スレッドのカードボード(#46、[設計](DESIGN-t3-agent-monitor.md)。OVERVIEW / DETAILS の 2 ページ)。`[agents] enabled = false` なら登録しない | 5 = ページ切替(OVERVIEW / DETAILS) |
 | 6 | `daidai` | DAIDAI | Muse(だいだい)からの通知カードとドット絵のアバター(ポーズ動画のループ再生つき。#97・#99 の PoC、[設計](daidai/DESIGN.md))。`[daidai] enabled = false` なら登録しない | なし(操作不要) |
 | 7 | `printer` | PRINTER | 3D プリンタ(Anycubic Kobra 3 + ACE Pro)の印刷状況(#105、[設計](printer/design.md))。`[printer] enabled = false` なら登録しない | 5 = エラーのカードを畳む / 中央の表示(カメラ・3D・ふつう)の切替。候補もカードも無ければラベルなし |
+| 8 | `llm` | LOCAL LLM | 本体ホストのローカル LLM の状態(常駐モデル・GPU メモリ・オンデマンド・推論の確認。読むだけ。#55)。`[llm] enabled = false` なら登録しない | なし(操作不要) |
 
 ### 2.1 室内環境と天気(`room`)
 

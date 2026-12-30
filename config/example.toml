@@ -239,7 +239,7 @@
 
 [ui]
 # font = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
-# start_screen = "status"  # status / photo / room / aircraft / agents / daidai / printer([rotation] が有効なら使わない。printer は [printer] を有効にしたときだけ)
+# start_screen = "status"  # status / photo / room / aircraft / agents / daidai / printer / llm([rotation] が有効なら使わない。printer は [printer]、llm は [llm] を有効にしたときだけ)
 # 焼き付き対策: refresh_minutes 分ごとに、refresh_screens の画面をグリッチ → 暗転 → 再表示(約 1.6 秒)で
 # 描き直し、そのたびに画面全体を数 px ずらす(9 か所を順に回る)。0 なら行わない。動かない線が多い画面に使う(状況画面も入れるなら ["aircraft", "status"])
 # refresh_minutes = 5
@@ -257,3 +257,13 @@
 # listen = "192.168.0.132:8790"
 # token_file = "/etc/miharashi/panel.token"
 # max_rate_per_sec = 20    # POST /api/v1/input を 1 秒にこの回数まで。超えたら 429
+
+[llm]
+# ローカル LLM の画面(画面 id = llm、LOCAL LLM。本体ホストの llm-manager の状態を読むだけで、操作や推論はしない)。既定は無効。
+# 有効にすると printer の次に登録され、4/6・メニュー・[rotation] の steps・ui.start_screen に書ける(start_screen は有効にしたときだけ)。
+# 操作パネルの /api/v1/status には llm ブロックが加わる(docs/panel/DESIGN.md)。
+# enabled = false
+# llm-manager の GET /status。loopback への http だけ(管理ページからは変えられない)
+# url = "http://127.0.0.1:8096/status"
+# 取得間隔(秒。1〜300)。3 回分ほど取れなければ「古い値」、長く取れなければ「取得できません」を出す
+# poll_secs = 5

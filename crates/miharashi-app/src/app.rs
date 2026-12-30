@@ -8,6 +8,7 @@ pub mod screens {
     pub mod cube;
     pub mod daidai;
     pub mod gl_check;
+    pub mod llm;
     pub mod photo;
     pub mod printer;
     pub mod printer_model;
@@ -244,6 +245,11 @@ fn kiosk_with_printer(
         }
         screens.push(Box::new(screen));
     }
+    // ローカル LLM の状態(`[llm] enabled` のときだけ取得のスレッドと画面を作る)
+    let llm = crate::llm::start(&cfg.llm);
+    if llm.is_some() {
+        screens.push(Box::new(screens::llm::LlmScreen::new()));
+    }
     // 3D の画面(既定は無効。GL が使えないときは案内を出し、自動巡回では飛ばす)
     if cfg.cube.enabled {
         let (full, third) = cfg.cube.layouts();
@@ -277,6 +283,10 @@ fn kiosk_with_printer(
     if let Some(d) = daidai {
         m = m.with_provider(Box::new(crate::daidai::DaidaiProvider::new(d.shared)));
         m = m.with_notices(d.notices);
+    }
+    if let Some(board) = llm {
+        m = m.with_provider(Box::new(crate::llm::LlmProvider::new(board.clone())));
+        m = m.with_llm_board(board);
     }
     // 3D プリンタの取り込みは、画面の `set_presentation` より前(周期の最初)に行う(docs/printer/design.md「1 周期の順番」)
     if let Some(p) = printer {
@@ -435,6 +445,19 @@ mod tests {
         cfg.daidai.source = "http".into();
         let (ids, _) = kiosk_ids(&cfg);
         assert_eq!(ids, ["status", "photo", "agents"]);
+    }
+
+    /// ローカル LLM の画面と置き場は、既定では作らず、有効なときだけ登録する。
+    #[test]
+    fn llm_screen_is_registered_only_when_enabled() {
+        let mut cfg = Config::default();
+        let (ids, _) = kiosk_ids(&cfg);
+        assert!(!ids.contains(&"llm"), "{ids:?}");
+        cfg.llm.enabled = true;
+        // どこにも待ち受けていない宛先(本物の llm-manager には聞かない)
+        cfg.llm.url = "http://127.0.0.1:1/status".into();
+        let (ids, _) = kiosk_ids(&cfg);
+        assert_eq!(ids, ["status", "photo", "llm"]);
     }
 
     /// `printer::start` の代役。実際の宛先へつなぎに行く worker は作らない(無効なら本物と同じく None)。

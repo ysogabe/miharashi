@@ -448,6 +448,23 @@ printer-check: errors=0
 - プリンタに送るのは状態の問い合わせ(`info`・温度・ACE・周辺機器の 4 種類)だけです。印刷の開始・一時停止・停止、照明、ACE の乾燥・給紙は送れません。例外は `camera = "auto"` のときのカメラの開始・停止のコマンドだけです。
 - token・MQTT の認証情報・識別子・シリアル・MAC・プリンタの IP は、ログ・エラー文・操作パネル・管理ページ・PNG の見本に出しません。プリンタから来た文字列(エラーの原文・ファイル名など)は、取り込むときに、IP・MAC・URL・長い英数字に見える部分を `***` に伏せます。journal に出るのは「printer: つながった / 切れた(種類)」だけです。
 
+### ローカル LLM の状態(`llm` 画面)
+
+本体ホストの `llm-manager` が集めた状態(`GET /status`)を表示するだけの画面です。起動・停止の操作も、モデルへの推論もしません。
+
+```toml
+[llm]
+enabled = true                               # 既定は false
+# url = "http://127.0.0.1:8096/status"       # loopback への http だけ
+# poll_secs = 5                              # 1〜300
+```
+
+- 常駐モデルごとに、状態・用途(音声・画像・判定・埋め込み)・モデル名・直近の推論の確認にかかった時間と GPU / CPU を出します。右側は GPU メモリと使用率、動いているオンデマンドのモデル(または GPU を専有しているもの)、最後に推論を確かめた時刻です。
+- 常駐が lease なしで停止・失敗している、推論の確認が遅い・失敗した、は異常です。lease やオンデマンドのモデルのために止めてある常駐は「一時停止中」で、異常にしません。
+- 3 回分ほど取得できなければ最後の値に経過時間を添えて出し、5 分(`poll_secs` が長いときは 20 回分)取れなければ「状態を取得できません」にします。`llm-manager` の `generated_at` が古いときも同じ扱いです。
+- 画面の id は `llm` で、登録順は `printer` の次です。`[rotation]` の `steps` と `ui.start_screen` に書けます。`skip_if_empty = true` は「取得できません」の間だけ飛ばします。
+- 他の画面の上に重ねる知らせはありません。操作パネルの `/api/v1/status` には `llm` ブロックが加わります([操作パネルの設計](panel/DESIGN.md))。
+
 ### 操作パネル(Echo Show 5)をつなぐ
 
 1. トークンを作る: `head -c 24 /dev/urandom | base64 | sudo install -o root -g <実行ユーザー> -m 640 /dev/stdin /etc/miharashi/panel.token`
@@ -472,7 +489,7 @@ SSH で設定ファイルを直さなくても、ブラウザから画面の有�
 
 できること:
 
-- 画面設定: `geoframe`(URL・切替間隔・カード時間・自宅半径・再接続間隔)、`room`(有効/無効・予報地域・履歴時間・**センサータイル最大 6 枚の編集と HA センサー一覧からの選択**・取得間隔)、`aircraft`(有効/無効・URL・半径・間隔)、`agents`(有効/無効・URL(`allowed_hosts` の範囲)・表示/取得間隔)、`daidai`(有効/無効・動画 fps・間隔)、`printer`(有効/無効・取得/stale 秒数)、`cube`(有効/無効・レイアウト・fps)、`vrm`(有効/無効・対象画面・領域・fps)。
+- 画面設定: `geoframe`(URL・切替間隔・カード時間・自宅半径・再接続間隔)、`room`(有効/無効・予報地域・履歴時間・**センサータイル最大 6 枚の編集と HA センサー一覧からの選択**・取得間隔)、`aircraft`(有効/無効・URL・半径・間隔)、`agents`(有効/無効・URL(`allowed_hosts` の範囲)・表示/取得間隔)、`daidai`(有効/無効・動画 fps・間隔)、`printer`(有効/無効・取得/stale 秒数)、`llm`(有効/無効・取得間隔)、`cube`(有効/無効・レイアウト・fps)、`vrm`(有効/無効・対象画面・領域・fps)。
 - 自動巡回(`rotation`): 有効/無効、操作後の停止秒数、巡回ステップ(追加・削除・並替・秒数プリセット・`skip_if_empty`・1 周プレビュー)。
 - 表示・アラート(`ui`・`alerts`): 起動時の画面、焼き付き対策(間隔・対象画面)、地震・災害アラート(有効/無効・半径・表示時間・取得間隔)。
 - 電源・電力(`screen_power`・`power`): 不在消灯・オーバーライド減衰・問い合わせ間隔、電気代単価(`price_per_kwh`)。
@@ -482,7 +499,7 @@ SSH で設定ファイルを直さなくても、ブラウザから画面の有�
 できないこと:
 
 - Home Assistant の接続先(`home_assistant.url`)は**表示だけ**です。変えるには SSH で設定ファイルを直します。
-- `printer.host`・`printer.model_dir`・`printer.camera`、`screen_power.presence_entity`・`mode_entity`、`vrm.model`、`daidai.feed_path`・`avatar_dir`・`notice_state_path`、`agents.extra_servers`、`ui.font`、`power.state_file` などの秘密・ローカルパス・接続制御項目は設定ファイル専用です。
+- `printer.host`・`printer.model_dir`・`printer.camera`、`screen_power.presence_entity`・`mode_entity`、`vrm.model`、`daidai.feed_path`・`avatar_dir`・`notice_state_path`、`llm.url`、`agents.extra_servers`、`ui.font`、`power.state_file` などの秘密・ローカルパス・接続制御項目は設定ファイル専用です。
 - トークンは入力できません。各トークンのファイルは、置いてあるか・権限が合っているかだけを表示します。
 - 設定ファイル全体は編集しません。管理ページが書くのは、下の上書きファイルだけです。
 
