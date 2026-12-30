@@ -1,0 +1,60 @@
+[Unit]
+Description=Miharashi storage health check (SMART and kernel log, root)
+Documentation=https://github.com/ysogabe/miharashi/blob/main/docs/storage-health/USAGE.md
+# 任意機能(内蔵の SSD / HDD の健全性を監視する場合のみ)。キオスク本体はこのサービスに依存しない。
+# 使い方: systemctl enable --now miharashi-storage-health.timer(5 分ごとに timer が起動する)
+
+[Service]
+Type=oneshot
+# root で動かす。SMART の読み取りに権限が要るため。smartctl の引数はプログラムが固定していて、外から変えられない。
+# ネットワークは使わない。
+ExecStart=@BINDIR@/miharashi-storage-health
+# 全台の SMART(120 秒まで)とカーネルログ(30 秒まで)の期限より長くする。
+TimeoutStartSec=180
+# D 状態の子は kill しても残るので、止めるときに長く待たない。
+TimeoutStopSec=15
+
+# /var/lib/miharashi-storage(履歴と前回値)と /run/miharashi-storage(最新の状態)は root 所有 0755。
+# 一般ユーザーが読めるのは storage-health.json(0644)だけで、ほかのファイルは 0600。
+StateDirectory=miharashi-storage
+StateDirectoryMode=0755
+RuntimeDirectory=miharashi-storage
+RuntimeDirectoryMode=0755
+# oneshot は終わるたびに RuntimeDirectory を消すので、残す指定が要る(消えると storage-health.json が読めない)。
+RuntimeDirectoryPreserve=yes
+
+# 権限は SMART の読み取りに必要な 2 つだけ。NVMe は CAP_SYS_ADMIN、SATA は CAP_SYS_RAWIO。
+# SATA は CAP_SYS_RAWIO が無いと、smartctl が終了コード 0 のまま判定(合格・不合格)を欠くので、外さないこと。
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+# デバイスは、内蔵ドライブの種類だけを読み取りで開ける。
+# PrivateDevices=yes は付けない(専用の /dev になり、ディスクが見えなくなる)。
+DevicePolicy=closed
+DeviceAllow=block-blkext r
+DeviceAllow=block-sd r
+DeviceAllow=char-nvme r
+
+# 強化。実機の一時 unit で、3 台の SMART とカーネルログを読めることを確かめた組み合わせ。
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+MemoryMax=128M
+TasksMax=32

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the Miharashi storage health check every 5 minutes
+Documentation=https://github.com/ysogabe/miharashi/blob/main/docs/storage-health/USAGE.md
+
+[Timer]
+# 起動の 1 分後に 1 回、そのあとは前の実行から 5 分ごと。
+# 間隔を変えるときは、service の ExecStart にも --interval-secs を足す(読み手が「監視が止まっている」を決める値)。
+OnBootSec=1min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

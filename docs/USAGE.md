@@ -121,6 +121,20 @@ journalctl -t miharashi -f                  # ログ。PAM セッションに入
 
 運用手順と復旧方法の詳細は [PoC-002 の検証記録](poc/POC-002.md) にあります。
 
+### ストレージの健全性監視(任意)
+
+内蔵の SSD / HDD の SMART とカーネルログを 5 分ごとに読み、異常を `/run/miharashi-storage/storage-health.json` と履歴に残します。キオスク本体とは別の unit で、root で動きます。**画面と操作パネルへの表示はまだありません**(Phase 2 の予定)。
+
+```sh
+cargo build --release -p miharashi-storage-health
+sudo systemd/install-storage-health.sh                          # smartmontools が必要。有効化はしない
+sudo systemctl enable --now miharashi-storage-health.timer
+sudo systemctl start miharashi-storage-health.service          # 1 回収集して、終わるまで待つ
+cat /run/miharashi-storage/storage-health.json
+```
+
+読み方、履歴、アラートが出たときにすること、外し方は [ストレージ健全性監視の使い方](storage-health/USAGE.md) にあります。
+
 ## 4. 設定
 
 設定は TOML です。項目と既定値は [`config/example.toml`](../config/example.toml) にあります。未知のキーは typo として起動時に拒否します。
