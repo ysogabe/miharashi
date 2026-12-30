@@ -25,6 +25,7 @@ pub struct Config {
     pub panel: Panel,
     pub agents: ConfigAgents,
     pub daidai: ConfigDaidai,
+    pub llm: ConfigLlm,
     pub printer: ConfigPrinter,
     pub cube: Cube,
     pub gl_check: GlCheck,
@@ -201,6 +202,7 @@ pub struct Overlay {
     pub aircraft: OverlayAircraft,
     pub room: OverlayRoom,
     pub daidai: OverlayDaidai,
+    pub llm: OverlayLlm,
     pub printer: OverlayPrinter,
     pub cube: OverlayCube,
     pub vrm: OverlayVrm,
@@ -260,6 +262,13 @@ pub struct OverlayDaidai {
     pub enabled: Option<bool>,
     pub poll_secs: Option<u64>,
     pub video_max_fps: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverlayLlm {
+    pub enabled: Option<bool>,
+    pub poll_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -348,6 +357,7 @@ pub const AGENTS_STALE_SECS_RANGE: (u64, u64) = (1, 86400);
 pub const AGENTS_RECENT_HOURS_RANGE: (u64, u64) = (1, 8760);
 pub const DAIDAI_POLL_SECS_RANGE: (u64, u64) = (1, 3600);
 pub const DAIDAI_VIDEO_MAX_FPS_RANGE: (u32, u32) = (1, 30);
+pub const LLM_POLL_SECS_RANGE: (u64, u64) = (1, 300);
 pub const PRINTER_POLL_SECS_RANGE: (u64, u64) = (2, 60);
 pub const PRINTER_STALE_SECS_RANGE: (u64, u64) = (4, 3600);
 pub const CUBE_FPS_RANGE: (u32, u32) = (0, 240);
@@ -514,6 +524,12 @@ impl Overlay {
         if let Some(v) = self.daidai.video_max_fps {
             cfg.daidai.video_max_fps = v;
         }
+        if let Some(v) = self.llm.enabled {
+            cfg.llm.enabled = v;
+        }
+        if let Some(v) = self.llm.poll_secs {
+            cfg.llm.poll_secs = v;
+        }
         if let Some(v) = self.printer.enabled {
             cfg.printer.enabled = v;
         }
@@ -675,6 +691,12 @@ impl Overlay {
         if let Some(x) = self.daidai.video_max_fps {
             v.push(("daidai.video_max_fps", x.to_string()));
         }
+        if let Some(x) = self.llm.enabled {
+            v.push(("llm.enabled", x.to_string()));
+        }
+        if let Some(x) = self.llm.poll_secs {
+            v.push(("llm.poll_secs", x.to_string()));
+        }
         if let Some(x) = self.printer.enabled {
             v.push(("printer.enabled", x.to_string()));
         }
@@ -766,7 +788,7 @@ impl Overlay {
     ///   設定ファイルの agents.url が https なら、上書きは (b) に書かれていても https だけ(http への格下げは認めない。PRD R5)
     /// - aircraft.url / geoframe.url: 共通の文字の検査だけ(トークンを送らない)
     /// - 浮動小数点の有限・範囲検査
-    /// - agents / daidai / printer の各間隔・範囲は、画面が無効でも検査する(`Config::validate` は無効時に飛ばすため)
+    /// - agents / daidai / llm / printer の各間隔・範囲は、画面が無効でも検査する(`Config::validate` は無効時に飛ばすため)
     /// - room.tiles / rotation.steps / vrm.screens / ui.refresh_screens の件数・形式検査
     pub fn check(&self, base: &Config, base_agents_url: Option<&str>) -> Result<(), String> {
         if let Some(u) = &self.geoframe.url {
@@ -863,6 +885,7 @@ impl Overlay {
             self.daidai.video_max_fps,
             DAIDAI_VIDEO_MAX_FPS_RANGE,
         )?;
+        check_u64_range("llm.poll_secs", self.llm.poll_secs, LLM_POLL_SECS_RANGE)?;
         check_u64_range(
             "printer.poll_secs",
             self.printer.poll_secs,
@@ -1171,6 +1194,21 @@ fn check_http_url(label: &str, url: &str) -> Result<(), String> {
         Ok(u) if http_host(&u).is_some() => Ok(()),
         _ => Err(format!("{label}: host を解釈できない({url})")),
     }
+}
+
+/// loopback への平文 http だけを通す(`llm.url`)。
+fn check_loopback_http_url(label: &str, url: &str) -> Result<(), String> {
+    let (uri, origin) = parse_url_strict(label, url)?;
+    let loopback = uri.host().is_some_and(|h| {
+        let h = h.trim_start_matches('[').trim_end_matches(']');
+        h.eq_ignore_ascii_case("localhost") || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    });
+    if origin.https || !loopback {
+        return Err(format!(
+            "{label}: loopback への http だけ(127.0.0.1 など): {url}"
+        ));
+    }
+    Ok(())
 }
 
 /// `admin.allowed_hosts` の 1 要素(host か host:port。IPv6 は `[]` で囲む)を読む。
@@ -1736,6 +1774,16 @@ pub struct ConfigDaidai {
     pub notice_state_path: String,
 }
 
+/// ローカル LLM の画面(`llm`)。本体ホストの `llm-manager` の状態を読むだけ。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigLlm {
+    pub enabled: bool,
+    /// `llm-manager` の `GET /status`。loopback への http だけ(管理ページからは変えられない)
+    pub url: String,
+    pub poll_secs: u64,
+}
+
 /// 3D プリンタの印刷状況(画面 `printer`。Issue #105、設計は docs/printer/design.md)。既定は無効。
 /// 検証は `enabled` のときだけ。エラー文に `host` と `model_dir` の値は入れない(`check-config` の出力は公開の
 /// Issue に貼られうる)。管理ページの上書き(`admin.toml`)では `host`・`model_dir`・`camera` は変えられない
@@ -2196,6 +2244,16 @@ impl Default for ConfigAgents {
     }
 }
 
+impl Default for ConfigLlm {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: "http://127.0.0.1:8096/status".into(),
+            poll_secs: 5,
+        }
+    }
+}
+
 impl Default for ConfigDaidai {
     fn default() -> Self {
         Self {
@@ -2507,6 +2565,7 @@ const KNOWN_CONFIG_NAMES: &[&str] = &[
     "label",
     "layout",
     "listen",
+    "llm",
     "max_rate_per_sec",
     "max_seconds",
     "metrics",
@@ -2833,6 +2892,9 @@ impl Config {
             "daidai.enabled" => self.daidai.enabled.to_string(),
             "daidai.poll_secs" => self.daidai.poll_secs.to_string(),
             "daidai.video_max_fps" => self.daidai.video_max_fps.to_string(),
+            "llm.enabled" => self.llm.enabled.to_string(),
+            "llm.url" => self.llm.url.clone(),
+            "llm.poll_secs" => self.llm.poll_secs.to_string(),
             "printer.enabled" => self.printer.enabled.to_string(),
             "printer.poll_secs" => self.printer.poll_secs.to_string(),
             "printer.stale_secs" => self.printer.stale_secs.to_string(),
@@ -2897,8 +2959,8 @@ impl Config {
         if !matches!(self.display.renderer.as_str(), "auto" | "cpu" | "gles") {
             return Err("display.renderer は auto / cpu / gles".into());
         }
-        const START_SCREENS: [&str; 7] = [
-            "status", "photo", "room", "aircraft", "agents", "daidai", "printer",
+        const START_SCREENS: [&str; 8] = [
+            "status", "photo", "room", "aircraft", "agents", "daidai", "printer", "llm",
         ];
         // 3D の画面(キューブ、状態を汚す試験画面)。有効にしたものだけ起動時の画面に選べる
         const GL_SCREENS: [&str; 4] = ["cube", "cube-third", "dirty-a", "dirty-b"];
@@ -2942,13 +3004,16 @@ impl Config {
                 ));
             }
         } else if !START_SCREENS.contains(&start) {
-            return Err("ui.start_screen は status / photo / room / aircraft / agents / daidai / printer / cube / cube-third / dirty-a / dirty-b".into());
+            return Err("ui.start_screen は status / photo / room / aircraft / agents / daidai / printer / llm / cube / cube-third / dirty-a / dirty-b".into());
         }
         if self.ui.start_screen == "agents" && !self.agents.enabled {
             return Err("ui.start_screen = agents には agents.enabled = true が必要".into());
         }
         if self.ui.start_screen == "daidai" && !self.daidai.enabled {
             return Err("ui.start_screen = daidai には daidai.enabled = true が必要".into());
+        }
+        if self.ui.start_screen == "llm" && !self.llm.enabled {
+            return Err("ui.start_screen = llm には llm.enabled = true が必要".into());
         }
         if self.ui.start_screen == "printer" && !self.printer.enabled {
             return Err("ui.start_screen = printer には printer.enabled = true が必要".into());
@@ -3001,7 +3066,7 @@ impl Config {
                 && !GL_SCREENS.contains(&st.screen.as_str())
         }) {
             return Err(format!(
-                "rotation.steps に未知の画面 {:?}(status / photo / room / aircraft / agents / daidai / printer / cube / cube-third / dirty-a / dirty-b)",
+                "rotation.steps に未知の画面 {:?}(status / photo / room / aircraft / agents / daidai / printer / llm / cube / cube-third / dirty-a / dirty-b)",
                 st.screen
             ));
         }
@@ -3095,6 +3160,14 @@ impl Config {
                 return Err("daidai.notice_state_path に制御文字は使えない".into());
             }
         }
+        if self.llm.enabled {
+            check_loopback_http_url("llm.url", &self.llm.url)?;
+            check_u64_range(
+                "llm.poll_secs",
+                Some(self.llm.poll_secs),
+                LLM_POLL_SECS_RANGE,
+            )?;
+        }
         if self.printer.enabled {
             self.printer.check()?;
         }
@@ -3154,6 +3227,57 @@ mod tests {
         assert!(Config::parse(&format!("{start}{on}")).is_ok());
         let rot = "[rotation]\nenabled = true\nsteps = [{ screen = \"daidai\", secs = 30, skip_if_empty = true }]\n";
         assert!(Config::parse(rot).is_ok());
+    }
+
+    /// `[llm]` は既定で無効。url は loopback への http だけ、poll_secs は範囲内。
+    #[test]
+    fn llm_defaults_and_rules() {
+        let d = Config::parse("").unwrap().llm;
+        assert!(!d.enabled);
+        assert_eq!(d.url, "http://127.0.0.1:8096/status");
+        assert_eq!(d.poll_secs, 5);
+        for ok in [
+            "http://127.0.0.1:8096/status",
+            "http://localhost:1/status",
+            "http://[::1]:8096/status",
+        ] {
+            let t = format!("[llm]\nenabled = true\nurl = \"{ok}\"\n");
+            assert!(Config::parse(&t).is_ok(), "{ok}");
+        }
+        for bad in [
+            "url = \"https://127.0.0.1:8096/status\"",
+            "url = \"http://192.0.2.1:8096/status\"",
+            "url = \"http://example.com/status\"",
+            "url = \"http://127.0.0.1.example.com/status\"",
+            "url = \"http://user@127.0.0.1/status\"",
+            "url = \"\"",
+            "poll_secs = 0",
+            "poll_secs = 301",
+        ] {
+            let e = Config::parse(&format!("[llm]\nenabled = true\n{bad}\n")).unwrap_err();
+            assert!(e.contains("llm"), "{bad}: {e}");
+        }
+        assert!(Config::parse("[llm]\nnope = 1\n").is_err());
+        let start = "[ui]\nstart_screen = \"llm\"\n";
+        assert!(
+            Config::parse(start).is_err(),
+            "無効なら起動時の画面にできない"
+        );
+        assert!(Config::parse(&format!("[llm]\nenabled = true\n{start}")).is_ok());
+        let rot = "[rotation]\nenabled = true\nsteps = [{ screen = \"llm\", secs = 30 }]\n";
+        assert!(Config::parse(rot).is_ok());
+        // 上書き: 有効・間隔だけ。url は変えられない
+        let base = Config::default();
+        let mut o = Overlay::default();
+        o.llm.enabled = Some(true);
+        o.llm.poll_secs = Some(10);
+        o.check(&base, None).unwrap();
+        let mut c = base.clone();
+        o.apply(&mut c);
+        assert!(c.llm.enabled && c.llm.poll_secs == 10);
+        o.llm.poll_secs = Some(0);
+        assert!(o.check(&base, None).is_err());
+        assert!(toml::from_str::<Overlay>("[llm]\nurl = \"http://127.0.0.1/\"\n").is_err());
     }
 
     /// `printer` は起動時の画面と巡回の手順に書ける。画面が無効なら起動時の画面には選べない(daidai と同じ)。

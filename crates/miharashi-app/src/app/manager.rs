@@ -116,6 +116,8 @@ pub struct ScreenManager {
     admin: crate::panel::AdminSources,
     /// だいだいの通知の帳簿(`[daidai]` が有効なときだけ)。操作パネルが読む
     notices: Option<std::sync::Arc<crate::notices::NoticeBoard>>,
+    /// ローカル LLM の置き場(`[llm]` が有効なときだけ)。操作パネルが読む
+    llm: Option<std::sync::Arc<crate::llm::LlmBoard>>,
     pub ticks: u64,
     pub keys: u64,
 }
@@ -171,6 +173,7 @@ impl ScreenManager {
             scene_screen: None,
             admin: Default::default(),
             notices: None,
+            llm: None,
             ticks: 0,
             keys: 0,
         };
@@ -544,6 +547,11 @@ impl ScreenManager {
     }
 
     /// だいだいの通知の帳簿を操作パネルに渡せるようにする。
+    pub fn with_llm_board(mut self, board: std::sync::Arc<crate::llm::LlmBoard>) -> Self {
+        self.llm = Some(board);
+        self
+    }
+
     pub fn with_notices(mut self, notices: std::sync::Arc<crate::notices::NoticeBoard>) -> Self {
         self.notices = Some(notices);
         self
@@ -1182,6 +1190,10 @@ impl App for ScreenManager {
 
     fn admin_sources(&self) -> crate::panel::AdminSources {
         self.admin.clone()
+    }
+
+    fn llm_board(&self) -> Option<std::sync::Arc<crate::llm::LlmBoard>> {
+        self.llm.clone()
     }
 
     fn notices(&self) -> Option<std::sync::Arc<crate::notices::NoticeBoard>> {

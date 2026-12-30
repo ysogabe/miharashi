@@ -55,6 +55,8 @@ pub struct World {
     pub agents: Vec<crate::agents::ServerSnapshot>,
     /// だいだい画面の最新のフィード(カードは期限の確認前)。DaidaiProvider が更新し、画面は読むだけ。
     pub daidai: crate::daidai::DaidaiSnapshot,
+    /// ローカル LLM の最新値(`[llm]`)。LlmProvider が更新し、画面は読むだけ。
+    pub llm: crate::llm::LlmSnapshot,
     /// 3D プリンタの最新の状態(`[printer] enabled` のときだけ Some)。PrinterProvider が世代が変わったときだけ
     /// `Arc` を差し替え、画面は読むだけ。
     pub printer: Option<std::sync::Arc<crate::printer::PrinterSnapshot>>,
@@ -255,6 +257,10 @@ pub trait App {
     }
     /// 操作パネルの `daidai` ブロックと `POST /api/v1/daidai/ack` の元になる通知の帳簿(`[daidai]` が無効なら None)。
     fn notices(&self) -> Option<std::sync::Arc<crate::notices::NoticeBoard>> {
+        None
+    }
+    /// 操作パネルの `llm` ブロックの元になる置き場(`[llm]` が無効なら None)。
+    fn llm_board(&self) -> Option<std::sync::Arc<crate::llm::LlmBoard>> {
         None
     }
 }

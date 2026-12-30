@@ -137,7 +137,7 @@ flowchart LR
 
 ### 上書きファイル(`admin.toml`)
 
-変えられる項目だけ。全部 `Option`。無いキーは「上書きしない」。`home_assistant`・`panel`・`admin`・`display`・`runtime`・`input`・`metrics`・`gl_check` のテーブルや、セキュリティ上 TOML 専用のキー(`printer.host` / `model_dir` / `camera`、`screen_power.presence_entity` / `mode_entity`、`agents.token_file` / `extra_servers` / `rotation_state_dir`、`daidai.source` / `feed_path` / `avatar_dir` / `notice_state_path`、`vrm.model`、`ui.font`、`power.state_file` / `rapl_helper_file`、`alerts.demo_after_secs`)は無い。知らないキー(外側・内側とも)があるときの扱いは、**読み込みでは上書きファイル全体を無視**(`report.error`)、**PUT では 400** で、部分的に受け入れることはしない。
+変えられる項目だけ。全部 `Option`。無いキーは「上書きしない」。`home_assistant`・`panel`・`admin`・`display`・`runtime`・`input`・`metrics`・`gl_check` のテーブルや、セキュリティ上 TOML 専用のキー(`printer.host` / `model_dir` / `camera`、`screen_power.presence_entity` / `mode_entity`、`agents.token_file` / `extra_servers` / `rotation_state_dir`、`daidai.source` / `feed_path` / `avatar_dir` / `notice_state_path`、`llm.url`、`vrm.model`、`ui.font`、`power.state_file` / `rapl_helper_file`、`alerts.demo_after_secs`)は無い。知らないキー(外側・内側とも)があるときの扱いは、**読み込みでは上書きファイル全体を無視**(`report.error`)、**PUT では 400** で、部分的に受け入れることはしない。
 
 ```toml
 # miharashi の管理ページが書くファイル。手で直してもよいが、ここに無い項目は書けない(起動時に無視される)。
@@ -178,6 +178,9 @@ trend_hours = 3
 enabled = false
 poll_secs = 10
 video_max_fps = 12
+[llm]
+enabled = false
+poll_secs = 5
 [printer]
 enabled = false
 poll_secs = 5
@@ -217,14 +220,14 @@ poll_secs = 10
 price_per_kwh = 31.0
 ```
 
-`Overlay` とすべての内側構造体(`OverlayGeoframe`・`OverlayAgents`・`OverlayAircraft`・`OverlayRoom`・`OverlayDaidai`・`OverlayPrinter`・`OverlayCube`・`OverlayVrm`・`OverlayRotation`・`OverlayUi`・`OverlayAlerts`・`OverlayScreenPower`・`OverlayPower`)に `#[serde(default, deny_unknown_fields)]` を付ける。
+`Overlay` とすべての内側構造体(`OverlayGeoframe`・`OverlayAgents`・`OverlayAircraft`・`OverlayRoom`・`OverlayDaidai`・`OverlayLlm`・`OverlayPrinter`・`OverlayCube`・`OverlayVrm`・`OverlayRotation`・`OverlayUi`・`OverlayAlerts`・`OverlayScreenPower`・`OverlayPower`)に `#[serde(default, deny_unknown_fields)]` を付ける。
 
 `Overlay::check(&base, base_agents_url)` は、従来の URL 検査(`geoframe.url`・`aircraft.url`・`agents.url` の厳格検査・格下げ禁止・`allowed_hosts`)に加え、以下も読み込み・保存の両方で検査する。
 
 - 全文字列フィールドは 2048 バイト以下。
 - 浮動小数点は有限かつ範囲内(`geoframe.home_radius_km`: 1〜1000、`aircraft.radius_km`: 1〜400、`alerts.disaster_radius_km`: 1〜300、`power.price_per_kwh`: 0〜10000)。
-- 整数の各項目(`geoframe`・`room`・`aircraft`・`agents`・`daidai`・`printer`・`cube`・`vrm`・`rotation`・`ui`・`alerts`・`screen_power`)にも `config.rs` の定数で上下限を設け、`Overlay::check` と管理 API の `ITEMS` で共有する(`u64::MAX` なども 400 で拒否)。
-- `agents`・`daidai`・`printer` の間隔・範囲は、`enabled = false` のままでも検査する(`Config::validate` は無効時に飛ばすため)。
+- 整数の各項目(`geoframe`・`room`・`aircraft`・`agents`・`daidai`・`llm`・`printer`・`cube`・`vrm`・`rotation`・`ui`・`alerts`・`screen_power`)にも `config.rs` の定数で上下限を設け、`Overlay::check` と管理 API の `ITEMS` で共有する(`u64::MAX` なども 400 で拒否)。
+- `agents`・`daidai`・`llm`・`printer` の間隔・範囲は、`enabled = false` のままでも検査する(`Config::validate` は無効時に飛ばすため)。
 - `room.tiles`: 最大 6 枚。`label`(trim 後 1〜32 文字、制御文字・双方向制御文字不可)、`entity`・`second`(空可)は厳格な `entity_id` 形式(`is_valid_ha_entity_id`: 英小文字始まり、`[a-z0-9_]{1,32}\.[a-z0-9_]{1,95}`、全体 128 バイト以下)、`warn` / `alert` は有限、`trend_hours` は 1〜168。
 - `rotation.steps`: 最大 64 件、`secs` は 5〜86400。
 - `vrm.screens`・`ui.refresh_screens`: 最大 8 件、重複不可。

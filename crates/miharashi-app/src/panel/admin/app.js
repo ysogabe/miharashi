@@ -24,6 +24,7 @@ const SCREEN_NAMES = {
   agents: "T3 エージェント (agents)",
   daidai: "だいだい (daidai)",
   printer: "3D プリンタ (printer)",
+  llm: "ローカル LLM (llm)",
   cube: "キューブ全面 (cube)",
   "cube-third": "キューブ 1/3 幅 (cube-third)",
   "dirty-a": "試験 dirty-a",
@@ -38,6 +39,7 @@ const SCREEN_SHORT = {
   agents: "T3",
   daidai: "だいだい",
   printer: "プリンタ",
+  llm: "LLM",
   cube: "キューブ",
   "cube-third": "キューブ1/3",
   "dirty-a": "dirty-a",
@@ -58,6 +60,7 @@ const OPTION_LABELS = {
   aircraft: "航空機 (aircraft)",
   daidai: "だいだい (daidai)",
   printer: "プリンタ (printer)",
+  llm: "ローカル LLM (llm)",
   cube: "キューブ全面 (cube)",
   "cube-third": "キューブ 1/3 (cube-third)",
   "dirty-a": "dirty-a",
@@ -71,6 +74,7 @@ const CARD_DEFS = [
   { id: "agents", tab: "screens", title: "T3 エージェント", toggle: "agents.enabled" },
   { id: "daidai", tab: "screens", title: "だいだい", toggle: "daidai.enabled" },
   { id: "printer", tab: "screens", title: "3D プリンタ", toggle: "printer.enabled" },
+  { id: "llm", tab: "screens", title: "ローカル LLM", toggle: "llm.enabled" },
   { id: "cube", tab: "screens", title: "キューブ (3D)", toggle: "cube.enabled" },
   { id: "vrm", tab: "screens", title: "VRM キャラクター", toggle: "vrm.enabled" },
   { id: "rotation", tab: "rotation", title: "自動巡回", toggle: "rotation.enabled" },
@@ -406,6 +410,7 @@ function screenEnabledOnNextBoot(screenId) {
   if (screenId === "agents") return draftBool("agents.enabled");
   if (screenId === "daidai") return draftBool("daidai.enabled");
   if (screenId === "printer") return draftBool("printer.enabled");
+  if (screenId === "llm") return draftBool("llm.enabled");
   if (screenId === "cube") {
     const layout = String(draftOrFile("cube.layout") || "both");
     return draftBool("cube.enabled") && (layout === "full" || layout === "both");
@@ -982,12 +987,13 @@ function validateAll() {
   if (isOverridden("printer.enabled") && draftBool("printer.enabled") && !ctx.printer_host_configured) {
     errs.set("printer.enabled", "設定ファイルに printer.host が設定されていません");
   }
-  // Config::validate が無効時に拒否する画面(agents / daidai / printer / cube / cube-third)だけ検査する
+  // Config::validate が無効時に拒否する画面(agents / daidai / printer / llm / cube / cube-third)だけ検査する
   const startScreen = String(draftOrFile("ui.start_screen") || "status");
   const startDeps = {
     agents: ["agents.enabled"],
     daidai: ["daidai.enabled"],
     printer: ["printer.enabled"],
+    llm: ["llm.enabled"],
     cube: ["cube.enabled", "cube.layout"],
     "cube-third": ["cube.enabled", "cube.layout"],
   };

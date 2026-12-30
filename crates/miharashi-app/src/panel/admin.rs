@@ -488,6 +488,7 @@ const START_SCREENS: &[&str] = &[
     "agents",
     "daidai",
     "printer",
+    "llm",
     "cube",
     "cube-third",
     "dirty-a",
@@ -496,7 +497,7 @@ const START_SCREENS: &[&str] = &[
 const REFRESH_SCREENS: &[&str] = &["status", "photo", "room", "aircraft"];
 
 /// 管理ページに見せる全項目。`home_assistant.url` は表示だけ。
-const ITEMS: [ItemSpec; 53] = [
+const ITEMS: [ItemSpec; 55] = [
     // geoframe (6)
     item_spec("geoframe.url", "geoframe", "url", "GEOFRAME の URL"),
     item_spec(
@@ -627,6 +628,12 @@ const ITEMS: [ItemSpec; 53] = [
     item_spec("daidai.poll_secs", "daidai", "int", "フィードの読込間隔")
         .unit("秒")
         .range_u64(config::DAIDAI_POLL_SECS_RANGE, 1.0)
+        .advanced(),
+    // llm (2)
+    item_spec("llm.enabled", "llm", "bool", "ローカル LLM の画面"),
+    item_spec("llm.poll_secs", "llm", "int", "状態の取得間隔")
+        .unit("秒")
+        .range_u64(config::LLM_POLL_SECS_RANGE, 1.0)
         .advanced(),
     // printer (3)
     item_spec("printer.enabled", "printer", "bool", "3D プリンタ画面")
@@ -785,6 +792,8 @@ fn config_item_value(cfg: &Config, key: &str) -> Value {
         "daidai.enabled" => json!(cfg.daidai.enabled),
         "daidai.video_max_fps" => json!(cfg.daidai.video_max_fps),
         "daidai.poll_secs" => json!(cfg.daidai.poll_secs),
+        "llm.enabled" => json!(cfg.llm.enabled),
+        "llm.poll_secs" => json!(cfg.llm.poll_secs),
         "printer.enabled" => json!(cfg.printer.enabled),
         "printer.poll_secs" => json!(cfg.printer.poll_secs),
         "printer.stale_secs" => json!(cfg.printer.stale_secs),
@@ -848,6 +857,8 @@ fn overlay_item_value(ov: &Overlay, key: &str) -> Value {
         "daidai.enabled" => json!(ov.daidai.enabled),
         "daidai.video_max_fps" => json!(ov.daidai.video_max_fps),
         "daidai.poll_secs" => json!(ov.daidai.poll_secs),
+        "llm.enabled" => json!(ov.llm.enabled),
+        "llm.poll_secs" => json!(ov.llm.poll_secs),
         "printer.enabled" => json!(ov.printer.enabled),
         "printer.poll_secs" => json!(ov.printer.poll_secs),
         "printer.stale_secs" => json!(ov.printer.stale_secs),
@@ -918,6 +929,8 @@ fn config_item_eq(key: &str, a: &Config, b: &Config) -> bool {
         "daidai.enabled" => a.daidai.enabled == b.daidai.enabled,
         "daidai.video_max_fps" => a.daidai.video_max_fps == b.daidai.video_max_fps,
         "daidai.poll_secs" => a.daidai.poll_secs == b.daidai.poll_secs,
+        "llm.enabled" => a.llm.enabled == b.llm.enabled,
+        "llm.poll_secs" => a.llm.poll_secs == b.llm.poll_secs,
         "printer.enabled" => a.printer.enabled == b.printer.enabled,
         "printer.poll_secs" => a.printer.poll_secs == b.printer.poll_secs,
         "printer.stale_secs" => a.printer.stale_secs == b.printer.stale_secs,

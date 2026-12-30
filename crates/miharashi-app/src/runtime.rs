@@ -691,6 +691,9 @@ pub fn run(
             match Panel::start(&cfg.panel, control, Some(admin), app.notices()) {
                 Ok(p) => {
                     eprintln!("panel: {} で待ち受け", p.addr());
+                    if let Some(board) = app.llm_board() {
+                        p.attach_llm(board);
+                    }
                     published_display = display_status(screen_on, power.as_deref());
                     p.publish(app.panel_view(), published_display);
                     panel = Some(p);

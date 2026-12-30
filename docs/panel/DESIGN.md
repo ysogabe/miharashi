@@ -144,6 +144,15 @@ flowchart LR
   - `avatar_pose`: フィードの `avatar_pose`(`idle` / `working` / `milestone` / `making`)。
   - 通知の元・時刻・並び・文字列の扱い・永続化は [だいだい画面の設計](../daidai/DESIGN.md#通知としての扱いissue-101)。通知の追加・既読(`ack`)による変化は、実行ループを通さずに SSE へ送るので 1 秒以内に届く(`rev` を進めて知らせてから状態ファイルを書く。ディスクの書き込みは待たない)。ただしフィードのファイルを読み直す間隔(`[daidai] poll_secs`、既定 10 秒)の分は、追加が届くまで遅れる。
   - `POST /api/v1/daidai/ack` は、Panel が送る「その回に既読にした通知のうち最新の id」と、**並びでそれより古い今の通知を全部**既読にする。今の通知に無い id・既に既読のものだけなら `204` を返して何も変えない(冪等)。変わったときは `rev` が進む。
+- `llm`(任意。#55): ローカル LLM の要約。**`[llm] enabled = true` のときだけ**出る(無効ならキーそのものが無い)。項目を足しただけなので `schema_version` は 1 のまま。
+
+  ```json
+  "llm": {"state": "ok", "active": null, "paused": false, "faults": []}
+  ```
+
+  - `state`: `ok` / `warn` / `unavailable`(一度も取得できていない・長く取得できていない)。`warn` は異常がある、値が古い、状態が分からない常駐がある、のどれか。
+  - `active`: 動いているオンデマンドのモデルの id(無ければ `null`)。`paused`: lease のために止めてある常駐があるか。`faults`: 異常のある id。`unavailable` のときは `active` は `null`、`paused` は `false`、`faults` は空。
+  - 取得のスレッドがブロックの変化を見つけたら SSE を送る(遅れは `[llm] poll_secs` の分)。
 - 管理 API の認証は**パネルとは別の管理トークン**(`admin.token_file`)で、経路ごとに要るトークンを 1 つに決めている(パネルのトークンでは管理の経路が `401`、逆も `401`)。
 - 認証: `Authorization: Bearer <token>`。トークンは設定ファイルで指定したファイル(`/etc/miharashi/panel.token`、`ha-token` と同じく root:<実行ユーザー> 0640 か 0600。誰でも読める権限なら起動しない)から読む。不一致は `401`。`healthz` 以外は全て必須。
 - 待ち受け: 設定の `[panel] listen = "192.168.x.x:8790"` のように**インターフェースを指定**する(`0.0.0.0` は拒否)。既定は無効(`enabled = false`)。
