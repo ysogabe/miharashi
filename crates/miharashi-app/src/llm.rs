@@ -23,6 +23,8 @@ const MAX_ITEMS: usize = 32;
 const MAX_NAME_CHARS: usize = 64;
 /// 「取れない」にするまでの最短の時間。
 const GONE_MIN: Duration = Duration::from_secs(300);
+/// 常駐が戻るのを待つ時間。ふつうは 10 秒ほどで戻る。
+const RESTORE_LIMIT: Duration = Duration::from_secs(180);
 
 /// `services[].state`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,8 @@ pub struct LlmData {
     pub lease_paused: Vec<String>,
     /// lease が 0 になって、常駐を戻すのを待っている
     pub restore_pending: bool,
+    /// 戻す予定の時刻を `RESTORE_LIMIT` より過ぎた(`llm-manager` は戻るまで `paused` に残してやり直す)
+    pub restore_overdue: bool,
     pub lease_owners: Vec<String>,
     pub probe: Option<Probe>,
     /// 受け取った時点ですでに経っていた時間(`generated_at` が古い = `llm-manager` の収集が止まっている)
@@ -141,7 +145,9 @@ impl LlmData {
     fn is_paused(&self, s: &Service) -> bool {
         self.lease_paused.contains(&s.id)
             && match s.state {
-                SvcState::Stopped => self.lease_count > 0 || self.restore_pending,
+                SvcState::Stopped => {
+                    self.lease_count > 0 || (self.restore_pending && !self.restore_overdue)
+                }
                 SvcState::Failed | SvcState::Stopping => self.lease_count > 0,
                 _ => false,
             }
@@ -154,6 +160,12 @@ impl LlmData {
         match s.state {
             SvcState::Stopped => ResidentStatus::Stopped,
             SvcState::Failed => ResidentStatus::Failed,
+            // 起動を繰り返しているだけで、戻れていない
+            SvcState::Starting | SvcState::Stopping
+                if self.restore_overdue && self.lease_paused.contains(&s.id) =>
+            {
+                ResidentStatus::Failed
+            }
             SvcState::Starting => ResidentStatus::Starting,
             SvcState::Stopping => ResidentStatus::Stopping,
             state => match (state, self.probe_result(&s.id).map(|r| r.state)) {
@@ -288,17 +300,22 @@ pub fn parse_status(body: &str, now: DateTime<Utc>) -> Result<LlmData, String> {
         util_pct: g.get("util_pct").and_then(Value::as_u64),
     });
     let lease = root.get("lease").cloned().unwrap_or(Value::Null);
+    let lease_count = lease.get("count").and_then(Value::as_u64).unwrap_or(0);
     Ok(LlmData {
         gpu,
         residents,
         on_demand,
         active_profile: text(&root, "active_profile"),
-        lease_count: lease.get("count").and_then(Value::as_u64).unwrap_or(0),
+        lease_count,
         lease_paused: list(&lease, "paused")
             .filter_map(Value::as_str)
             .map(clean)
             .collect(),
         restore_pending: lease.get("restore_at").is_some_and(Value::is_string),
+        restore_overdue: lease_count == 0
+            && rfc3339(&lease, "restore_at")
+                .and_then(|t| (now - t.with_timezone(&Utc)).to_std().ok())
+                .is_some_and(|late| late > RESTORE_LIMIT),
         lease_owners: list(&lease, "holders")
             .filter_map(|h| text(h, "owner"))
             .collect(),
@@ -554,10 +571,10 @@ pub mod sample {
         })
     }
 
-    /// オンデマンドのモデルが動いていて、常駐は止めてある。
+    /// オンデマンドのモデルが動いていて、GPU の常駐は止めてある(判定は CPU なので動き続ける)。
     pub fn on_demand() -> Value {
         let mut v = normal();
-        for i in 0..4 {
+        for i in [0, 2, 3] {
             v["services"][i]["state"] = json!("stopped");
             v["services"][i]["models"] = Value::Null;
         }
@@ -566,7 +583,7 @@ pub mod sample {
         v["active_profile"] = json!("strata-swift-iq2_xs");
         v["gpu"]["vram_used_mib"] = json!(15420);
         v["gpu"]["util_pct"] = json!(96);
-        v["lease"] = json!({"count": 1, "paused": ["vl", "decision", "speech", "embed"], "restore_at": null,
+        v["lease"] = json!({"count": 1, "paused": ["vl", "speech", "embed"], "restore_at": null,
             "holders": [{"owner": "switch:strata-swift-iq2_xs", "pid": null, "since": "2026-01-01T11:40:00+09:00"}]});
         v
     }
@@ -577,7 +594,7 @@ pub mod sample {
         v["services"][2]["state"] = json!("failed");
         v["services"][2]["models"] = Value::Null;
         v["probe"]["results"][1] = json!({"id": "vl", "state": "slow", "problem": "上限を超えた", "device": "cpu", "ms": 12400, "limit_ms": 8000});
-        v["probe"]["results"][3] = json!({"id": "embed", "state": "failed", "problem": "HTTP 500", "device": null, "ms": null, "limit_ms": 1000});
+        v["probe"]["results"][3] = json!({"id": "embed", "state": "failed", "problem": "runs without the GPU", "device": null, "ms": null, "limit_ms": 1000});
         v
     }
 }
@@ -659,23 +676,31 @@ mod tests {
     #[test]
     fn residents_paused_by_a_lease_are_not_faults() {
         let d = parse(&sample::on_demand());
-        assert_eq!(statuses(&d), [ResidentStatus::Paused; 4]);
+        let (paused, running) = (ResidentStatus::Paused, ResidentStatus::Running);
+        assert_eq!(statuses(&d), [paused, running, paused, paused]);
         assert!(d.faults().is_empty() && d.any_paused());
         assert_eq!(d.active_on_demand(), Some("strata-swift-iq2_xs"));
         // lease が無いのに止まっていれば異常
         let mut v = sample::on_demand();
         v["lease"] = json!({"count": 0, "paused": [], "restore_at": null, "holders": []});
-        assert_eq!(parse(&v).faults(), ["vl", "decision", "speech", "embed"]);
+        assert_eq!(parse(&v).faults(), ["vl", "speech", "embed"]);
         // 猶予中(戻す前)は予定どおり。戻すのに失敗した failed は異常
         v["lease"] = json!({"count": 0, "paused": ["vl", "speech"], "restore_at": "2026-01-01T12:01:00+09:00", "holders": []});
         v["services"][2]["state"] = json!("failed");
         let d = parse(&v);
         assert_eq!(statuses(&d)[0], ResidentStatus::Paused);
-        assert_eq!(d.faults(), ["decision", "speech", "embed"]);
+        assert_eq!(d.faults(), ["speech", "embed"]);
+        // 予定から 3 分たっても戻らなければ異常(起動を繰り返しているものも)
+        v["lease"]["restore_at"] = json!("2026-01-01T11:57:00+09:00");
+        assert_eq!(statuses(&parse(&v))[0], ResidentStatus::Paused);
+        v["lease"]["restore_at"] = json!("2026-01-01T11:56:59+09:00");
+        assert_eq!(statuses(&parse(&v))[0], ResidentStatus::Stopped);
+        v["services"][0]["state"] = json!("starting");
+        assert_eq!(parse(&v).faults(), ["vl", "speech", "embed"]);
         // lease が止めていないもの(人が止めた)は、lease があっても異常
         let mut v = sample::on_demand();
         v["lease"]["paused"] = json!(["vl"]);
-        assert_eq!(parse(&v).faults(), ["decision", "speech", "embed"]);
+        assert_eq!(parse(&v).faults(), ["speech", "embed"]);
     }
 
     #[test]

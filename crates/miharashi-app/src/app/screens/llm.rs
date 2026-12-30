@@ -46,6 +46,19 @@ fn latency(ms: u64) -> String {
     }
 }
 
+/// 推論の確認(ホストの `llm-probe`)が書く理由を、画面に入る短い日本語にする。知らないものはそのまま出す。
+fn problem(text: &str) -> String {
+    if text.starts_with("runs without the GPU") {
+        "GPU 未使用".into()
+    } else if text.starts_with("no answer") {
+        "応答なし".into()
+    } else if text == "wrong answer" {
+        "誤った答え".into()
+    } else {
+        text.into()
+    }
+}
+
 fn row(d: &LlmData, s: &Service) -> LlmRow {
     use ResidentStatus as R;
     let status = d.resident_status(s);
@@ -71,7 +84,7 @@ fn row(d: &LlmData, s: &Service) -> LlmRow {
         .filter(|_| matches!(status, R::Running | R::Slow | R::ProbeFailed | R::Unknown));
     let (latency, latency_tone) = match (status, probe) {
         (R::ProbeFailed, Some(p)) => (
-            p.problem.clone().unwrap_or_else(|| "失敗".into()),
+            p.problem.as_deref().map_or("失敗".into(), problem),
             Tone::Crit,
         ),
         (_, Some(p)) => (
@@ -275,17 +288,15 @@ mod tests {
         assert!(v.stale.is_none() && v.unavailable.is_none());
 
         let v = view_of(&snap(sample::on_demand(), 0, now), now, &Local::now());
-        assert!(
-            v.rows
-                .iter()
-                .all(|r| r.state == "一時停止中" && r.tone == Tone::Paused)
-        );
+        let states: Vec<&str> = v.rows.iter().map(|r| r.state.as_str()).collect();
+        assert_eq!(states, ["一時停止中", "一時停止中", "稼働中", "一時停止中"]);
+        assert_eq!(v.rows[0].tone, Tone::Paused);
         assert_eq!(v.use_main, "strata-swift-iq2_xs");
 
         let v = view_of(&snap(sample::fault(), 60, now), now, &Local::now());
         assert_eq!(v.rows[0].state, "異常");
         assert_eq!(v.rows[1].state, "低速");
-        assert_eq!(v.rows[3].latency, "HTTP 500");
+        assert_eq!(v.rows[3].latency, "GPU 未使用");
         assert!(v.stale.unwrap().contains("1 分前"));
 
         let v = view_of(&LlmSnapshot::default(), now, &Local::now());
